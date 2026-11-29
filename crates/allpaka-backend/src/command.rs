@@ -13,6 +13,39 @@ use metal::{
 #[cfg(target_os = "macos")]
 use std::ops::Deref;
 
+/// True when a waited command buffer ended in `MTLCommandBufferStatus::Error`.
+/// Its outputs are stale, so callers decline instead of reading them. The
+/// first failure is logged with the driver's error description.
+#[cfg(target_os = "macos")]
+pub(crate) fn command_failed(cmd: &CommandBufferRef) -> bool {
+    if cmd.status() != metal::MTLCommandBufferStatus::Error {
+        return false;
+    }
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        use objc::runtime::Object;
+        use objc::{msg_send, sel, sel_impl};
+        // SAFETY: `error` returns a nullable NSError; `localizedDescription`
+        // returns an NSString whose UTF8String stays valid for this scope.
+        let desc = unsafe {
+            let err: *mut Object = msg_send![cmd, error];
+            if err.is_null() {
+                String::from("unknown error")
+            } else {
+                let s: *mut Object = msg_send![err, localizedDescription];
+                let c: *const std::os::raw::c_char = msg_send![s, UTF8String];
+                if c.is_null() {
+                    String::from("unknown error")
+                } else {
+                    std::ffi::CStr::from_ptr(c).to_string_lossy().into_owned()
+                }
+            }
+        };
+        eprintln!("metal: command buffer '{}' failed: {desc}", cmd.label());
+    }
+    true
+}
+
 #[cfg(target_os = "macos")]
 #[must_use = "a command scope must be explicitly committed or intentionally dropped"]
 pub struct CommandScope<'a> {

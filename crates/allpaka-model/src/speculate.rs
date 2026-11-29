@@ -43,12 +43,31 @@ pub struct Speculator<'a> {
 impl Speculator<'_> {
     /// Sanity that makes the whole scheme valid: same token ids must mean
     /// the same strings in both models.
+    /// Recurrent (SSM / gated delta net) state is not rolled back by this
+    /// speculator, so hybrid models are refused.
     pub fn compatible(target: &Model, draft: &Model) -> bool {
         target.config.vocab == draft.config.vocab
             && target.config.architecture == draft.config.architecture
+            && target.config.ssm.is_none()
+            && draft.config.ssm.is_none()
     }
 
+    /// One draft/verify round. On error both sessions are truncated back to
+    /// where the round started so the caller can fall back cleanly.
     pub fn round(&mut self, next: u32) -> Result<Round> {
+        let target_start = self.target_session.pos();
+        let draft_start = self.draft_session.pos();
+        let out = self.round_inner(next);
+        if out.is_err() {
+            self.target_session
+                .truncate(target_start.min(self.target_session.pos()));
+            self.draft_session
+                .truncate(draft_start.min(self.draft_session.pos()));
+        }
+        out
+    }
+
+    fn round_inner(&mut self, next: u32) -> Result<Round> {
         let k = self.k.max(1);
         // Room for `next` plus k drafts in both caches, or fall back to a
         // plain (non-speculative) step.
@@ -142,21 +161,29 @@ impl Speculator<'_> {
     }
 }
 
+/// Undo a failed round: drop the KV positions it wrote and disarm the SSM
+/// rollback slots so the session is consistent for a plain decode.
+fn abort_round(s: &mut Session, start: usize) {
+    s.truncate(start.min(s.pos()));
+    if let Some(ssm) = s.ssm.as_mut() {
+        ssm.disarm_slots();
+    }
+}
+
+/// Index of the largest logit, skipping NaN; 0 when every value is NaN.
 #[inline]
 fn argmax(logits: &[f32]) -> u32 {
-    if logits.is_empty() {
-        return 0;
-    }
-
-    let mut best_idx = 0usize;
-    let mut best_value = logits[0];
-    for (idx, &value) in logits.iter().enumerate().skip(1) {
-        if value > best_value {
-            best_value = value;
-            best_idx = idx;
+    let mut best: Option<(usize, f32)> = None;
+    for (idx, &value) in logits.iter().enumerate() {
+        if value.is_nan() {
+            continue;
+        }
+        if best.is_none_or(|(_, b)| value > b) {
+            best = Some((idx, value));
         }
     }
-    best_idx as u32
+    debug_assert!(logits.is_empty() || best.is_some(), "all logits are NaN");
+    best.map_or(0, |(i, _)| i as u32)
 }
 
 #[inline]
@@ -194,7 +221,18 @@ pub struct MtpSpeculator<'a> {
 }
 
 impl MtpSpeculator<'_> {
+    /// One draft/verify round. On error the session is truncated back to the
+    /// round start and the SSM rollback slots are disarmed.
     pub fn round(&mut self, next: u32) -> Result<Round> {
+        let start = self.session.pos();
+        let out = self.round_inner(next);
+        if out.is_err() {
+            abort_round(self.session, start);
+        }
+        out
+    }
+
+    fn round_inner(&mut self, next: u32) -> Result<Round> {
         let k = self.k.max(1);
         let model = self.model;
         let s = &mut *self.session;
@@ -463,6 +501,15 @@ impl PromptLookupSpeculator<'_> {
     ///
     /// When `drafts` is empty, falls back to a single greedy step.
     pub fn round_with_drafts(&mut self, next: u32, drafts: &[u32]) -> Result<Round> {
+        let start = self.session.pos();
+        let out = self.round_with_drafts_inner(next, drafts);
+        if out.is_err() {
+            abort_round(self.session, start);
+        }
+        out
+    }
+
+    fn round_with_drafts_inner(&mut self, next: u32, drafts: &[u32]) -> Result<Round> {
         let model = self.model;
         let s = &mut *self.session;
         let start = s.pos();
@@ -581,6 +628,24 @@ impl PromptLookupSpeculator<'_> {
             self.ngram_min,
             self.ngram_max,
         );
+        let start = self.session.pos();
+        let out = self.sampler_round(history, &drafts, next, &mut pick);
+        if out.is_err() {
+            abort_round(self.session, start);
+        }
+        out
+    }
+
+    fn sampler_round<F>(
+        &mut self,
+        history: &[u32],
+        drafts: &[u32],
+        next: u32,
+        pick: &mut F,
+    ) -> Result<(Round, Vec<f32>)>
+    where
+        F: FnMut(&[f32], &[u32]) -> u32,
+    {
         let model = self.model;
         let s = &mut *self.session;
         let start = s.pos();
@@ -613,7 +678,7 @@ impl PromptLookupSpeculator<'_> {
 
         let mut batch = Vec::with_capacity(k + 1);
         batch.push(next);
-        batch.extend_from_slice(&drafts);
+        batch.extend_from_slice(drafts);
         let all = model.forward_batch_full(&batch, s)?;
         let vocab = model.config.vocab as usize;
 

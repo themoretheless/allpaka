@@ -143,7 +143,23 @@ impl<V> PrefixCache<V> {
             let moved_tokens = Arc::clone(&self.entries[index].tokens);
             self.trie_set(&moved_tokens, Some(index));
         }
+        self.compact_trie();
         removed
+    }
+
+    /// Removal only clears `entry_index`, so dead branches accumulate; rebuild
+    /// the index from the live entries once it outgrows them.
+    fn compact_trie(&mut self) {
+        let live: usize = self.entries.iter().map(|e| e.tokens.len()).sum();
+        if self.trie.len() <= live.saturating_mul(2).saturating_add(1024) {
+            return;
+        }
+        self.trie.clear();
+        self.trie.push(TrieNode::default());
+        for i in 0..self.entries.len() {
+            let tokens = Arc::clone(&self.entries[i].tokens);
+            self.trie_insert(&tokens, i);
+        }
     }
 
     pub fn longest_prefix(&mut self, tokens: &[u32]) -> Option<PrefixHit<V>> {
@@ -315,5 +331,18 @@ mod tests {
         assert_eq!(cache.hits(), 2);
         assert_eq!(cache.misses(), 1);
         assert_eq!(cache.reused_tokens(), 5);
+    }
+
+    #[test]
+    fn repeated_insert_evict_keeps_trie_bounded() {
+        // Budget fits about two 64-token entries, so each insert evicts.
+        let mut cache = PrefixCache::new(2 * (64 * 4 + 8) + 16);
+        for round in 0..2000u32 {
+            let tokens: Vec<u32> = (0..64).map(|i| round * 64 + i).collect();
+            cache.insert(tokens.clone(), round, 8);
+            assert_eq!(cache.longest_prefix(&tokens).unwrap().matched_tokens, 64);
+            let live: usize = cache.entries.iter().map(|e| e.tokens.len()).sum();
+            assert!(cache.trie.len() <= live * 2 + 1024 + 64);
+        }
     }
 }

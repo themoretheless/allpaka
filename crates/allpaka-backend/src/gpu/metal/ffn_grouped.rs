@@ -28,7 +28,7 @@ pub fn ffn_batch_grouped(req: &GroupedFfnReq) -> Option<Vec<f32>> {
     } else if req.groups.is_empty() || req.tok.len() != req.total_rows {
         return None;
     }
-    let mut gpu = GPU.get()?.as_ref()?.lock().ok()?;
+    let mut gpu = lock_gpu()?;
     // One-buffer note: a non-routing FFN (a leading Dense layer, GLM) no
     // longer declines the chunk - it seals the open one-buffer segment
     // at the encode site below and runs fused on an event-chained buffer
@@ -270,6 +270,7 @@ pub fn ffn_batch_grouped(req: &GroupedFfnReq) -> Option<Vec<f32>> {
         }
     }
 
+    let gpu_failed = std::cell::Cell::new(false);
     let out = objc::rc::autoreleasepool(|| {
         let t_encode = std::time::Instant::now();
         // ALLPAKA_FFN_SPLIT=1: commit after every stage and print its GPU
@@ -816,6 +817,7 @@ pub fn ffn_batch_grouped(req: &GroupedFfnReq) -> Option<Vec<f32>> {
             cmd.commit();
             cmd.wait_until_completed();
             note_gpu_times(cmd);
+            gpu_failed.set(crate::command::command_failed(cmd));
             use objc::{msg_send, sel, sel_impl};
             let mut prev_ke: Option<f64> = None;
             for (label, c) in &staged {
@@ -834,6 +836,7 @@ pub fn ffn_batch_grouped(req: &GroupedFfnReq) -> Option<Vec<f32>> {
             cmd.commit();
             cmd.wait_until_completed();
             note_gpu_times(cmd);
+            gpu_failed.set(crate::command::command_failed(cmd));
         }
         WAIT_NS.fetch_add(t_wait.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if !defer && !onebuf && policy.ffn_time {
@@ -863,5 +866,8 @@ pub fn ffn_batch_grouped(req: &GroupedFfnReq) -> Option<Vec<f32>> {
         }
         out
     });
+    if gpu_failed.get() {
+        return None;
+    }
     Some(out)
 }

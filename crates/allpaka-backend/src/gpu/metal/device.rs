@@ -153,6 +153,24 @@ unsafe impl Send for Gpu {}
 
 pub(super) static GPU: OnceLock<Option<Mutex<Gpu>>> = OnceLock::new();
 
+/// Lock the global GPU state, recovering from poisoning: a panic in one
+/// earlier call must not disable Metal for the rest of the process.
+pub(super) fn lock_cell(cell: &Mutex<Gpu>) -> std::sync::MutexGuard<'_, Gpu> {
+    cell.lock().unwrap_or_else(|e| {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("metal: a previous GPU call panicked; recovering the device lock");
+        }
+        cell.clear_poison();
+        e.into_inner()
+    })
+}
+
+/// The attached GPU, locked; None when no Metal device is attached.
+pub(super) fn lock_gpu() -> Option<std::sync::MutexGuard<'static, Gpu>> {
+    Some(lock_cell(GPU.get()?.as_ref()?))
+}
+
 /// Wrap a model's mmap for the GPU. Call once per opened file; every later
 /// `QuantMat::matmul` whose bytes live inside an attached mapping runs on
 /// Metal automatically. Several mappings can be attached - speculative
@@ -166,10 +184,7 @@ pub fn attach(mapping: &[u8]) -> bool {
     let Some(cell) = GPU.get_or_init(|| init_device().map(Mutex::new)) else {
         return false;
     };
-    let mut gpu = match cell.lock() {
-        Ok(g) => g,
-        Err(_) => return false,
-    };
+    let mut gpu = lock_cell(cell);
     if gpu.covers(mapping.as_ptr() as usize, mapping.len()) {
         return true; // already attached (tests attach the same region twice)
     }
@@ -218,9 +233,8 @@ pub fn residency_status() -> (usize, bool) {
     let Some(Some(cell)) = GPU.get() else {
         return (0, false);
     };
-    cell.lock()
-        .map(|gpu| (gpu.chunks.len(), gpu.residency.is_some()))
-        .unwrap_or((0, false))
+    let gpu = lock_cell(cell);
+    (gpu.chunks.len(), gpu.residency.is_some())
 }
 
 /// Total bytes allocated in persistent GPU activation, prefill, and routing
@@ -229,9 +243,8 @@ pub fn arena_bytes() -> usize {
     let Some(Some(cell)) = GPU.get() else {
         return 0;
     };
-    cell.lock()
-        .map(|gpu| gpu.x_cap + gpu.y_cap + gpu.pf_x_cap + gpu.pf_hs_cap + gpu.route_cap)
-        .unwrap_or(0)
+    let gpu = lock_cell(cell);
+    gpu.x_cap + gpu.y_cap + gpu.pf_x_cap + gpu.pf_hs_cap + gpu.route_cap
 }
 
 pub(super) static ROPE_INV_FREQ: Mutex<Vec<f32>> = Mutex::new(Vec::new());
@@ -268,9 +281,7 @@ pub fn can_embed_on_gpu(ty: GgmlType, bytes: &[u8], n_in: usize) -> bool {
     let Some(Some(cell)) = GPU.get().map(|c| c.as_ref()) else {
         return false;
     };
-    let Ok(gpu) = cell.lock() else {
-        return false;
-    };
+    let gpu = lock_cell(cell);
     gpu.chunk_for(bytes.as_ptr() as usize, bytes.len())
         .is_some()
 }
@@ -508,8 +519,13 @@ impl Gpu {
         // Test hook: cap the window size to exercise multi-window mapping on
         // small regions (the real trigger needs an 80+ GiB file).
         if let Ok(cap) = std::env::var("ALLPAKA_GPU_WINDOW_GIB") {
-            if let Ok(gib) = cap.parse::<usize>() {
-                max_buf = max_buf.min(gib << 30);
+            match cap
+                .parse::<usize>()
+                .ok()
+                .and_then(|g| g.checked_mul(1 << 30))
+            {
+                Some(bytes) if bytes > 0 => max_buf = max_buf.min(bytes),
+                _ => eprintln!("metal: ignoring invalid ALLPAKA_GPU_WINDOW_GIB={cap}"),
             }
         }
         if max_buf == 0 {

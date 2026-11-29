@@ -297,6 +297,7 @@ pub(super) fn encode_verify_tokens(
         }
     }
 
+    let gpu_failed = std::cell::Cell::new(false);
     let out = objc::rc::autoreleasepool(|| {
         let t_encode = std::time::Instant::now();
         let mut cmd = gpu.queue.new_command_buffer();
@@ -1297,6 +1298,7 @@ pub(super) fn encode_verify_tokens(
         cmd.commit();
         cmd.wait_until_completed();
         note_gpu_times(cmd);
+        gpu_failed.set(crate::command::command_failed(cmd));
         WAIT_NS.fetch_add(t_wait.elapsed().as_nanos() as u64, Ordering::Relaxed);
         CALLS.fetch_add(1, Ordering::Relaxed);
         DISPATCHES.fetch_add(dispatched + 2, Ordering::Relaxed);
@@ -1319,5 +1321,8 @@ pub(super) fn encode_verify_tokens(
             hidden: hidden_rows,
         }
     });
+    if gpu_failed.get() {
+        return None;
+    }
     Some(out)
 }

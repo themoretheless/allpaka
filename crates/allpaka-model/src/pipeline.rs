@@ -11,6 +11,8 @@ use std::{
 };
 
 const MAX_FRAME: usize = 64 * 1024 * 1024;
+/// Cap for the unauthenticated Open frame, read before the key is checked.
+const MAX_OPEN_FRAME: usize = 64 * 1024;
 const WIRE_MAGIC: [u8; 4] = *b"ALP\x01";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -329,15 +331,31 @@ fn send<T: WireFrame>(stream: &mut TcpStream, value: &T) -> Result<()> {
 }
 
 fn receive<T: WireFrame>(stream: &mut TcpStream) -> Result<T> {
+    receive_limited(stream, MAX_FRAME)
+}
+
+fn receive_limited<T: WireFrame>(stream: &mut TcpStream, max: usize) -> Result<T> {
     let mut header = [0; 4];
     stream.read_exact(&mut header)?;
     let size = u32::from_be_bytes(header) as usize;
-    if size == 0 || size > MAX_FRAME {
+    if size == 0 || size > max {
         bail!("invalid pipeline frame length {size}");
     }
     let mut bytes = vec![0; size];
     stream.read_exact(&mut bytes)?;
     T::decode(&bytes)
+}
+
+/// Constant-time key comparison: the time taken does not depend on where
+/// the first differing byte is.
+fn keys_equal(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = (a.len() ^ b.len()) as u64;
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= u64::from(x ^ y);
+    }
+    std::hint::black_box(diff) == 0
 }
 
 fn configure(stream: &TcpStream) -> Result<()> {
@@ -364,11 +382,16 @@ pub fn serve_connection(
     {
         bail!("stage metadata does not match model");
     }
-    let context = match receive::<Request>(&mut stream)? {
+    let context = match receive_limited::<Request>(&mut stream, MAX_OPEN_FRAME)? {
         Request::Open {
             key: supplied,
             context,
-        } if supplied == key && context > 0 && context <= max_context => context,
+        } if keys_equal(supplied.as_bytes(), key.as_bytes())
+            && context > 0
+            && context <= max_context =>
+        {
+            context
+        }
         _ => {
             send(
                 &mut stream,

@@ -95,8 +95,7 @@ pub fn indexed_matvec_bandwidth(
     slots: usize,
     rounds: u32,
 ) -> Option<f64> {
-    let gpu_m = GPU.get()?.as_ref()?;
-    let mut gpu = gpu_m.lock().ok()?;
+    let mut gpu = lock_gpu()?;
     let mat = resolve(&gpu, ty, w)?;
     let lpr = lanes_per_row(ty, n_in);
     let state = gpu
@@ -134,6 +133,7 @@ pub fn indexed_matvec_bandwidth(
         }
     }
     let before = gpu_time_stats();
+    let gpu_failed = std::cell::Cell::new(false);
     objc::rc::autoreleasepool(|| {
         for _ in 0..rounds {
             let cmd = gpu.queue.new_command_buffer();
@@ -168,8 +168,14 @@ pub fn indexed_matvec_bandwidth(
             cmd.commit();
             cmd.wait_until_completed();
             note_gpu_times(cmd);
+            if crate::command::command_failed(cmd) {
+                gpu_failed.set(true);
+            }
         }
     });
+    if gpu_failed.get() {
+        return None;
+    }
     let after = gpu_time_stats();
     let busy = (after.0 - before.0) as f64 / 1e9;
     if busy <= 0.0 {
@@ -331,7 +337,7 @@ pub fn ffn_batch(reqs: &[FfnReq]) -> Option<Vec<Vec<f32>>> {
     if reqs.is_empty() {
         return Some(Vec::new());
     }
-    let mut gpu = GPU.get()?.as_ref()?.lock().ok()?;
+    let mut gpu = lock_gpu()?;
 
     let mut mats = Vec::with_capacity(reqs.len());
     for r in reqs {
@@ -409,6 +415,7 @@ pub fn ffn_batch(reqs: &[FfnReq]) -> Option<Vec<Vec<f32>>> {
         }
     }
 
+    let gpu_failed = std::cell::Cell::new(false);
     let out = objc::rc::autoreleasepool(|| {
         let t_encode = std::time::Instant::now();
         let cmd = gpu.queue.new_command_buffer();
@@ -485,6 +492,7 @@ pub fn ffn_batch(reqs: &[FfnReq]) -> Option<Vec<Vec<f32>>> {
         cmd.commit();
         cmd.wait_until_completed();
         note_gpu_times(cmd);
+        gpu_failed.set(crate::command::command_failed(cmd));
         WAIT_NS.fetch_add(t_wait.elapsed().as_nanos() as u64, Ordering::Relaxed);
         CALLS.fetch_add(1, Ordering::Relaxed);
         DISPATCHES.fetch_add(dispatched, Ordering::Relaxed);
@@ -508,6 +516,9 @@ pub fn ffn_batch(reqs: &[FfnReq]) -> Option<Vec<Vec<f32>>> {
             })
             .collect()
     });
+    if gpu_failed.get() {
+        return None;
+    }
     Some(out)
 }
 

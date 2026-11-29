@@ -391,7 +391,8 @@ fn read_value(r: &mut (impl Read + Seek), keep_array: bool) -> Result<Value> {
                     "implausible vocabulary size {len}"
                 )));
             }
-            let mut items = Vec::with_capacity(len as usize);
+            // The count is untrusted: grow past a modest initial capacity.
+            let mut items = Vec::with_capacity(len.min(65536) as usize);
             for _ in 0..len {
                 items.push(read_string(r)?);
             }
@@ -472,8 +473,12 @@ fn read_string(r: &mut impl Read) -> Result<String> {
             "implausible GGUF string length {len}"
         )));
     }
-    let mut buf = vec![0u8; len as usize];
-    r.read_exact(&mut buf)?;
+    // Grow while reading so a lying length cannot force a large allocation.
+    let mut buf = Vec::with_capacity(len.min(4096) as usize);
+    r.by_ref().take(len).read_to_end(&mut buf)?;
+    if buf.len() as u64 != len {
+        return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+    }
     Ok(String::from_utf8(buf)
         .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }

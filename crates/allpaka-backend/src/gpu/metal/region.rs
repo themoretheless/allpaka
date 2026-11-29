@@ -63,7 +63,7 @@ pub fn wrap_region(region: &[u8]) -> Option<SharedRegion> {
     if region.is_empty() || region.as_ptr() as usize % PAGE != 0 || region.len() % PAGE != 0 {
         return None;
     }
-    let gpu = GPU.get()?.as_ref()?.lock().ok()?;
+    let gpu = lock_gpu()?;
     let buf = gpu.device.new_buffer_with_bytes_no_copy(
         region.as_ptr() as *const _,
         region.len() as u64,

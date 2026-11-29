@@ -67,6 +67,15 @@ where
                 .to_string();
             glob_pattern_to_filenames(&pattern)
         } else {
+            // Index entries are joined to `root`: reject anything that is not
+            // a bare file name (absolute paths, `..`, separators).
+            for f in &index.files {
+                if Path::new(f).file_name() != Some(std::ffi::OsStr::new(f)) {
+                    return Err(MlxError::InvalidHeader(
+                        "shard in safetensors index is not a plain file name",
+                    ));
+                }
+            }
             index.files
         }
     } else {
@@ -159,11 +168,6 @@ fn parse_safetensors_header(mm: &Mmap) -> Result<FileInfo> {
     let hdr_obj = hdr.as_object().ok_or(MlxError::InvalidHeader(
         "safetensors header must be a JSON object",
     ))?;
-    let empty_map = serde_json::Map::new();
-    let meta = hdr_obj
-        .get("__metadata__")
-        .and_then(|v| v.as_object())
-        .unwrap_or(&empty_map);
     let mut tensors = Vec::with_capacity(hdr_obj.len());
     for (name, spec) in hdr_obj.iter() {
         if name == "__metadata__" {
@@ -180,14 +184,33 @@ fn parse_safetensors_header(mm: &Mmap) -> Result<FileInfo> {
                 .and_then(|v| v.as_array())
                 .map(|a| a.iter().filter_map(|v| v.as_u64()).collect::<Vec<_>>())
                 .unwrap_or_default();
-            let offsets = spec.get("data_offsets").and_then(|v| v.as_array());
-            let offset = offsets
-                .and_then(|a| a.first().and_then(|v| v.as_u64()))
-                .unwrap_or(0);
-            let end_offset = offsets
-                .and_then(|a| a.get(1).and_then(|v| v.as_u64()))
-                .unwrap_or(offset);
-            let nbytes = end_offset.saturating_sub(offset) as usize;
+            let bounds = |detail| MlxError::TensorBounds {
+                name: name.clone(),
+                detail,
+            };
+            let offsets = spec
+                .get("data_offsets")
+                .and_then(|v| v.as_array())
+                .filter(|a| a.len() == 2)
+                .ok_or_else(|| bounds("has no valid data_offsets"))?;
+            let (Some(offset), Some(end_offset)) = (offsets[0].as_u64(), offsets[1].as_u64())
+            else {
+                return Err(bounds("has non-integer data_offsets"));
+            };
+            if end_offset < offset {
+                return Err(bounds("data_offsets end before start"));
+            }
+            let nbytes =
+                usize::try_from(end_offset - offset).map_err(|_| bounds("size overflow"))?;
+            if let Some(elem) = plain_dtype_size(&dtype) {
+                let expect = shape
+                    .iter()
+                    .try_fold(elem, |acc, &d| acc.checked_mul(d))
+                    .ok_or_else(|| bounds("shape size overflow"))?;
+                if expect != nbytes as u64 {
+                    return Err(bounds("byte size does not match shape and dtype"));
+                }
+            }
             tensors.push(TensorInfo {
                 name: name.clone(),
                 shape,
@@ -197,20 +220,24 @@ fn parse_safetensors_header(mm: &Mmap) -> Result<FileInfo> {
             });
         }
     }
-    let mut hdr_sz =
-        usize::try_from(h_end).map_err(|_| MlxError::InvalidHeader("header too large"))?;
-    let align: usize = meta
-        .get("alignment")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(32)
-        .max(1) as usize;
-    hdr_sz = hdr_sz
-        .div_ceil(align)
-        .checked_mul(align)
-        .ok_or(MlxError::InvalidHeader("header alignment overflow"))?;
+    // Per the safetensors format the byte buffer starts right after the
+    // header: any alignment padding is part of the declared header length.
+    let hdr_sz = usize::try_from(h_end).map_err(|_| MlxError::InvalidHeader("header too large"))?;
     Ok(FileInfo {
         tensors,
         data_start: hdr_sz,
+    })
+}
+
+/// Element size of the standard safetensors dtypes; None for anything else
+/// (packed or custom types whose byte size is not product(shape) * size).
+fn plain_dtype_size(dtype: &str) -> Option<u64> {
+    Some(match dtype {
+        "BOOL" | "U8" | "I8" | "F8_E4M3" | "F8_E5M2" => 1,
+        "U16" | "I16" | "F16" | "BF16" => 2,
+        "U32" | "I32" | "F32" => 4,
+        "U64" | "I64" | "F64" => 8,
+        _ => return None,
     })
 }
 
@@ -249,9 +276,11 @@ pub fn tensor_data<'a>(f: &'a MlxSafetensors, t: &TensorInfo) -> Result<&'a [u8]
         .by_name
         .get(&t.name)
         .and_then(|&idx| f.tensor_shards.get(idx).copied())
-        .unwrap_or_else(|| t.name.split('/').next().unwrap_or("0").parse().unwrap_or(0))
-        .min(f.mmaps.len() - 1);
-    let mm = &f.mmaps[shard_idx];
+        .ok_or_else(|| MlxError::TensorBounds {
+            name: t.name.clone(),
+            detail: "is not in this container",
+        })?;
+    let mm = f.mmaps.get(shard_idx).ok_or(MlxError::EmptyContainer)?;
     let off = usize::try_from(t.offset).map_err(|_| MlxError::TensorBounds {
         name: t.name.clone(),
         detail: "offset overflow",

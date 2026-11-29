@@ -426,7 +426,7 @@ pub(super) fn matvec_batch_inner(
     if reqs.is_empty() {
         return Some(Vec::new());
     }
-    let mut gpu = GPU.get()?.as_ref()?.lock().ok()?;
+    let mut gpu = lock_gpu()?;
 
     // Validate everything up front: all-or-nothing keeps CPU/GPU results
     // from interleaving within one logical operation.
@@ -539,6 +539,7 @@ pub(super) fn matvec_batch_inner(
     // The autorelease pool matters: command buffers and encoders are
     // autoreleased ObjC objects, and without a pool on this thread they pile
     // up until some outer drain - slow and leaky at 200 calls per token.
+    let gpu_failed = std::cell::Cell::new(false);
     let out = objc::rc::autoreleasepool(|| {
         // Encode + wait; see the identical structure in ffn_batch.
         let t_encode = std::time::Instant::now();
@@ -593,6 +594,7 @@ pub(super) fn matvec_batch_inner(
         cmd.commit();
         cmd.wait_until_completed();
         note_gpu_times(cmd);
+        gpu_failed.set(crate::command::command_failed(cmd));
         WAIT_NS.fetch_add(t_wait.elapsed().as_nanos() as u64, Ordering::Relaxed);
         CALLS.fetch_add(1, Ordering::Relaxed);
         DISPATCHES.fetch_add(slots.len() as u64, Ordering::Relaxed);
@@ -616,5 +618,8 @@ pub(super) fn matvec_batch_inner(
         }
         out
     });
+    if gpu_failed.get() {
+        return None;
+    }
     Some(out)
 }

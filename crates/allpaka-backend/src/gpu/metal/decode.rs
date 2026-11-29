@@ -741,10 +741,7 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
         why!(true, "no gpu");
         return None;
     };
-    let Ok(mut gpu) = cell.lock() else {
-        why!(true, "lock");
-        return None;
-    };
+    let mut gpu = lock_cell(cell);
     let CachedDecodeLayers {
         layers,
         max_ffn,
@@ -757,43 +754,48 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
     let out_state = gpu
         .pipeline(out_mat.kernel, 1, lanes_per_row(out_mat.ty, hidden))?
         .to_owned();
-    let attend_state = gpu.pipelines[&(attend_kernel(), 1, 1)].to_owned();
-    let attend_split_state = gpu.pipelines[&("attend_split", 1, 1)].to_owned();
-    let attend_merge_state = gpu.pipelines[&("attend_merge", 1, 1)].to_owned();
-    let qk_prep_state = gpu.pipelines[&("qk_prep", 1, 1)].to_owned();
-    let resnorm_state = gpu.pipelines[&("residual_norm", 1, 1)].to_owned();
-    let resnorm_sig_state = gpu.pipelines[&("residual_norm_sig", 1, 1)].to_owned();
+    let attend_state = gpu.pipelines.get(&(attend_kernel(), 1, 1))?.to_owned();
+    let attend_split_state = gpu.pipelines.get(&("attend_split", 1, 1))?.to_owned();
+    let attend_merge_state = gpu.pipelines.get(&("attend_merge", 1, 1))?.to_owned();
+    let qk_prep_state = gpu.pipelines.get(&("qk_prep", 1, 1))?.to_owned();
+    let resnorm_state = gpu.pipelines.get(&("residual_norm", 1, 1))?.to_owned();
+    let resnorm_sig_state = gpu.pipelines.get(&("residual_norm_sig", 1, 1))?.to_owned();
     // head_dim-256 attention (qwen35moe) and the GDN branch.
-    let qk_prep256_state = gpu.pipelines[&("qk_prep256", 1, 1)].to_owned();
-    let attend256_state = gpu.pipelines[&("attend_s32_256", 1, 1)].to_owned();
-    let attend_split256_state = gpu.pipelines[&("attend_split_256", 1, 1)].to_owned();
-    let gate_mul_state = gpu.pipelines[&("attn_gate_mul", 1, 1)].to_owned();
-    let gdn_conv_state = gpu.pipelines[&("gdn_conv", 1, 1)].to_owned();
-    let gdn_step_state = gpu.pipelines[&("gdn_step", 1, 1)].to_owned();
-    let gdn_norm_state = gpu.pipelines[&("gdn_out_norm", 1, 1)].to_owned();
+    let qk_prep256_state = gpu.pipelines.get(&("qk_prep256", 1, 1))?.to_owned();
+    let attend256_state = gpu.pipelines.get(&("attend_s32_256", 1, 1))?.to_owned();
+    let attend_split256_state = gpu.pipelines.get(&("attend_split_256", 1, 1))?.to_owned();
+    let gate_mul_state = gpu.pipelines.get(&("attn_gate_mul", 1, 1))?.to_owned();
+    let gdn_conv_state = gpu.pipelines.get(&("gdn_conv", 1, 1))?.to_owned();
+    let gdn_step_state = gpu.pipelines.get(&("gdn_step", 1, 1))?.to_owned();
+    let gdn_norm_state = gpu.pipelines.get(&("gdn_out_norm", 1, 1))?.to_owned();
     let sigmoid_gating = req
         .layers
         .iter()
         .any(|l| matches!(l.ffn, TokenFfn::Moe { sigmoid: true, .. }));
-    let topk_state = gpu.pipelines[&(
-        if sigmoid_gating {
-            "sigmoid_topk"
-        } else {
-            "softmax_topk"
-        },
-        1,
-        1,
-    )]
+    let topk_state = gpu
+        .pipelines
+        .get(&(
+            if sigmoid_gating {
+                "sigmoid_topk"
+            } else {
+                "softmax_topk"
+            },
+            1,
+            1,
+        ))?
         .to_owned();
-    let rtopk_state = gpu.pipelines[&("router_topk", 1, 1)].to_owned();
-    let swiglu_state = gpu.pipelines[&("swiglu", 1, 1)].to_owned();
-    let combine_state = gpu.pipelines[&("moe_combine", 1, 1)].to_owned();
-    let combine_resnorm_state = gpu.pipelines[&("combine_resnorm", 1, 1)].to_owned();
-    let resnorm_router_state = gpu.pipelines[&("resnorm_router", 1, 1)].to_owned();
-    let qkv_mv_state = gpu.pipelines[&("matvec_qkv_q4k_q6k", 1, 1)].to_owned();
-    let argmax_state = gpu.pipelines[&("argmax_f32", 1, 1)].to_owned();
-    let argmax_final_state = gpu.pipelines[&("argmax_final", 1, 1)].to_owned();
-    let embed_state = gpu.pipelines[&("embed_row_f32_dtoken", 1, 1)].to_owned();
+    let rtopk_state = gpu.pipelines.get(&("router_topk", 1, 1))?.to_owned();
+    let swiglu_state = gpu.pipelines.get(&("swiglu", 1, 1))?.to_owned();
+    let combine_state = gpu.pipelines.get(&("moe_combine", 1, 1))?.to_owned();
+    let combine_resnorm_state = gpu.pipelines.get(&("combine_resnorm", 1, 1))?.to_owned();
+    let resnorm_router_state = gpu.pipelines.get(&("resnorm_router", 1, 1))?.to_owned();
+    let qkv_mv_state = gpu.pipelines.get(&("matvec_qkv_q4k_q6k", 1, 1))?.to_owned();
+    let argmax_state = gpu.pipelines.get(&("argmax_f32", 1, 1))?.to_owned();
+    let argmax_final_state = gpu.pipelines.get(&("argmax_final", 1, 1))?.to_owned();
+    let embed_state = gpu
+        .pipelines
+        .get(&("embed_row_f32_dtoken", 1, 1))?
+        .to_owned();
     let gpu_embed = if req.x.is_empty() {
         let (embd_ty, embd_bytes, embd_h) = req.embd?;
         why!(embd_h != hidden, "gpu embed hidden");
@@ -916,6 +918,7 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
         }
     }
 
+    let gpu_failed = std::cell::Cell::new(false);
     let out = objc::rc::autoreleasepool(|| {
         let t_encode = std::time::Instant::now();
         let command_buffer = gpu.queue.new_command_buffer();
@@ -2278,6 +2281,7 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
             );
         }
         note_gpu_times(cmd);
+        gpu_failed.set(crate::command::command_failed(cmd));
         if let Some(resolved) = split_resolved.as_ref() {
             let mut cpu_end = 0u64;
             let mut gpu_end = 0u64;
@@ -2345,6 +2349,9 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
             TokenOut::Logits(out)
         }
     });
+    if gpu_failed.get() {
+        return None;
+    }
     Some(out)
 }
 
@@ -2383,9 +2390,7 @@ pub fn decode_greedy_continue(req: &TokenReq, n_more: usize) -> Option<Vec<u32>>
     let Some(Some(cell)) = GPU.get().map(|c| c.as_ref()) else {
         return None;
     };
-    let Ok(mut gpu) = cell.lock() else {
-        return None;
-    };
+    let mut gpu = lock_cell(cell);
 
     let embd_addr = embd_bytes.as_ptr() as usize;
     let embd_chunk = gpu.chunk_for(embd_addr, embd_bytes.len())?;
@@ -2410,39 +2415,44 @@ pub fn decode_greedy_continue(req: &TokenReq, n_more: usize) -> Option<Vec<u32>>
         .pipeline(out_mat.kernel, 1, lanes_per_row(out_mat.ty, hidden))?
         .to_owned();
 
-    let attend_state = gpu.pipelines[&(attend_kernel(), 1, 1)].to_owned();
-    let attend_split_state = gpu.pipelines[&("attend_split", 1, 1)].to_owned();
-    let attend_merge_state = gpu.pipelines[&("attend_merge", 1, 1)].to_owned();
-    let qk_prep_state = gpu.pipelines[&("qk_prep", 1, 1)].to_owned();
-    let resnorm_state = gpu.pipelines[&("residual_norm", 1, 1)].to_owned();
-    let qk_prep256_state = gpu.pipelines[&("qk_prep256", 1, 1)].to_owned();
-    let attend256_state = gpu.pipelines[&("attend_s32_256", 1, 1)].to_owned();
-    let attend_split256_state = gpu.pipelines[&("attend_split_256", 1, 1)].to_owned();
-    let gate_mul_state = gpu.pipelines[&("attn_gate_mul", 1, 1)].to_owned();
+    let attend_state = gpu.pipelines.get(&(attend_kernel(), 1, 1))?.to_owned();
+    let attend_split_state = gpu.pipelines.get(&("attend_split", 1, 1))?.to_owned();
+    let attend_merge_state = gpu.pipelines.get(&("attend_merge", 1, 1))?.to_owned();
+    let qk_prep_state = gpu.pipelines.get(&("qk_prep", 1, 1))?.to_owned();
+    let resnorm_state = gpu.pipelines.get(&("residual_norm", 1, 1))?.to_owned();
+    let qk_prep256_state = gpu.pipelines.get(&("qk_prep256", 1, 1))?.to_owned();
+    let attend256_state = gpu.pipelines.get(&("attend_s32_256", 1, 1))?.to_owned();
+    let attend_split256_state = gpu.pipelines.get(&("attend_split_256", 1, 1))?.to_owned();
+    let gate_mul_state = gpu.pipelines.get(&("attn_gate_mul", 1, 1))?.to_owned();
 
     let sigmoid_gating = req
         .layers
         .iter()
         .any(|l| matches!(l.ffn, TokenFfn::Moe { sigmoid: true, .. }));
-    let topk_state = gpu.pipelines[&(
-        if sigmoid_gating {
-            "sigmoid_topk"
-        } else {
-            "softmax_topk"
-        },
-        1,
-        1,
-    )]
+    let topk_state = gpu
+        .pipelines
+        .get(&(
+            if sigmoid_gating {
+                "sigmoid_topk"
+            } else {
+                "softmax_topk"
+            },
+            1,
+            1,
+        ))?
         .to_owned();
-    let rtopk_state = gpu.pipelines[&("router_topk", 1, 1)].to_owned();
-    let swiglu_state = gpu.pipelines[&("swiglu", 1, 1)].to_owned();
-    let combine_state = gpu.pipelines[&("moe_combine", 1, 1)].to_owned();
-    let combine_resnorm_state = gpu.pipelines[&("combine_resnorm", 1, 1)].to_owned();
-    let argmax_state = gpu.pipelines[&("argmax_f32", 1, 1)].to_owned();
-    let argmax_final_state = gpu.pipelines[&("argmax_final", 1, 1)].to_owned();
-    let embed_state = gpu.pipelines[&("embed_row_f32_dtoken", 1, 1)].to_owned();
-    let zero_state = gpu.pipelines[&("zero_f32", 1, 1)].to_owned();
-    let store_state = gpu.pipelines[&("store_u32_at", 1, 1)].to_owned();
+    let rtopk_state = gpu.pipelines.get(&("router_topk", 1, 1))?.to_owned();
+    let swiglu_state = gpu.pipelines.get(&("swiglu", 1, 1))?.to_owned();
+    let combine_state = gpu.pipelines.get(&("moe_combine", 1, 1))?.to_owned();
+    let combine_resnorm_state = gpu.pipelines.get(&("combine_resnorm", 1, 1))?.to_owned();
+    let argmax_state = gpu.pipelines.get(&("argmax_f32", 1, 1))?.to_owned();
+    let argmax_final_state = gpu.pipelines.get(&("argmax_final", 1, 1))?.to_owned();
+    let embed_state = gpu
+        .pipelines
+        .get(&("embed_row_f32_dtoken", 1, 1))?
+        .to_owned();
+    let zero_state = gpu.pipelines.get(&("zero_f32", 1, 1))?.to_owned();
+    let store_state = gpu.pipelines.get(&("store_u32_at", 1, 1))?.to_owned();
 
     let align = |n: usize| (n + 63) & !63;
     let wq_max = req
@@ -3273,6 +3283,9 @@ pub fn decode_greedy_continue(req: &TokenReq, n_more: usize) -> Option<Vec<u32>>
         CALLS.fetch_add(1, Ordering::Relaxed);
         DISPATCHES.fetch_add((n_more * (layers.len() * 8 + 4)) as u64, Ordering::Relaxed);
         DECODE_ATTEMPTS.fetch_add(n_more as u64, Ordering::Relaxed);
+        if crate::command::command_failed(cmd) {
+            return None;
+        }
         DECODE_SUCCESSES.fetch_add(n_more as u64, Ordering::Relaxed);
 
         let mut results = vec![0u32; n_more];

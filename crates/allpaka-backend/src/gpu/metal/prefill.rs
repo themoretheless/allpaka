@@ -5,7 +5,7 @@ use super::*;
 
 /// Upload the chunk's residual stream for the fused prefill path.
 pub fn prefill_begin(xs: &[f32]) -> Option<()> {
-    let mut gpu = GPU.get()?.as_ref()?.lock().ok()?;
+    let mut gpu = lock_gpu()?;
     gpu.prefill_drain();
     gpu.cstamps_begin();
     // One-buffer segments arm lazily: the first eligible layer of the
@@ -23,8 +23,10 @@ pub fn prefill_begin(xs: &[f32]) -> Option<()> {
 
 /// Download the residual stream after the last fused layer.
 /// Drain GPU writers before exposing CPU slices of the residual stream.
-pub(super) fn prefill_complete(gpu: &mut Gpu) {
+/// False when the one-buffer chunk failed on the GPU: the residual is stale.
+pub(super) fn prefill_complete(gpu: &mut Gpu) -> bool {
     let mut cal = None;
+    let mut ok = true;
     if let Some(cmd) = gpu.pf_obuf_cmd.take() {
         // The one-buffer chunk commits here: the only wait of the prefill.
         let t_wait = std::time::Instant::now();
@@ -35,6 +37,7 @@ pub(super) fn prefill_complete(gpu: &mut Gpu) {
             unsafe { (msg_send![cmd, GPUStartTime], msg_send![cmd, GPUEndTime]) };
         cal = Some((gs, ge));
         note_gpu_times(&cmd);
+        ok = !crate::command::command_failed(&cmd);
         WAIT_NS.fetch_add(t_wait.elapsed().as_nanos() as u64, Ordering::Relaxed);
         CALLS.fetch_add(1, Ordering::Relaxed);
     }
@@ -60,11 +63,15 @@ pub(super) fn prefill_complete(gpu: &mut Gpu) {
         );
     }
     gpu.cstamps_report(cal);
+    ok
 }
 
 pub fn prefill_end(xs: &mut [f32]) -> Option<()> {
-    let mut gpu = GPU.get()?.as_ref()?.lock().ok()?;
-    prefill_complete(&mut gpu);
+    let mut gpu = lock_gpu()?;
+    if !prefill_complete(&mut gpu) {
+        gpu.pf_active_len = None;
+        return None;
+    }
     if gpu.pf_active_len != Some(xs.len()) || xs.len().checked_mul(4)? > gpu.pf_x_cap {
         return None;
     }
@@ -130,8 +137,11 @@ pub fn prefill_end_output(len: usize) -> Option<crate::activation::Activation> {
         prefill_end(&mut out)?;
         return Some(out.into());
     }
-    let mut gpu = GPU.get()?.as_ref()?.lock().ok()?;
-    prefill_complete(&mut gpu);
+    let mut gpu = lock_gpu()?;
+    if !prefill_complete(&mut gpu) {
+        gpu.pf_active_len = None;
+        return None;
+    }
     if gpu.pf_active_len != Some(len) || len.checked_mul(4)? > gpu.pf_x_cap {
         return None;
     }
@@ -167,7 +177,8 @@ pub fn prefill_end_output(len: usize) -> Option<crate::activation::Activation> {
 /// path that takes over would otherwise race buffers still in flight.
 pub fn prefill_abort() {
     if let Some(Some(cell)) = GPU.get().map(|c| c.as_ref()) {
-        if let Ok(mut gpu) = cell.lock() {
+        {
+            let mut gpu = lock_cell(cell);
             // A partial one-buffer chunk was never committed; dropping the
             // retained handle discards it.
             gpu.pf_obuf_cmd = None;
@@ -210,7 +221,7 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
         return None;
     }
     let span = (req.base + req.m) * req.kv_dim;
-    let mut gpu = GPU.get()?.as_ref()?.lock().ok()?;
+    let mut gpu = lock_gpu()?;
     if (req.k_off + span) * 2 > req.cache.len || (req.v_off + span) * 2 > req.cache.len {
         return None;
     }
@@ -359,6 +370,7 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
         );
     }
 
+    let gpu_failed = std::cell::Cell::new(false);
     let out = objc::rc::autoreleasepool(|| {
         let t_encode = std::time::Instant::now();
         // Cloned queue handle: command buffers borrow it, leaving `gpu`
@@ -912,6 +924,7 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
             cmd.commit();
             cmd.wait_until_completed();
             note_gpu_times(cmd);
+            gpu_failed.set(crate::command::command_failed(cmd));
             use objc::{msg_send, sel, sel_impl};
             let mut prev_ke: Option<f64> = None;
             for (label, c) in &staged {
@@ -929,11 +942,7 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
         } else {
             cmd.commit();
             cmd.wait_until_completed();
-            assert_ne!(
-                cmd.status(),
-                metal::MTLCommandBufferStatus::Error,
-                "Metal prefill_attn_block command buffer failed"
-            );
+            gpu_failed.set(crate::command::command_failed(cmd));
             note_gpu_times(cmd);
         }
         WAIT_NS.fetch_add(t_wait.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -970,6 +979,9 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
         }
         out
     });
+    if gpu_failed.get() {
+        return None;
+    }
     Some(out)
 }
 
@@ -1000,7 +1012,7 @@ pub fn prefill_gdn_block(req: &PrefillGdnReq) -> Option<Vec<f32>> {
     if conv_span * 4 > req.ssm.len || state_span * 4 > req.ssm.len {
         return None;
     }
-    let mut gpu = GPU.get()?.as_ref()?.lock().ok()?;
+    let mut gpu = lock_gpu()?;
     let mats = [
         resolve(&gpu, req.wqkv.0, req.wqkv.1)?,
         resolve(&gpu, req.zgate.0, req.zgate.1)?,
@@ -1107,6 +1119,7 @@ pub fn prefill_gdn_block(req: &PrefillGdnReq) -> Option<Vec<f32>> {
     let window_at = router_at + align(req.m * n_expert);
     gpu.ensure_arenas(4096, (window_at + align((req.d_conv - 1) * channels)) * 4);
 
+    let gpu_failed = std::cell::Cell::new(false);
     let out = objc::rc::autoreleasepool(|| {
         let t_encode = std::time::Instant::now();
         let queue = gpu.queue.clone();
@@ -1464,11 +1477,7 @@ pub fn prefill_gdn_block(req: &PrefillGdnReq) -> Option<Vec<f32>> {
         } else {
             cmd.commit();
             cmd.wait_until_completed();
-            assert_ne!(
-                cmd.status(),
-                metal::MTLCommandBufferStatus::Error,
-                "Metal prefill_gdn_block command buffer failed"
-            );
+            gpu_failed.set(crate::command::command_failed(cmd));
             note_gpu_times(cmd);
         }
         WAIT_NS.fetch_add(t_wait.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1494,5 +1503,8 @@ pub fn prefill_gdn_block(req: &PrefillGdnReq) -> Option<Vec<f32>> {
         }
         out
     });
+    if gpu_failed.get() {
+        return None;
+    }
     Some(out)
 }

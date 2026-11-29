@@ -41,20 +41,18 @@ mod integration_tests {
         );
 
         let header = serde_json::to_string(&header_json).unwrap();
-        let header_bytes: Vec<u8> = header.into_bytes();
+        let mut header_bytes: Vec<u8> = header.into_bytes();
 
-        // Pad to 32-byte alignment
-        let total_header_len = 8 + header_bytes.len();
-        let padded_hdr = total_header_len.div_ceil(32) * 32;
-        let padding = vec![0u8; padded_hdr - total_header_len];
+        // Pad to 32-byte alignment with spaces inside the declared header
+        // length, as the safetensors format requires.
+        let padded_hdr = (8 + header_bytes.len()).div_ceil(32) * 32;
+        header_bytes.resize(padded_hdr - 8, b' ');
 
         let mut data = Vec::new();
         // Size prefix
         data.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
         // Header JSON
         data.extend_from_slice(&header_bytes);
-        // Padding
-        data.extend_from_slice(&padding);
         // Fake tensor data
         data.extend_from_slice(&[0u8; 68]); // q4 block
         data.extend_from_slice(&[0u16.to_le_bytes()[0], 0x3f, 0x00, 0x00]); // bf16 scale/bias

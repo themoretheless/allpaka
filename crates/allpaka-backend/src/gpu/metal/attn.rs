@@ -21,7 +21,7 @@ pub fn attend_project(req: &AttnReq, wo_ty: GgmlType, wo: &[u8], n_out: usize) -
     if !attn_shape_ok(req) {
         return None;
     }
-    let mut gpu = GPU.get()?.as_ref()?.lock().ok()?;
+    let mut gpu = lock_gpu()?;
     let mat = resolve(&gpu, wo_ty, wo)?;
     let n_in = req.n_q_heads * req.head_dim;
     if n_in % 4 != 0 || n_out % 4 != 0 {
@@ -43,7 +43,8 @@ pub fn attend_project(req: &AttnReq, wo_ty: GgmlType, wo: &[u8], n_out: usize) -
         );
     }
 
-    Some(objc::rc::autoreleasepool(|| {
+    let gpu_failed = std::cell::Cell::new(false);
+    let out = objc::rc::autoreleasepool(|| {
         let t_encode = std::time::Instant::now();
         let cmd = gpu.queue.new_command_buffer();
         let enc = cmd.new_compute_command_encoder();
@@ -72,6 +73,7 @@ pub fn attend_project(req: &AttnReq, wo_ty: GgmlType, wo: &[u8], n_out: usize) -
         cmd.commit();
         cmd.wait_until_completed();
         note_gpu_times(cmd);
+        gpu_failed.set(crate::command::command_failed(cmd));
         WAIT_NS.fetch_add(t_wait.elapsed().as_nanos() as u64, Ordering::Relaxed);
         CALLS.fetch_add(1, Ordering::Relaxed);
         DISPATCHES.fetch_add(2, Ordering::Relaxed);
@@ -88,7 +90,11 @@ pub fn attend_project(req: &AttnReq, wo_ty: GgmlType, wo: &[u8], n_out: usize) -
             );
         }
         out
-    }))
+    });
+    if gpu_failed.get() {
+        return None;
+    }
+    Some(out)
 }
 
 /// Shapes the attention kernel is written for.
@@ -166,7 +172,7 @@ pub fn attn_block(req: &AttnBlockReq) -> Option<Vec<f32>> {
         return None;
     }
     let span = (req.pos + 1) * req.kv_dim;
-    let mut gpu = GPU.get()?.as_ref()?.lock().ok()?;
+    let mut gpu = lock_gpu()?;
     if (req.k_off + span) * 2 > req.cache.len || (req.v_off + span) * 2 > req.cache.len {
         return None;
     }
@@ -203,7 +209,8 @@ pub fn attn_block(req: &AttnBlockReq) -> Option<Vec<f32>> {
         );
     }
 
-    Some(objc::rc::autoreleasepool(|| {
+    let gpu_failed = std::cell::Cell::new(false);
+    let out = objc::rc::autoreleasepool(|| {
         let t_encode = std::time::Instant::now();
         let cmd = gpu.queue.new_command_buffer();
         // Concurrent, with a barrier at each stage boundary: q, k and v are
@@ -316,6 +323,7 @@ pub fn attn_block(req: &AttnBlockReq) -> Option<Vec<f32>> {
         cmd.commit();
         cmd.wait_until_completed();
         note_gpu_times(cmd);
+        gpu_failed.set(crate::command::command_failed(cmd));
         WAIT_NS.fetch_add(t_wait.elapsed().as_nanos() as u64, Ordering::Relaxed);
         CALLS.fetch_add(1, Ordering::Relaxed);
         DISPATCHES.fetch_add(6, Ordering::Relaxed);
@@ -331,7 +339,11 @@ pub fn attn_block(req: &AttnBlockReq) -> Option<Vec<f32>> {
             );
         }
         out
-    }))
+    });
+    if gpu_failed.get() {
+        return None;
+    }
+    Some(out)
 }
 
 /// A whole prefill chunk's attention as ONE command buffer with ONE wait.
@@ -350,7 +362,7 @@ pub fn attend_batch(reqs: &[AttnReq]) -> Option<Vec<Vec<f32>>> {
     if reqs.iter().any(|r| !attn_shape_ok(r)) {
         return None;
     }
-    let mut gpu = GPU.get()?.as_ref()?.lock().ok()?;
+    let mut gpu = lock_gpu()?;
 
     let align = |n: usize| (n + 255) & !255;
     let mut x_need = 0usize;
@@ -372,7 +384,8 @@ pub fn attend_batch(reqs: &[AttnReq]) -> Option<Vec<Vec<f32>>> {
         }
     }
 
-    Some(objc::rc::autoreleasepool(|| {
+    let gpu_failed = std::cell::Cell::new(false);
+    let out = objc::rc::autoreleasepool(|| {
         let t_encode = std::time::Instant::now();
         let cmd = gpu.queue.new_command_buffer();
         // Every position attends independently over an already-written
@@ -389,6 +402,7 @@ pub fn attend_batch(reqs: &[AttnReq]) -> Option<Vec<Vec<f32>>> {
         cmd.commit();
         cmd.wait_until_completed();
         note_gpu_times(cmd);
+        gpu_failed.set(crate::command::command_failed(cmd));
         WAIT_NS.fetch_add(t_wait.elapsed().as_nanos() as u64, Ordering::Relaxed);
         CALLS.fetch_add(1, Ordering::Relaxed);
         DISPATCHES.fetch_add(reqs.len() as u64, Ordering::Relaxed);
@@ -407,7 +421,11 @@ pub fn attend_batch(reqs: &[AttnReq]) -> Option<Vec<Vec<f32>>> {
                 v
             })
             .collect()
-    }))
+    });
+    if gpu_failed.get() {
+        return None;
+    }
+    Some(out)
 }
 
 /// Attention for one token on the GPU. None means "do it on the CPU": no
@@ -416,7 +434,7 @@ pub fn attend(req: &AttnReq) -> Option<Vec<f32>> {
     if !attn_shape_ok(req) {
         return None;
     }
-    let mut gpu = GPU.get()?.as_ref()?.lock().ok()?;
+    let mut gpu = lock_gpu()?;
 
     let out_len = req.n_q_heads * req.head_dim;
     gpu.ensure_arenas(req.q.len() * 4, out_len * 4);
@@ -430,7 +448,8 @@ pub fn attend(req: &AttnReq) -> Option<Vec<f32>> {
         );
     }
 
-    Some(objc::rc::autoreleasepool(|| {
+    let gpu_failed = std::cell::Cell::new(false);
+    let out = objc::rc::autoreleasepool(|| {
         let t_encode = std::time::Instant::now();
         let cmd = gpu.queue.new_command_buffer();
         let enc = cmd.new_compute_command_encoder();
@@ -444,6 +463,7 @@ pub fn attend(req: &AttnReq) -> Option<Vec<f32>> {
         cmd.commit();
         cmd.wait_until_completed();
         note_gpu_times(cmd);
+        gpu_failed.set(crate::command::command_failed(cmd));
         WAIT_NS.fetch_add(t_wait.elapsed().as_nanos() as u64, Ordering::Relaxed);
         CALLS.fetch_add(1, Ordering::Relaxed);
         DISPATCHES.fetch_add(1, Ordering::Relaxed);
@@ -459,5 +479,9 @@ pub fn attend(req: &AttnReq) -> Option<Vec<f32>> {
             );
         }
         out
-    }))
+    });
+    if gpu_failed.get() {
+        return None;
+    }
+    Some(out)
 }
