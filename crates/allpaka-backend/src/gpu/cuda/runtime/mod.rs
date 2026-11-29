@@ -19,6 +19,7 @@ pub(crate) use crate::gpu::common::{CALLS, DISPATCHES, ENCODE_NS, WAIT_NS};
 /// Batch size from which dequant + GEMM beats a loop of matvecs.
 pub const MM_MIN_M: usize = 32;
 
+pub(crate) use device::ensure_cuda_dll_dirs;
 mod device;
 pub use device::*;
 mod embed;

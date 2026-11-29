@@ -909,32 +909,47 @@ impl CudaGpu {
     }
 }
 
+/// Register `CUDA_PATH\bin\x64` and `CUDA_PATH\bin` in the process DLL search
+/// list on Windows without mutating `PATH` (avoiding `env::set_var` races).
+pub(crate) fn ensure_cuda_dll_dirs() {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::sync::OnceLock;
+        const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
+        extern "system" {
+            fn SetDefaultDllDirectories(DirectoryFlags: u32) -> i32;
+            fn AddDllDirectory(NewDirectory: *const u16) -> *mut core::ffi::c_void;
+        }
+        static REGISTERED: OnceLock<()> = OnceLock::new();
+        REGISTERED.get_or_init(|| {
+            if let Ok(root) = std::env::var("CUDA_PATH") {
+                let x64 = std::path::Path::new(&root).join("bin").join("x64");
+                let bin = std::path::Path::new(&root).join("bin");
+                // SAFETY: `SetDefaultDllDirectories` and `AddDllDirectory` are
+                // standard kernel32 APIs guarded by `OnceLock`; each wide path is
+                // NUL-terminated for the duration of the call.
+                unsafe {
+                    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+                    for dir in [&x64, &bin] {
+                        if dir.is_dir() {
+                            let wide: Vec<u16> = dir
+                                .as_os_str()
+                                .encode_wide()
+                                .chain(std::iter::once(0))
+                                .collect();
+                            let _ = AddDllDirectory(wide.as_ptr());
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
 pub fn try_init() -> Option<()> {
     // CUDA 13.x on Windows keeps DLLs under bin\x64; ensure the loader sees them.
-    if let Ok(root) = std::env::var("CUDA_PATH") {
-        let x64 = std::path::Path::new(&root).join("bin").join("x64");
-        if x64.is_dir() {
-            let mut path = std::env::var_os("PATH").unwrap_or_default();
-            let prefix = x64.as_os_str();
-            if !path
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                .contains(&x64.to_string_lossy().to_ascii_lowercase())
-            {
-                let mut new_path = prefix.to_os_string();
-                new_path.push(";");
-                new_path.push(path);
-                // Also keep classic bin/ for nvcc-adjacent tools.
-                let bin = std::path::Path::new(&root).join("bin");
-                if bin.is_dir() {
-                    new_path.push(";");
-                    new_path.push(bin.as_os_str());
-                }
-                path = new_path;
-                std::env::set_var("PATH", path);
-            }
-        }
-    }
+    ensure_cuda_dll_dirs();
     let slot = std::panic::catch_unwind(|| GPU.get_or_init(|| init_device().map(Mutex::new)));
     match slot {
         Ok(_) => GPU.get().and_then(|g| g.as_ref()).map(|_| ()),

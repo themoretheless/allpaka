@@ -339,10 +339,14 @@ fn checkpoint(path: &Path, before: Option<&str>, after: &str) -> Value {
     })
 }
 
-/// Write `content` and read it back: the file must hold exactly these bytes
-/// before the tool reports success.
+/// Write `content` atomically via a temporary file and read it back: the
+/// target must hold the exact bytes before the tool reports success.
 pub(crate) fn write_verified(path: &Path, content: &str) -> Result<()> {
-    fs::write(path, content)?;
+    let existing_perms = fs::metadata(path).ok().map(|m| m.permissions());
+    crate::storage::atomic_write_bytes(path, content.as_bytes())?;
+    if let Some(perms) = existing_perms {
+        let _ = fs::set_permissions(path, perms);
+    }
     let written = fs::read(path)?;
     if written != content.as_bytes() {
         bail!(
@@ -913,5 +917,39 @@ two
         for name in ["set_plan", "run_command", "missing"] {
             assert!(!reads(name) && !writes(name), "{name}");
         }
+    }
+    #[test]
+    fn write_verified_atomically_replaces_file_and_preserves_mode() {
+        let dir = std::env::temp_dir().join(format!(
+            "allpaka-write-verified-{}",
+            crate::evaluation::new_id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("script.sh");
+        write_verified(&path, "#!/bin/sh\necho one\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&path, perms).unwrap();
+        }
+        write_verified(&path, "#!/bin/sh\necho two\n").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "#!/bin/sh\necho two\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+        }
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
