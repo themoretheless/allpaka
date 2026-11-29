@@ -9,7 +9,7 @@
 #![cfg(target_os = "macos")]
 
 use allpaka_backend::{gpu, QuantMat};
-use allpaka_gguf::GgmlType;
+use allpaka_dtype::GgmlType;
 
 const PAGE: usize = 16384;
 

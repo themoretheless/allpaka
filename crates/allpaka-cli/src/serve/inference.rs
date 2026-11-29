@@ -97,9 +97,15 @@ pub(super) fn prefill_prompt(
     let t0 = std::time::Instant::now();
     crate::airbug::span("prefill", || -> Result<()> {
         if !skip_prefill {
-            for chunk in prompt[common..].chunks(prefill_chunk) {
+            let chunks: Vec<&[u32]> = prompt[common..].chunks(prefill_chunk).collect();
+            for (idx, chunk) in chunks.iter().enumerate() {
                 context.control.check()?;
-                logits = model.forward_batch(chunk, &mut chat.session)?;
+                let is_last = idx + 1 == chunks.len();
+                if is_last && need_logits {
+                    logits = model.forward_batch(chunk, &mut chat.session)?;
+                } else {
+                    let _ = model.forward_batch_hidden(chunk, &mut chat.session)?;
+                }
                 chat.tokens.extend_from_slice(chunk);
                 if let Some(interrupt) = context.interrupt {
                     let running = prompt.len() + max_tokens;

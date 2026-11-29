@@ -1,6 +1,6 @@
 //! Fused quantised-row × f32-activation dot products.
 
-use allpaka_gguf::dequant;
+use allpaka_dtype::dequant;
 
 #[inline(always)]
 pub(super) fn dot_f16(row: &[u8], x: &[f32]) -> f32 {

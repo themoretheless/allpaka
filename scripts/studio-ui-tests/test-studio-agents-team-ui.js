@@ -1,5 +1,5 @@
+const { webSource } = require('./harness');
 const assert = require('assert');
-const fs = require('fs');
 const vm = require('vm');
 
 function makeNode(tag) {
@@ -18,7 +18,7 @@ function makeNode(tag) {
   };
 }
 
-const harnessSrc = fs.readFileSync('crates/allpaka-chat/web/harness-ext.js', 'utf8');
+const harnessSrc = webSource('harness-ext.js');
 const els = {
   'ops-team-id': Object.assign(makeNode('input'), { value: 't2' }),
   'ops-team-title': Object.assign(makeNode('input'), { value: 'Verify build' }),

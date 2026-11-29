@@ -1,9 +1,9 @@
+const { webSource } = require('./harness');
 const assert = require('assert');
-const fs = require('fs');
 const vm = require('vm');
 
-const html = fs.readFileSync('crates/allpaka-chat/web/index.html', 'utf8');
-const harnessSrc = fs.readFileSync('crates/allpaka-chat/web/harness-ext.js', 'utf8');
+const html = webSource('index.html');
+const harnessSrc = webSource('harness-ext.js');
 
 // Strict CSP checks: no inline scripts, inline event handlers, or inline style attributes
 assert(html.includes('<script src="/harness-ext.js" defer></script>'), 'Missing deferred /harness-ext.js tag');

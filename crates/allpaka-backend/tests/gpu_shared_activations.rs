@@ -1,7 +1,7 @@
 //! Ownership and numerical regression for the zero-copy prefill/head boundary.
 #![cfg(target_os = "macos")]
 use allpaka_backend::{activation::Activation, gpu, ops, QuantMat};
-use allpaka_gguf::GgmlType;
+use allpaka_dtype::GgmlType;
 
 #[test]
 fn completed_residual_is_owned_and_projects_without_staging() {

@@ -3,7 +3,7 @@
 #![cfg(target_arch = "aarch64")]
 
 use super::q8_acts::Q8ActsSlice;
-use allpaka_gguf::dequant;
+use allpaka_dtype::dequant;
 use std::arch::aarch64::*;
 
 #[inline(always)]

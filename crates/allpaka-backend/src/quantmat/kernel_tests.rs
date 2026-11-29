@@ -6,7 +6,7 @@
 
 use super::dot_f32::*;
 use super::q8_acts::*;
-use allpaka_gguf::{dequant, GgmlType};
+use allpaka_dtype::{dequant, GgmlType};
 
 const N_IN: usize = 512;
 

@@ -1,5 +1,5 @@
+const { webSource } = require('./harness');
 const assert = require('assert');
-const fs = require('fs');
 const vm = require('vm');
 
 function makeNode(tag) {
@@ -23,7 +23,7 @@ function makeNode(tag) {
   return el;
 }
 
-const harnessSrc = fs.readFileSync('crates/allpaka-chat/web/harness-ext.js', 'utf8');
+const harnessSrc = webSource('harness-ext.js');
 const els = {
   'interaction-banner': makeNode('section'),
   'session-cwd-badge': makeNode('span'),

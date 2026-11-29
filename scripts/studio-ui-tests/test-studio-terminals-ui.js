@@ -1,5 +1,5 @@
+const { webSource } = require('./harness');
 const assert = require('assert');
-const fs = require('fs');
 const vm = require('vm');
 
 function makeNode(tag) {
@@ -18,7 +18,7 @@ function makeNode(tag) {
   };
 }
 
-const harnessSrc = fs.readFileSync('crates/allpaka-chat/web/harness-ext.js', 'utf8');
+const harnessSrc = webSource('harness-ext.js');
 const els = {
   'ops-pty-cmd': Object.assign(makeNode('input'), { value: 'echo hi' }),
   'ops-pty-input': Object.assign(makeNode('input'), { value: 'pwd' }),

@@ -7,7 +7,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use allpaka_backend::gpu;
-use allpaka_gguf::GgmlType;
+use allpaka_dtype::GgmlType;
 
 const PAGE: usize = 16384;
 
@@ -205,7 +205,7 @@ fn gemm_q4k_q6k_parity() {
         let w = &region[off..off + n_out * rb];
         let x1: Vec<f32> = (0..n_in).map(|i| ((i % 11) as f32 - 5.0) * 0.05).collect();
         let got1 = gpu::matvec(ty, w, n_in, n_out, &x1).expect("cuda matvec m=1");
-        let w_f32 = allpaka_gguf::dequant::dequant(ty, w, n_out * n_in).unwrap();
+        let w_f32 = allpaka_dtype::dequant::dequant(ty, w, n_out * n_in).unwrap();
         let q8_m1 = matches!(ty, GgmlType::Q4K | GgmlType::Q6K)
             && std::env::var("ALLPAKA_Q8")
                 .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"));
@@ -257,7 +257,7 @@ fn gemm_q4k_q6k_parity() {
         .pop()
         .unwrap();
         assert_eq!(got.len(), m * n_out);
-        let w_f32 = allpaka_gguf::dequant::dequant(ty, w, n_out * n_in).unwrap();
+        let w_f32 = allpaka_dtype::dequant::dequant(ty, w, n_out * n_in).unwrap();
         // m >= MM_MIN_M goes through the GEMM path: f16 dequant + cuBLASLt by
         // default, or ggml MMQ (Q8 activations) when that library is loaded.
         // Compare against float*W with a tolerance that also covers Q8
@@ -373,7 +373,7 @@ fn gemm_every_dq_fmt_matches_cpu_dequant() {
         .unwrap_or_else(|| panic!("cuda gemm {ty:?}"))
         .pop()
         .unwrap();
-        let w_f32 = allpaka_gguf::dequant::dequant(ty, w, n_out * n_in).unwrap();
+        let w_f32 = allpaka_dtype::dequant::dequant(ty, w, n_out * n_in).unwrap();
         for row in 0..m {
             let xr = &x[row * n_in..(row + 1) * n_in];
             for j in 0..n_out {

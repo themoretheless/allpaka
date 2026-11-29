@@ -1,6 +1,6 @@
 //! Q8 activation quantisation and integer `i8×i8` dot product kernels.
 
-use allpaka_gguf::dequant;
+use allpaka_dtype::dequant;
 
 /// Activations quantised to signed 8-bit in blocks of 32:
 /// `x[b*32+l] ≈ d[b] * q[b*32+l]`.

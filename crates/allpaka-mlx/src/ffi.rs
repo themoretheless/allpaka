@@ -90,30 +90,17 @@ mod ffi_stubs {
 #[cfg(not(feature = "libmlx"))]
 pub use ffi_stubs::*;
 
-/// Allpaka-side representation of GgmlType for FFI.
-#[allow(non_camel_case_types)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u32)]
-pub enum GgmlType {
-    F32 = 0,
-    F16 = 1,
-    Q4_0 = 2,
-    Q4_1 = 3,
-    Q5_0 = 6,
-    Q5_1 = 7,
-    Q8_0 = 8,
-    Q6_K = 14,
-    MlxQ4 = 100, // MLX affine 4-bit
-    MlxQ8 = 101, // MLX affine 8-bit
-}
+pub use allpaka_dtype::GgmlType;
 
 impl From<GgmlType> for mlx_dtype_t {
     fn from(t: GgmlType) -> Self {
         match t {
+            GgmlType::F16 => mlx_dtype_t::FLOAT16,
+            GgmlType::BF16 => mlx_dtype_t::BFLOAT16,
             GgmlType::MlxQ4 => mlx_dtype_t::MLX_Q4_AFFINE,
             GgmlType::MlxQ8 => mlx_dtype_t::MLX_Q8_AFFINE,
-            GgmlType::Q4_0 => mlx_dtype_t::Q4_0,
             GgmlType::Q8_0 => mlx_dtype_t::Q8_0,
+            GgmlType::Other(2) => mlx_dtype_t::Q4_0,
             _ => mlx_dtype_t::FLOAT32,
         }
     }

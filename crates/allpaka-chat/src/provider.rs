@@ -404,49 +404,58 @@ pub fn body_with_effort(
             if m.content.is_empty() && m.tool_calls.is_empty() && m.images.is_empty() {
                 continue;
             }
-            let mut item = serde_json::to_value(m).unwrap();
-            item.as_object_mut().unwrap().remove("images");
-            item.as_object_mut().unwrap().remove("truncated");
-            item.as_object_mut()
-                .unwrap()
-                .remove("incomplete_tool_calls");
-            item.as_object_mut().unwrap().remove("provider");
-            item.as_object_mut().unwrap().remove("model");
-            // Per-agent swarm reports are local transcript data, never a wire field.
-            item.as_object_mut().unwrap().remove("swarm");
-            item.as_object_mut().unwrap().remove("citations");
-            item.as_object_mut().unwrap().remove("context_budget");
-            let same_router = p.id == "openrouter"
-                && m.provider.as_deref() == Some(p.id.as_str())
-                && m.model.as_deref() == Some(model)
-                && !m.truncated;
-            if !same_router {
-                item.as_object_mut().unwrap().remove("reasoning_details");
-            } else if m.reasoning_details.is_empty() {
-                if let Some(reasoning) = &m.reasoning_content {
-                    item["reasoning"] = json!(reasoning);
-                }
-            }
-            if !["deepseek", "kimi"].contains(&p.id.as_str())
-                || m.provider.as_deref() != Some(p.id.as_str())
-            {
-                item.as_object_mut().unwrap().remove("reasoning_content");
-            }
-            if p.id != "gemini" || m.provider.as_deref() != Some(p.id.as_str()) {
-                if let Some(calls) = item.get_mut("tool_calls").and_then(Value::as_array_mut) {
-                    for c in calls {
-                        c.as_object_mut().unwrap().remove("extra_content");
-                    }
-                }
-            }
+            let mut obj = serde_json::Map::new();
+            obj.insert("role".into(), json!(m.role));
             if !m.images.is_empty() {
                 let mut content = vec![json!({"type":"text","text":m.content})];
                 for i in &m.images {
                     content.push(json!({"type":"image_url","image_url":{"url":format!("data:{};base64,{}",i.mime,i.data)}}));
                 }
-                item["content"] = json!(content);
+                obj.insert("content".into(), Value::Array(content));
+            } else {
+                obj.insert("content".into(), json!(m.content));
             }
-            wire.push(item);
+            if !m.tool_calls.is_empty() {
+                let allow_extra = p.id == "gemini" && m.provider.as_deref() == Some(p.id.as_str());
+                let calls = m
+                    .tool_calls
+                    .iter()
+                    .map(|c| {
+                        if allow_extra {
+                            serde_json::to_value(c).unwrap()
+                        } else {
+                            let mut call = serde_json::to_value(c).unwrap();
+                            if let Some(map) = call.as_object_mut() {
+                                map.remove("extra_content");
+                            }
+                            call
+                        }
+                    })
+                    .collect();
+                obj.insert("tool_calls".into(), Value::Array(calls));
+            }
+            if let Some(id) = &m.tool_call_id {
+                obj.insert("tool_call_id".into(), json!(id));
+            }
+            let same_router = p.id == "openrouter"
+                && m.provider.as_deref() == Some(p.id.as_str())
+                && m.model.as_deref() == Some(model)
+                && !m.truncated;
+            if same_router {
+                if !m.reasoning_details.is_empty() {
+                    obj.insert("reasoning_details".into(), json!(m.reasoning_details));
+                } else if let Some(reasoning) = &m.reasoning_content {
+                    obj.insert("reasoning".into(), json!(reasoning));
+                }
+            }
+            if ["deepseek", "kimi"].contains(&p.id.as_str())
+                && m.provider.as_deref() == Some(p.id.as_str())
+            {
+                if let Some(rc) = &m.reasoning_content {
+                    obj.insert("reasoning_content".into(), json!(rc));
+                }
+            }
+            wire.push(Value::Object(obj));
         }
         let mut body = json!({"model":model,"messages":wire,"stream":true});
         // Avoid unsupported temperature/reasoning defaults across model families.

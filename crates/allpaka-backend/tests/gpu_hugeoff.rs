@@ -13,7 +13,7 @@
 #![cfg(target_os = "macos")]
 
 use allpaka_backend::{gpu, QuantMat};
-use allpaka_gguf::GgmlType;
+use allpaka_dtype::GgmlType;
 
 #[test]
 #[ignore = "allocates 5 GiB; run explicitly"]

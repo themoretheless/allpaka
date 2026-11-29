@@ -122,4 +122,20 @@ impl<'a> Model<'a> {
             decode: DecodeOptions::from_env(),
         }
     }
+
+    /// Number of trunk layers with active KV caches (full attention).
+    pub fn kv_layer_count(&self) -> usize {
+        self.layers
+            .iter()
+            .filter(|l| l.mixer.attn().is_some())
+            .count()
+    }
+
+    /// Number of trunk layers with active SSM state (gated delta net).
+    pub fn ssm_layer_count(&self) -> usize {
+        self.layers
+            .iter()
+            .filter(|l| l.mixer.gdn().is_some())
+            .count()
+    }
 }

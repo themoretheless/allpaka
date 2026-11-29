@@ -11,7 +11,7 @@
 #![cfg(all(feature = "cuda", not(target_os = "macos")))]
 
 use allpaka_backend::gpu;
-use allpaka_gguf::GgmlType;
+use allpaka_dtype::GgmlType;
 
 const PAGE: usize = 16384;
 

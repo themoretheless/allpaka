@@ -4,15 +4,23 @@
 //! geometry, and K-quant scale unpacking so `allpaka-gguf`, `allpaka-mlx`, and
 //! `allpaka-backend` share a single zero-duplication foundation.
 
+pub mod dequant;
+
 use std::fmt;
 
-/// Error returned when computing expected byte size for a tensor of [`GgmlType`].
+/// Error returned when computing expected byte size or dequantising a tensor of [`GgmlType`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DtypeError {
     UnsupportedType(GgmlType),
     UnalignedElementCount {
         elements: usize,
         block_elements: usize,
+    },
+    ByteLengthMismatch {
+        ty: GgmlType,
+        elements: usize,
+        expected: usize,
+        got: usize,
     },
 }
 
@@ -26,6 +34,15 @@ impl fmt::Display for DtypeError {
             } => write!(
                 f,
                 "{elements} elements is not a whole number of {block_elements}-element blocks"
+            ),
+            DtypeError::ByteLengthMismatch {
+                ty,
+                elements,
+                expected,
+                got,
+            } => write!(
+                f,
+                "expected {expected} bytes for {elements} elements of {ty:?}, got {got}"
             ),
         }
     }

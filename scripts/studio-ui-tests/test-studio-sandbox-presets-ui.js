@@ -1,12 +1,12 @@
+const { appSource, webSource } = require('./harness');
 const assert = require('assert');
-const fs = require('fs');
 const vm = require('vm');
 
-const appSource = fs.readFileSync('crates/allpaka-chat/web/app.js', 'utf8');
-const settingsFn = appSource.split('\n').find((line) => line.startsWith('function settings()'));
+const source = appSource();
+const settingsFn = source.split('\n').find((line) => line.startsWith('function settings()'));
 assert(settingsFn, 'Expected single-line function settings() in app.js');
 
-const harnessSrc = fs.readFileSync('crates/allpaka-chat/web/harness-ext.js', 'utf8');
+const harnessSrc = webSource('harness-ext.js');
 
 const elements = {};
 const stubEl = () => ({ value: '', checked: false });

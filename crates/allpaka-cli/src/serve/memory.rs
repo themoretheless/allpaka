@@ -26,17 +26,29 @@ pub(super) fn session_bytes(
     capacity: usize,
 ) -> anyhow::Result<u64> {
     let c = &model.config;
-    let layers = u128::from(c.n_layers);
+    let kv_layers = u128::from(model.kv_layer_count() as u64);
+    let ssm_layers = u128::from(model.ssm_layer_count() as u64);
     let page = |bytes: u128| bytes.div_ceil(16384) * 16384;
-    // Keys and values for every layer, plus the zero tail a decode attention
-    // slot may read past the last layer.
-    let tail = allpaka_model::kv::slot_tail_rows(capacity) as u128;
-    let kv = page((layers * capacity as u128 * 2 + tail) * c.kv_dim() as u128 * 2);
+    // Keys and values for active attention layers, plus the zero tail a decode
+    // attention slot may read past the last active layer.
+    let tail = if kv_layers > 0 {
+        allpaka_model::kv::slot_tail_rows(capacity) as u128
+    } else {
+        0
+    };
+    let kv = if kv_layers > 0 {
+        page((kv_layers * capacity as u128 * 2 + tail) * c.kv_dim() as u128 * 2)
+    } else {
+        0
+    };
     let ssm = c.ssm.as_ref().map_or(0, |s| {
+        if ssm_layers == 0 {
+            return 0;
+        }
         let channels = u128::from(s.d_inner) + 2 * u128::from(s.n_group) * u128::from(s.d_state);
         let conv = u128::from(s.d_conv.saturating_sub(1)) * channels;
         let state = u128::from(s.dt_rank) * u128::from(s.d_state).pow(2);
-        page(layers * (conv + state) * 4)
+        page(ssm_layers * (conv + state) * 4)
     });
     let rope = capacity as u128 * u128::from(c.rope_dim / 2) * 8 * 2;
     Ok(u64::try_from(kv + ssm + rope)?)

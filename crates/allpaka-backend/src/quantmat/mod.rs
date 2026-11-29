@@ -14,8 +14,8 @@ mod kernel_tests;
 pub(crate) mod q8_acts;
 
 use crate::ops::dot;
+use allpaka_dtype::dequant;
 use allpaka_dtype::GgmlType;
-use allpaka_gguf::dequant;
 use anyhow::{bail, Result};
 use dot_f32::{
     as_f32, dot_bf16, dot_f16, dot_q2_k, dot_q3_k, dot_q4_k, dot_q5_0, dot_q5_k, dot_q6_k, dot_q8_0,
@@ -751,7 +751,7 @@ mod tests {
         let bits = half_bits(d);
         out[0..2].copy_from_slice(&bits.to_le_bytes());
         let mut exact = [0f32; 32];
-        let d_back = allpaka_gguf::dequant::f16_to_f32(bits);
+        let d_back = allpaka_dtype::dequant::f16_to_f32(bits);
         for (i, v) in values.iter().enumerate() {
             let q = (v * id).round().clamp(-127.0, 127.0) as i8;
             out[2 + i] = q as u8;
