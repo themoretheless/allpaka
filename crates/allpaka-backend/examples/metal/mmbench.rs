@@ -145,19 +145,26 @@ fn main() {
         let block = match fmt.as_str() {
             "q8_0" => 34usize, // d f16 + 32 quants
             "q5_k" => 176,
-            _ => 144, // q4_k: d, dmin, 12 scale bytes, 128 quants
+            "q6_k" => 210, // ql[128] + qh[64] + scales[16] + d[2]
+            _ => 144,      // q4_k: d, dmin, 12 scale bytes, 128 quants
         };
         for chunk in w.chunks_mut(block) {
             for b in chunk.iter_mut() {
                 *b = 0x77;
             }
-            chunk[0] = 0x00;
-            chunk[1] = 0x3C; // d = 1.0
-            if block != 34 {
-                chunk[2] = 0x00;
-                chunk[3] = 0x00; // dmin = 0
-                for b in &mut chunk[4..block.min(16)] {
-                    *b = 0x11; // sub-scales
+            if block == 210 {
+                chunk[192..208].fill(1);
+                chunk[208] = 0x00;
+                chunk[209] = 0x3C; // d = 1.0
+            } else {
+                chunk[0] = 0x00;
+                chunk[1] = 0x3C; // d = 1.0
+                if block != 34 {
+                    chunk[2] = 0x00;
+                    chunk[3] = 0x00; // dmin = 0
+                    for b in &mut chunk[4..block.min(16)] {
+                        *b = 0x11; // sub-scales
+                    }
                 }
             }
         }

@@ -1,8 +1,6 @@
 //! CPU/GPU causal grouped-query attention (`GQA`), QK-norm, RoPE, and KV store.
 
-use super::{
-    cpu_attn_enabled, cpu_threads, loader::add_bias_rows, trace, AttnBias, AttnWeights, Model,
-};
+use super::{cpu_threads, loader::add_bias_rows, trace, AttnBias, AttnWeights, Model};
 use crate::config::{Config, RopeStyle};
 use crate::kv::KvCache;
 use crate::profile;
@@ -36,7 +34,10 @@ pub(crate) struct AttnInputs<'r> {
 pub(crate) enum AttnMode {
     /// A trunk layer: append to the cache, GPU attention allowed. A traced
     /// layer reports its intermediate tensors.
-    Trunk { trace_layer: Option<usize> },
+    Trunk {
+        trace_layer: Option<usize>,
+        cpu_attn: bool,
+    },
     /// The MTP block: rewrite its cache slot in place, CPU attention only.
     Mtp,
 }
@@ -46,11 +47,17 @@ impl AttnMode {
         matches!(self, AttnMode::Mtp)
     }
     fn allow_gpu_attend(self) -> bool {
-        matches!(self, AttnMode::Trunk { .. })
+        matches!(
+            self,
+            AttnMode::Trunk {
+                cpu_attn: false,
+                ..
+            }
+        )
     }
     fn trace_layer(self) -> Option<usize> {
         match self {
-            AttnMode::Trunk { trace_layer } => trace_layer,
+            AttnMode::Trunk { trace_layer, .. } => trace_layer,
             AttnMode::Mtp => None,
         }
     }
@@ -201,7 +208,7 @@ impl<'a> Model<'a> {
         let scale = 1.0 / (head_dim as f32).sqrt();
         // A sliding window is a later start row: each GPU request shifts its
         // K/V offsets to the first row it may see and shortens its count.
-        let cpu_only = !allow_gpu_attend || cpu_attn_enabled();
+        let cpu_only = !allow_gpu_attend;
         let first_seen = |pos: usize| window.map_or(0, |w| (pos + 1).saturating_sub(w));
 
         // Single-token decode path: try fused attend + wo projection on GPU when !gate_in_q.

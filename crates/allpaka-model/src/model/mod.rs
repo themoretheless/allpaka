@@ -158,19 +158,35 @@ pub(crate) fn gdn_zero_enabled() -> bool {
     *Z.get_or_init(|| std::env::var_os("ALLPAKA_GDN_ZERO").is_some())
 }
 
-#[inline]
-pub(crate) fn cpu_attn_enabled() -> bool {
-    std::env::var_os("ALLPAKA_CPU_ATTN").is_some()
+/// Decode path toggles captured once per [`Session`] from the environment
+/// (`ALLPAKA_CPU_ATTN`, `ALLPAKA_NO_TOKENBUF`, `ALLPAKA_NO_ARGMAX`,
+/// `ALLPAKA_GREEDY_CHAIN`), avoiding per-token `std::env` locks on the hot path
+/// while allowing tests to switch modes between sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeOptions {
+    pub cpu_attn: bool,
+    pub no_tokenbuf: bool,
+    pub no_argmax: bool,
+    pub greedy_chain: bool,
 }
 
-#[inline]
-pub(crate) fn no_tokenbuf_enabled() -> bool {
-    std::env::var_os("ALLPAKA_NO_TOKENBUF").is_some()
+impl DecodeOptions {
+    pub fn from_env() -> Self {
+        Self {
+            cpu_attn: std::env::var_os("ALLPAKA_CPU_ATTN").is_some(),
+            no_tokenbuf: std::env::var_os("ALLPAKA_NO_TOKENBUF").is_some(),
+            no_argmax: std::env::var_os("ALLPAKA_NO_ARGMAX").is_some(),
+            greedy_chain: std::env::var("ALLPAKA_GREEDY_CHAIN")
+                .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+                .unwrap_or(true),
+        }
+    }
 }
 
-#[inline]
-pub(crate) fn no_argmax_enabled() -> bool {
-    std::env::var_os("ALLPAKA_NO_ARGMAX").is_some()
+impl Default for DecodeOptions {
+    fn default() -> Self {
+        Self::from_env()
+    }
 }
 
 #[inline]
@@ -205,13 +221,6 @@ pub(crate) fn skip_host_rope_enabled() -> bool {
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false)
     })
-}
-
-#[inline]
-pub(crate) fn greedy_chain_enabled() -> bool {
-    std::env::var("ALLPAKA_GREEDY_CHAIN")
-        .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
-        .unwrap_or(true)
 }
 
 #[inline]

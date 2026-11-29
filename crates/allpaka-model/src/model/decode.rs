@@ -3,9 +3,8 @@
 use super::attention::{AttnInputs, AttnLayer, AttnMode};
 use super::moe::RoutingPolicy;
 use super::{
-    attn_zero_enabled, cpu_attn_enabled, greedy_chain_enabled, moe::Ffn, moe_zero_enabled,
-    no_argmax_enabled, no_tokenbuf_enabled, skip_host_rope_enabled, tokenbuf_debug_enabled, Model,
-    Session,
+    attn_zero_enabled, moe::Ffn, moe_zero_enabled, skip_host_rope_enabled, tokenbuf_debug_enabled,
+    Model, Session,
 };
 use crate::config::{Gating, RopeStyle};
 use crate::profile;
@@ -146,7 +145,7 @@ impl<'a> Model<'a> {
         let dbg = tokenbuf_debug_enabled();
         let c = &self.config;
         let m = tokens.len();
-        if m == 0 || m > 8 || no_tokenbuf_enabled() || c.gemma.is_some() {
+        if m == 0 || m > 8 || s.decode.no_tokenbuf || c.gemma.is_some() {
             return Ok(None);
         }
         if self.output_norm_raw.is_empty() {
@@ -398,8 +397,8 @@ impl<'a> Model<'a> {
         // which remains the reference this path is tested against.
         if matches!(c.rope_style, RopeStyle::Neox)
             && pos < s.kv.capacity()
-            && !cpu_attn_enabled()
-            && !no_tokenbuf_enabled()
+            && !s.decode.cpu_attn
+            && !s.decode.no_tokenbuf
         {
             let dbg = tokenbuf_debug_enabled();
             if let Some(allpaka_backend::gpu::TokenOut::Logits(logits)) =
@@ -457,7 +456,7 @@ impl<'a> Model<'a> {
         let mut x = hidden.to_vec();
         let mut h = vec![0.0f32; c.hidden as usize];
         s.ensure_rope_cache(&self.rope_inv_freq, pos + 1);
-        let cpu_attn = cpu_attn_enabled();
+        let cpu_attn = s.decode.cpu_attn;
         // Gemma 3's local layers rotate with their own base: one row, here.
         let rope_swa: Vec<[f32; 2]> = self
             .rope_inv_freq_swa
@@ -573,7 +572,10 @@ impl<'a> Model<'a> {
                 },
                 &mut s.kv,
                 li,
-                AttnMode::Trunk { trace_layer: None },
+                AttnMode::Trunk {
+                    trace_layer: None,
+                    cpu_attn,
+                },
             )?;
             if attn_zero_enabled() {
                 projected.iter_mut().for_each(|v| *v = 0.0);
@@ -612,9 +614,9 @@ impl<'a> Model<'a> {
         if token < c.vocab
             && matches!(c.rope_style, RopeStyle::Neox)
             && pos < s.kv.capacity()
-            && !cpu_attn_enabled()
-            && !no_tokenbuf_enabled()
-            && !no_argmax_enabled()
+            && !s.decode.cpu_attn
+            && !s.decode.no_tokenbuf
+            && !s.decode.no_argmax
         {
             if let Some(allpaka_backend::gpu::TokenOut::Argmax(next)) =
                 self.forward_token_gpu(token, s, pos, true)?
@@ -636,7 +638,7 @@ impl<'a> Model<'a> {
         if n == 0 {
             return Ok(Vec::new());
         }
-        if greedy_chain_enabled() && n > 1 {
+        if s.decode.greedy_chain && n > 1 {
             if let Some(out) = self.try_forward_greedy_chain(token, s, n)? {
                 return Ok(out);
             }
@@ -662,9 +664,9 @@ impl<'a> Model<'a> {
             || c.gemma.is_some()
             || !matches!(c.rope_style, RopeStyle::Neox)
             || pos + n > s.kv.capacity()
-            || cpu_attn_enabled()
-            || no_tokenbuf_enabled()
-            || no_argmax_enabled()
+            || s.decode.cpu_attn
+            || s.decode.no_tokenbuf
+            || s.decode.no_argmax
         {
             return Ok(None);
         }

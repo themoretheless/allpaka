@@ -221,7 +221,7 @@ flags! {
     dual_moe: bool = false, env "ALLPAKA_DUAL", present;
     no_route_fused: bool = false, env "ALLPAKA_NO_ROUTE_FUSED", present;
     pf_combine_resnorm: bool = true, env "ALLPAKA_PF_COMBINE_RESNORM", on;
-    pf_fused_qk: bool = true, env "ALLPAKA_PF_FQK", on;
+    pf_fused_qk: bool = false, env "ALLPAKA_PF_FQK", set;
     pf_split: bool = false, env "ALLPAKA_PF_SPLIT", present;
     pf_chain: bool = false, env "ALLPAKA_PF_CHAIN", present;
     ffn_split: bool = false, env "ALLPAKA_FFN_SPLIT", present;

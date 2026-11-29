@@ -3,9 +3,9 @@
 use super::attention::{AttnInputs, AttnLayer, AttnMode};
 use super::moe::RoutingPolicy;
 use super::{
-    attn_zero_enabled, cpu_attn_enabled,
+    attn_zero_enabled,
     moe::{route_gated_into_slice, Ffn},
-    moe_zero_enabled, no_tokenbuf_enabled, prefuse_enabled, trace, Model, Session,
+    moe_zero_enabled, prefuse_enabled, trace, Model, Session,
 };
 use crate::config::{Gating, RopeStyle};
 use crate::profile;
@@ -118,9 +118,8 @@ impl<'a> Model<'a> {
             .collect();
         // Gemma 3 (sandwich norms, GeGLU, sliding window) is not in the fused
         // kernels; it takes the step-by-step batch path below.
-        let attn_block_ok = matches!(c.rope_style, RopeStyle::Neox)
-            && !cpu_attn_enabled()
-            && !no_tokenbuf_enabled();
+        let attn_block_ok =
+            matches!(c.rope_style, RopeStyle::Neox) && !s.decode.cpu_attn && !s.decode.no_tokenbuf;
         // Gemma's local layers past the window need the flash-attention mask
         // to carry the window (`set_attn_window`); without it they fit only
         // while the window covers the chunk.
@@ -294,6 +293,7 @@ impl<'a> Model<'a> {
                 li,
                 AttnMode::Trunk {
                     trace_layer: Some(li),
+                    cpu_attn: s.decode.cpu_attn,
                 },
             )?;
             if attn_zero_enabled() {

@@ -21,7 +21,7 @@
 
 use super::attention::{AttnInputs, AttnLayer, AttnMode};
 use super::moe::Ffn;
-use super::{cpu_attn_enabled, no_tokenbuf_enabled, Model, Session};
+use super::{Model, Session};
 use crate::config::RopeStyle;
 use allpaka_backend::{ops, quantmat::QuantMat};
 use anyhow::{bail, Result};
@@ -106,7 +106,10 @@ impl Model<'_> {
                     },
                     &mut s.kv,
                     li,
-                    AttnMode::Trunk { trace_layer: None },
+                    AttnMode::Trunk {
+                        trace_layer: None,
+                        cpu_attn: s.decode.cpu_attn,
+                    },
                 )?;
                 ops::add_assign_slice(&mut xs[i * hidden..(i + 1) * hidden], &projected);
             }
@@ -146,8 +149,9 @@ impl Model<'_> {
         if !allpaka_backend::gpu::is_attached()
             || !dense
             || !matches!(c.rope_style, RopeStyle::Neox)
-            || cpu_attn_enabled()
-            || no_tokenbuf_enabled()
+            || sessions
+                .iter()
+                .any(|s| s.decode.cpu_attn || s.decode.no_tokenbuf)
             || std::env::var_os("ALLPAKA_NO_MULTI_FUSED").is_some()
         {
             return Ok(None);

@@ -1,6 +1,6 @@
 //! Mutable decode session state (`KV`, `SSM`, and precomputed RoPE tables).
 
-use super::Model;
+use super::{DecodeOptions, Model};
 use crate::kv::KvCache;
 
 /// Mutable decode state: the cache plus the implicit position.
@@ -10,6 +10,7 @@ pub struct Session {
     pub(crate) rope_cache_pairs: usize,
     /// Present only for models with gated-delta-net layers (qwen35moe).
     pub ssm: Option<crate::kv::SsmCache>,
+    pub(crate) decode: DecodeOptions,
 }
 
 impl Session {
@@ -21,6 +22,16 @@ impl Session {
     /// Most tokens this session can ever hold.
     pub fn capacity(&self) -> usize {
         self.kv.capacity()
+    }
+
+    /// Decode path switches snapshotted for this session.
+    pub fn decode_options(&self) -> DecodeOptions {
+        self.decode
+    }
+
+    /// Override decode path switches for this session.
+    pub fn set_decode_options(&mut self, decode: DecodeOptions) {
+        self.decode = decode;
     }
 
     /// Roll the session back to its first `keep` tokens.
@@ -79,6 +90,7 @@ impl<'a> Model<'a> {
                     s.d_state as usize,
                 )
             }),
+            decode: DecodeOptions::from_env(),
         }
     }
 
@@ -107,6 +119,7 @@ impl<'a> Model<'a> {
                     s.d_state as usize,
                 )
             }),
+            decode: DecodeOptions::from_env(),
         }
     }
 }
