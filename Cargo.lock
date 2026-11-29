@@ -67,7 +67,6 @@ name = "allpaka-backend"
 version = "0.1.0"
 dependencies = [
  "allpaka-dtype",
- "allpaka-gguf",
  "anyhow",
  "block",
  "cudarc",
