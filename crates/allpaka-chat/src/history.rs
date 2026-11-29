@@ -189,8 +189,8 @@ pub async fn import(State(app): State<App>, Json(input): Json<Import>) -> ApiRes
         settings.guardrails = None;
         settings.prepared_guardrails = None;
         settings.mode = Mode::Chat;
-        settings.sandbox_mode = crate::sandbox::SandboxMode::Unsandboxed;
-        settings.approval_policy = crate::sandbox::ApprovalPolicy::Never;
+        settings.sandbox_mode = crate::sandbox::SandboxMode::ReadOnly;
+        settings.approval_policy = crate::sandbox::ApprovalPolicy::Commands;
         settings.permission_preset = None;
         settings.team_mode = false;
         settings.max_steps = settings.max_steps.clamp(1, 50);

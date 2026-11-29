@@ -84,12 +84,33 @@ pub(crate) fn resolve_fallback_routes(
     Ok(routes)
 }
 
-/// All validation (settings, images, guardrails, conversation budget) happens
-/// before `provider::generate` runs, so any failure returned by
-/// `provider::generate` is a transport, timeout, rate-limit, quota, or
-/// upstream stream error eligible for explicit fallback routing.
-pub(crate) fn is_failover_eligible(_err: &anyhow::Error) -> bool {
-    true
+/// Fallback routing only applies to failures another provider could plausibly
+/// avoid: timeouts, connection errors, HTTP 429/5xx and a stream that
+/// disconnected mid-response. Auth, validation and 4xx errors are returned as is.
+pub(crate) fn is_failover_eligible(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(e) = cause.downcast_ref::<reqwest::Error>() {
+            if e.is_timeout() || e.is_connect() || e.is_body() || e.is_request() {
+                return true;
+            }
+            if let Some(status) = e.status() {
+                return status.as_u16() == 429 || status.is_server_error();
+            }
+        }
+        if cause.is::<tokio::time::error::Elapsed>() {
+            return true;
+        }
+    }
+    let text = err.to_string();
+    if text.contains("Provider stream disconnected")
+        || text.starts_with("Provider connection failed")
+    {
+        return true;
+    }
+    text.split("HTTP ")
+        .skip(1)
+        .filter_map(|rest| rest.get(..3)?.parse::<u16>().ok())
+        .any(|code| code == 429 || (500..600).contains(&code))
 }
 
 pub fn defaults() -> Vec<Provider> {
@@ -1549,6 +1570,24 @@ mod tests {
         assert_eq!(u["input_tokens"], 20);
         assert_eq!(u["output_tokens"], 5);
     }
+    #[test]
+    fn failover_only_for_transient_failures() {
+        for msg in [
+            "OpenAI: HTTP 429 Too Many Requests. Check API key",
+            "OpenAI: HTTP 503 Service Unavailable. Check API key",
+            "Provider stream disconnected before completion; partial text was retained",
+        ] {
+            assert!(is_failover_eligible(&anyhow::anyhow!(msg)), "{msg}");
+        }
+        for msg in [
+            "OpenAI: HTTP 401 Unauthorized. Check API key",
+            "OpenAI: HTTP 400 Bad Request. Check API key",
+            "Malformed tool arguments",
+        ] {
+            assert!(!is_failover_eligible(&anyhow::anyhow!(msg)), "{msg}");
+        }
+    }
+
     #[test]
     fn token_limit_preserves_text_reasoning_usage_without_executing_partial_tools() {
         for reason in ["length", "max_tokens"] {

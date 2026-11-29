@@ -7,7 +7,16 @@ pub(crate) fn routes(app: App) -> Router {
     Router::new()
         .route(
             "/",
-            get(|| async { Html(include_str!("../../web/index.html")) }),
+            get(|State(app): State<App>| async move {
+                Html(include_str!("../../web/index.html").replacen(
+                    "<head>",
+                    &format!(
+                        "<head>\n  <meta name=\"allpaka-token\" content=\"{}\">",
+                        app.api_token
+                    ),
+                    1,
+                ))
+            }),
         )
         .route(
             "/app.js",
@@ -551,10 +560,15 @@ pub(crate) async fn guard(
     };
     let mutation = req.method() != axum::http::Method::GET && !is_webhook_trigger;
     let intent_ok = !mutation
-        || req
+        || (req
             .headers()
             .get("x-allpaka-client")
-            .is_some_and(|v| v == "studio");
+            .is_some_and(|v| v == "studio")
+            && req
+                .headers()
+                .get("x-allpaka-token")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| crate::ptc::constant_time_eq(v, &app.api_token)));
     if !host_ok || !origin_ok || !site_ok || !intent_ok {
         return error(StatusCode::FORBIDDEN, "Use the local Studio page").into_response();
     }
@@ -564,4 +578,23 @@ pub(crate) async fn guard(
     h.insert("x-content-type-options", "nosniff".parse().unwrap());
     h.insert("content-security-policy","default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'".parse().unwrap());
     response
+}
+
+/// Store the API token where only the local user can read it, for the SDK and
+/// scripts. The data dir is hidden from sandboxed commands.
+pub(crate) fn write_token_file(data: &std::path::Path, token: &str) -> Result<()> {
+    use std::io::Write;
+    let path = data.join("studio.token");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600);
+        if path.exists() {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    options.open(&path)?.write_all(token.as_bytes())?;
+    Ok(())
 }

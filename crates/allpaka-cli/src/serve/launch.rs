@@ -35,6 +35,16 @@ pub fn list_models() -> Vec<Value> {
     found
 }
 
+/// [`schedule`] restricted to a model the catalog lists, so a request cannot
+/// point the relaunch at an arbitrary file.
+pub fn schedule_known(path: &str) -> Result<()> {
+    check_model_path(path)?;
+    if !list_models().iter().any(|entry| entry["path"] == path) {
+        bail!("model is not in the catalog: {path}");
+    }
+    schedule(path, "")
+}
+
 pub fn schedule(path: &str, bind: &str) -> Result<()> {
     let model = check_model_path(path)?;
     let bind = if bind.is_empty() {
@@ -49,11 +59,14 @@ pub fn schedule(path: &str, bind: &str) -> Result<()> {
         bail!("refusing bind address {bind}");
     }
     let exe = std::env::current_exe().context("locating allpaka executable")?;
-    let log = std::env::temp_dir().join("allpaka-serve.log");
+    // A private directory with an unpredictable name: fixed names in the
+    // shared temp dir let another local user pre-create or swap the script.
+    let dir = private_temp_dir()?;
+    let log = dir.join("allpaka-serve.log");
 
     #[cfg(windows)]
     let script_path = {
-        let bat = std::env::temp_dir().join("allpaka-relaunch.cmd");
+        let bat = dir.join("allpaka-relaunch.cmd");
         let cuda = std::env::var("CUDA_PATH").unwrap_or_default();
         let cuda_line = if cuda.is_empty() {
             String::new()
@@ -69,13 +82,13 @@ pub fn schedule(path: &str, bind: &str) -> Result<()> {
             model.display(),
             log.display(),
         );
-        std::fs::write(&bat, script).with_context(|| format!("writing {}", bat.display()))?;
+        write_new(&bat, &script)?;
         bat
     };
 
     #[cfg(not(windows))]
     let script_path = {
-        let sh = std::env::temp_dir().join("allpaka-relaunch.sh");
+        let sh = dir.join("allpaka-relaunch.sh");
         let script = format!(
             "#!/bin/sh\nsleep 2\necho \"===== relaunch $(date) =====\" >> \"{}\"\n\"{}\" serve --bind {bind} --model \"{}\" >> \"{}\" 2>&1\n",
             log.display(),
@@ -83,12 +96,57 @@ pub fn schedule(path: &str, bind: &str) -> Result<()> {
             model.display(),
             log.display(),
         );
-        std::fs::write(&sh, script).with_context(|| format!("writing {}", sh.display()))?;
+        write_new(&sh, &script)?;
         sh
     };
 
     spawn_detached(&script_path)?;
     Ok(())
+}
+
+/// Create a fresh `allpaka-relaunch-<random>` directory (mode 0700 on Unix).
+fn private_temp_dir() -> Result<PathBuf> {
+    use std::hash::{BuildHasher, Hasher};
+    for _ in 0..16 {
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+        );
+        hasher.write_u32(std::process::id());
+        let dir = std::env::temp_dir().join(format!("allpaka-relaunch-{:016x}", hasher.finish()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error).with_context(|| format!("creating {}", dir.display())),
+        }
+    }
+    bail!("could not create a private relaunch directory")
+}
+
+/// Write `contents` to a file that must not exist yet (`O_EXCL`), mode 0700.
+fn write_new(path: &Path, contents: &str) -> Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o700);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    file.write_all(contents.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))
 }
 
 fn check_model_path(path: &str) -> Result<PathBuf> {

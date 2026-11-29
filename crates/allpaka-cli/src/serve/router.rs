@@ -15,7 +15,16 @@ pub(super) fn prepare_connection(
     max_context_tokens: usize,
     registry: &Arc<RequestRegistry>,
 ) -> Result<Option<(String, usize, QueuedConnection)>> {
-    let (request_line, body) = read_request(&mut stream)?;
+    let request = http::read_request_full(&mut stream)?;
+    if let Err((status, message)) = access::policy().check(&request) {
+        respond(&mut stream, status, &json!({ "error": message }))?;
+        return Ok(None);
+    }
+    let http::Request {
+        line: request_line,
+        body,
+        ..
+    } = request;
     match routes::classify(&request_line) {
         Some(Matched {
             route: Route::Health,
@@ -166,28 +175,54 @@ pub(super) fn dispatch_connection(
             &json!({"error": format!("unknown model: {model_name}")}),
         );
     };
-    let Some(service) = runtime.model(&model_name) else {
+    let Some(slot) = runtime.model(&model_name) else {
         anyhow::bail!("resolved model disappeared from registry: {model_name}");
     };
-    let mut service = service
-        .lock()
-        .map_err(|_| anyhow::anyhow!("model service lock poisoned: {model_name}"))?;
+    let mut service = match slot.lock() {
+        Ok(service) => service,
+        Err(poisoned) => {
+            // A previous request panicked mid-generation: the default chat
+            // may hold half-written KV, so reset it before serving again.
+            let mut service = poisoned.into_inner();
+            let ModelService { model, chat, .. } = &mut *service;
+            chat.sanitize_after_failure(model)?;
+            slot.clear_poison();
+            service
+        }
+    };
     let is_chat = matches!(route, Some(Route::ChatCompletions | Route::PromptPrewarm));
-    let session_id = connection
-        .request
-        .get("session_id")
-        .map(|value| {
-            value
-                .as_str()
-                .filter(|id| !id.is_empty() && id.len() <= 128)
-                .map(str::to_owned)
-                .context("session_id must be a non-empty string of at most 128 bytes")
-        })
-        .transpose()?;
+    let session_id = match connection.request.get("session_id") {
+        None => None,
+        Some(value) => match value
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 128)
+        {
+            Some(id) => Some(id.to_owned()),
+            None => {
+                let mut stream = connection.stream;
+                return respond(
+                    &mut stream,
+                    400,
+                    &json!({"error": "session_id must be a non-empty string of at most 128 bytes"}),
+                );
+            }
+        },
+    };
+    // Fallible setup happens before a named session is checked out, so an
+    // early return here cannot leave the session marked in use.
+    let mut template = Template::detect(&service.tokenizer)?;
+    if let Template::ChatMl {
+        force_think: enabled,
+        ..
+    } = &mut template
+    {
+        *enabled = service.force_think;
+    }
+    let mut error_stream = connection.stream.try_clone()?;
     let ModelService {
         model,
         tokenizer,
-        force_think,
+        force_think: _,
         chat: default_chat,
         sessions,
     } = &mut *service;
@@ -196,6 +231,8 @@ pub(super) fn dispatch_connection(
     // route; otherwise reuse `default_chat` across non-sessioned turns without
     // destroying its KV cache or allocating dummy 1-token sessions.
     let mut checked_out_session: Option<(String, ChatState, bool)> = None;
+    // Releases the in-use mark if this thread unwinds before check-in.
+    let mut _in_use: Option<InUseGuard> = None;
     if is_chat {
         if let Some(id) = session_id {
             // A worker generation (`interleave`) may still be running this
@@ -209,6 +246,7 @@ pub(super) fn dispatch_connection(
             }
             match check_out_named(sessions, &id, model, &default_chat.memory.budget()) {
                 Ok((session_chat, existed)) => {
+                    _in_use = Some(InUseGuard(id.clone()));
                     checked_out_session = Some((id, session_chat, existed));
                 }
                 Err((status, message)) => {
@@ -224,17 +262,8 @@ pub(super) fn dispatch_connection(
         None => default_chat,
     };
 
-    let mut template = Template::detect(tokenizer)?;
-    if let Template::ChatMl {
-        force_think: enabled,
-        ..
-    } = &mut template
-    {
-        *enabled = *force_think;
-    }
     let prefix_namespace = model_prefix_namespace(&model_name);
     let prefixes = runtime.prefixes();
-    let mut error_stream = connection.stream.try_clone()?;
     let outcome = handle(
         connection.stream,
         route,
@@ -264,28 +293,47 @@ pub(super) fn dispatch_connection(
             500
         };
         let body = json!({"error":error.to_string(), "request_id":connection.control.id});
-        if connection.control.streaming() {
-            write_sse_event(&mut error_stream, &body)?;
-            error_stream.write_all(b"data: [DONE]\n\n")?;
+        // Best effort: the client may already be gone, and that must not
+        // skip the state repair below.
+        let written = if connection.control.streaming() {
+            write_sse_event(&mut error_stream, &body)
+                .and_then(|()| Ok(error_stream.write_all(b"data: [DONE]\n\n")?))
         } else {
-            respond(&mut error_stream, status, &body)?;
+            respond(&mut error_stream, status, &body)
+        };
+        if let Err(write_error) = written {
+            println!(
+                "request {}: error reply not delivered: {write_error:#}",
+                connection.control.id
+            );
         }
     }
     close_politely(error_stream);
+    let mut repaired = Ok(());
     if is_chat {
         if !succeeded {
-            active_chat.sanitize_after_failure(model)?;
+            repaired = active_chat.sanitize_after_failure(model);
         }
         if let Some((id, session_chat, had_existing_session)) = checked_out_session {
             check_in_named(
                 sessions,
                 id,
                 session_chat,
-                succeeded || had_existing_session,
+                repaired.is_ok() && (succeeded || had_existing_session),
             );
         }
     }
-    Ok(())
+    repaired
+}
+
+/// Drops the in-use mark of a named session on unwind; a normal check-in
+/// releases it first, which makes this a no-op.
+struct InUseGuard(String);
+
+impl Drop for InUseGuard {
+    fn drop(&mut self) {
+        release_named(&self.0);
+    }
 }
 
 /// `POST /v1/requests/{id}/cancel`: 200 when a live request was cancelled,
@@ -313,7 +361,7 @@ fn catalog(stream: &TcpStream) -> Result<()> {
 fn relaunch(connection: QueuedConnection) -> Result<()> {
     let path = connection.request["path"].as_str().unwrap_or("");
     let mut stream = connection.stream;
-    match launch::schedule(path, "") {
+    match launch::schedule_known(path) {
         Ok(()) => {
             respond(&mut stream, 200, &json!({"status": "restarting"}))?;
             let _ = stream.flush();

@@ -5,6 +5,7 @@
 //! an agent framework pointed at this URL cannot tell it is not llama-server -
 //! same route, same response shape.
 
+mod access;
 mod handlers;
 mod http;
 mod inference;
@@ -42,7 +43,7 @@ pub(crate) use predict::{
 pub(crate) use sampler::Sampler;
 pub(crate) use session::{
     check_in_named, check_out_named, exact_prefix_snapshot, model_prefix_namespace, named_in_use,
-    prefix_key, ChatState, ModelService, NamedSessions, PrefixSnap,
+    prefix_key, release_named, ChatState, ModelService, NamedSessions, PrefixSnap,
 };
 pub(crate) use template::Template;
 
@@ -188,6 +189,10 @@ pub fn run(model_paths: &[std::path::PathBuf], bind: &str, limits: ServingLimits
             .map_err(|error| anyhow::anyhow!("installing model {name}: {error:?}"))?;
     }
     let listener = TcpListener::bind(bind).with_context(|| format!("binding {bind}"))?;
+    access::install(access::Policy::new(
+        bind,
+        std::env::var("ALLPAKA_API_KEY").ok(),
+    ));
     launch::remember_bind(bind);
     resources::start();
     println!(
@@ -216,14 +221,7 @@ pub fn run(model_paths: &[std::path::PathBuf], bind: &str, limits: ServingLimits
         }
 
         for (model_name, context_tokens, connection) in ready {
-            let mut rejection_stream = connection.stream.try_clone()?;
-            if let Err(error) = runtime.enqueue(model_name, context_tokens, connection) {
-                respond(
-                    &mut rejection_stream,
-                    429,
-                    &json!({"error":format!("scheduler: {error:?}")}),
-                )?;
-            }
+            enqueue_or_reject(&mut runtime, model_name, context_tokens, connection);
         }
 
         while runtime.queued() > 0 {
@@ -234,7 +232,9 @@ pub fn run(model_paths: &[std::path::PathBuf], bind: &str, limits: ServingLimits
                 let serving = scheduled.model.clone();
                 // What a worker would need, taken before dispatch locks the service.
                 let shared = runtime.model(&serving).map(|service| {
-                    let service = service.lock().unwrap();
+                    let service = service
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     interleave::Shared {
                         name: serving.clone(),
                         model: Arc::clone(&service.model),
@@ -289,30 +289,61 @@ pub fn run(model_paths: &[std::path::PathBuf], bind: &str, limits: ServingLimits
                         }
                     }
                 };
-                if let Err(error) = dispatch_connection(
-                    scheduled.model,
-                    scheduled.payload,
-                    &mut runtime,
-                    &rag_tools,
-                    Some(&interrupt),
-                ) {
-                    println!("request failed: {error:#}");
+                // A panic in one request must not take the server down; the
+                // poisoned model lock is repaired on its next use.
+                let mut panic_stream = scheduled.payload.stream.try_clone().ok();
+                let dispatched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    dispatch_connection(
+                        scheduled.model,
+                        scheduled.payload,
+                        &mut runtime,
+                        &rag_tools,
+                        Some(&interrupt),
+                    )
+                }));
+                match dispatched {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => println!("request failed: {error:#}"),
+                    Err(_) => {
+                        println!("request panicked");
+                        if let Some(stream) = panic_stream.as_mut() {
+                            let _ = respond(stream, 500, &json!({"error":"internal error"}));
+                        }
+                    }
                 }
                 if let Some(gate) = interleave::current() {
                     gate.leave();
                 }
                 interleave::set_turn(None);
                 for (name, context_tokens, connection) in pending.into_inner() {
-                    let mut rejection_stream = connection.stream.try_clone()?;
-                    if let Err(error) = runtime.enqueue(name, context_tokens, connection) {
-                        respond(
-                            &mut rejection_stream,
-                            429,
-                            &json!({"error":format!("scheduler: {error:?}")}),
-                        )?;
-                    }
+                    enqueue_or_reject(&mut runtime, name, context_tokens, connection);
                 }
             }
+        }
+    }
+}
+
+/// Queue a connection, or answer 429 when the scheduler refuses it. A client
+/// that already left only costs a log line, never the server.
+fn enqueue_or_reject(
+    runtime: &mut ServerRuntime,
+    model_name: String,
+    context_tokens: usize,
+    connection: QueuedConnection,
+) {
+    let rejection_stream = connection.stream.try_clone();
+    if let Err(error) = runtime.enqueue(model_name, context_tokens, connection) {
+        let replied = rejection_stream
+            .map_err(anyhow::Error::from)
+            .and_then(|mut stream| {
+                respond(
+                    &mut stream,
+                    429,
+                    &json!({"error":format!("scheduler: {error:?}")}),
+                )
+            });
+        if let Err(io_error) = replied {
+            println!("scheduler rejection not delivered: {io_error:#}");
         }
     }
 }

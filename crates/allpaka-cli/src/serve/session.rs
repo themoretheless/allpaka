@@ -132,7 +132,9 @@ pub(crate) fn check_out_named(
     model: &Model<'static>,
     budget: &memory::Budget,
 ) -> std::result::Result<(ChatState, bool), (u16, String)> {
-    let mut parked = sessions.lock().unwrap();
+    let mut parked = sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if named_in_use(id) {
         return Err((409, format!("session {id} is in use by another request")));
     }
@@ -142,7 +144,10 @@ pub(crate) fn check_out_named(
     if existing.is_none() && parked.len() >= NAMED_SESSIONS_MAX {
         return Err((429, "resident session capacity exhausted".into()));
     }
-    IN_USE.lock().unwrap().push(id.to_owned());
+    IN_USE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(id.to_owned());
     drop(parked);
     if let Some((chat, _)) = existing {
         return Ok((chat, true));
@@ -160,16 +165,25 @@ pub(crate) fn check_out_named(
 static IN_USE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 pub(crate) fn named_in_use(id: &str) -> bool {
-    IN_USE.lock().unwrap().iter().any(|used| used == id)
+    IN_USE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|used| used == id)
 }
 
-fn release_named(id: &str) {
-    IN_USE.lock().unwrap().retain(|used| used != id);
+pub(crate) fn release_named(id: &str) {
+    IN_USE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|used| used != id);
 }
 
 /// Put a checked-out session back (`succeeded` or it existed before).
 pub(crate) fn check_in_named(sessions: &NamedSessions, id: String, chat: ChatState, keep: bool) {
-    let mut parked = sessions.lock().unwrap();
+    let mut parked = sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     release_named(&id);
     if keep {
         parked.insert(id, (chat, std::time::Instant::now()));

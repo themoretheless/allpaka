@@ -98,6 +98,15 @@ fn is_blocked_ipv6(v6: Ipv6Addr) -> bool {
     if seg[0] == 0x2001 && seg[1] == 0x0DB8 {
         return true;
     }
+    // NAT64 64:ff9b::/96 and 6to4 2002::/16 embed an IPv4 address.
+    if seg[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        let o = v6.octets();
+        return is_blocked_ipv4(Ipv4Addr::new(o[12], o[13], o[14], o[15]));
+    }
+    if seg[0] == 0x2002 {
+        let o = v6.octets();
+        return is_blocked_ipv4(Ipv4Addr::new(o[2], o[3], o[4], o[5]));
+    }
     // IPv4-mapped ::ffff:a.b.c.d
     if let Some(v4) = v6.to_ipv4_mapped() {
         return is_blocked_ipv4(v4);
@@ -199,10 +208,14 @@ pub(crate) async fn validate_and_resolve_public_url(
     Ok((url, Some((clean_host, pinned))))
 }
 
-fn build_pinned_client(pin: Option<&(String, SocketAddr)>) -> Result<Client> {
+fn build_pinned_client(
+    pin: Option<&(String, SocketAddr)>,
+    timeout: std::time::Duration,
+) -> Result<Client> {
     let mut builder = Client::builder()
         .redirect(Policy::none())
-        .timeout(FETCH_TIMEOUT)
+        .no_proxy()
+        .timeout(timeout)
         .user_agent(USER_AGENT);
     if let Some((host, addr)) = pin {
         builder = builder.resolve(host, *addr);
@@ -373,19 +386,25 @@ pub(crate) fn html_to_text(html: &str) -> String {
     lines.join("\n")
 }
 
-async fn fetch_public_bytes(raw_url: &str, accept: &str) -> Result<(Url, u16, String, Vec<u8>)> {
+/// GET a public URL: every hop is resolved, checked against the blocklist,
+/// pinned to the checked address and followed manually. Returns the final
+/// non-redirect response.
+pub(crate) async fn get_public(
+    raw_url: &str,
+    accept: &str,
+    timeout: std::time::Duration,
+) -> Result<(Url, reqwest::Response)> {
     let mut current = raw_url.to_owned();
     for hop in 0..=MAX_REDIRECTS {
         let (url, pin) = validate_and_resolve_public_url(&current).await?;
-        let client = build_pinned_client(pin.as_ref())?;
+        let client = build_pinned_client(pin.as_ref(), timeout)?;
         let resp = client
             .get(url.clone())
             .header("Accept", accept)
             .send()
             .await
             .with_context(|| format!("HTTP request failed for {url}"))?;
-        let status = resp.status();
-        if status.is_redirection() {
+        if resp.status().is_redirection() {
             if hop == MAX_REDIRECTS {
                 bail!("Too many HTTP redirects (max {MAX_REDIRECTS})");
             }
@@ -398,16 +417,22 @@ async fn fetch_public_bytes(raw_url: &str, accept: &str) -> Result<(Url, u16, St
             current = next_url.to_string();
             continue;
         }
-        let content_type = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/octet-stream")
-            .to_owned();
-        let bytes = read_bounded_body(resp, MAX_FETCH_BYTES).await?;
-        return Ok((url, status.as_u16(), content_type, bytes));
+        return Ok((url, resp));
     }
     bail!("Unreachable redirect loop termination");
+}
+
+async fn fetch_public_bytes(raw_url: &str, accept: &str) -> Result<(Url, u16, String, Vec<u8>)> {
+    let (url, resp) = get_public(raw_url, accept, FETCH_TIMEOUT).await?;
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+    let bytes = read_bounded_body(resp, MAX_FETCH_BYTES).await?;
+    Ok((url, status.as_u16(), content_type, bytes))
 }
 
 pub(crate) async fn execute_web_fetch(
@@ -673,6 +698,10 @@ mod tests {
             "http://[fc00::1]/",
             "http://[fe80::1]/",
             "http://[::ffff:127.0.0.1]/",
+            "http://[64:ff9b::7f00:1]/",
+            "http://[64:ff9b::a9fe:a9fe]/",
+            "http://[2002:7f00:1::]/",
+            "http://[2002:a00:5::1]/",
             "http://[::ffff:169.254.169.254]/",
             "http://localhost/admin",
             "http://metadata.google.internal/",

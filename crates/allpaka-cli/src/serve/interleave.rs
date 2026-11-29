@@ -331,17 +331,24 @@ pub(super) fn spawn(shared: Shared, connection: QueuedConnection) -> Arc<Gate> {
                 worker_gate.pass();
             }
         };
-        preemptible::serve(
-            &shared.name,
-            connection,
-            &shared.model,
-            &shared.tokenizer,
-            &template,
-            &shared.budget,
-            &rag,
-            Some(&pass),
-            named.as_ref().map(|id| (&shared.sessions, id.clone())),
-        );
+        // `finish` must run even if the generation panics, or the caller
+        // waits on this worker's turn forever.
+        let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            preemptible::serve(
+                &shared.name,
+                connection,
+                &shared.model,
+                &shared.tokenizer,
+                &template,
+                &shared.budget,
+                &rag,
+                Some(&pass),
+                named.as_ref().map(|id| (&shared.sessions, id.clone())),
+            )
+        }));
+        if served.is_err() {
+            println!("interleaved request panicked");
+        }
         finish(&worker_gate);
     });
     gate

@@ -1,5 +1,6 @@
 """Dependency-free client for Allpaka Studio evaluations and metadata tracing (Python 3.9+)."""
 import json
+import os
 import hashlib
 import hmac
 import csv
@@ -1018,7 +1019,12 @@ class Studio:
             body['idempotency_key']=idempotency_key
         return self.request('observability/external-traces',body)
 
-    def __init__(self, base_url="http://127.0.0.1:8100"):
+    def __init__(self, base_url="http://127.0.0.1:8100", token=None, data_dir=None):
+        """`token` is Studio's per-launch API token. When omitted it comes from
+        `ALLPAKA_STUDIO_TOKEN`, else `<data_dir>/studio.token`, where `data_dir`
+        defaults to `ALLPAKA_STUDIO_DATA_DIR` or `~/.allpaka/studio`."""
+        self._token = token
+        self._data_dir = data_dir
         parsed = urllib.parse.urlsplit(base_url)
         if (parsed.scheme not in ("http", "https") or not parsed.hostname
                 or parsed.username is not None or parsed.password is not None
@@ -1034,12 +1040,25 @@ class Studio:
         self._pool_lock = threading.Lock()
         self.opener = urllib.request.build_opener(_NoRedirect())
 
+    def _api_token(self):
+        token = getattr(self, "_token", None) or os.environ.get("ALLPAKA_STUDIO_TOKEN")
+        if token:
+            return token
+        data_dir = (getattr(self, "_data_dir", None) or os.environ.get("ALLPAKA_STUDIO_DATA_DIR")
+                    or os.path.join(os.path.expanduser("~"), ".allpaka", "studio"))
+        try:
+            with open(os.path.join(data_dir, "studio.token"), encoding="utf-8") as f:
+                return f.read().strip()
+        except OSError:
+            return ""
+
     def request(self, path, body=None, timeout=10, method=None):
         payload = None if body is None else json.dumps(body, allow_nan=False).encode()
         http_method = method or ("GET" if payload is None else "POST")
         headers = {
             "Content-Type": "application/json",
             "X-Allpaka-Client": "studio",
+            "X-Allpaka-Token": self._api_token(),
             "Connection": "keep-alive",
         }
         if payload is not None:

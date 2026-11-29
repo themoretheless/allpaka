@@ -37,8 +37,10 @@ fn key() -> Result<String> {
 }
 pub(crate) fn authorized(headers: &HeaderMap) -> bool {
     key().ok().is_some_and(|key| {
-        headers.get("authorization").and_then(|v| v.to_str().ok())
-            == Some(format!("Bearer {key}").as_str())
+        headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|got| crate::ptc::constant_time_eq(got, &format!("Bearer {key}")))
     })
 }
 pub(crate) fn validate_url(value: &str) -> Result<reqwest::Url> {
@@ -52,6 +54,16 @@ pub(crate) fn validate_url(value: &str) -> Result<reqwest::Url> {
         || url.path() != "/"
     {
         bail!("worker must be an HTTP(S) origin without credentials, path or query");
+    }
+    let host = url.host_str().unwrap_or_default();
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if url.scheme() == "http" && !loopback {
+        bail!("worker must use https unless it is on a loopback address");
     }
     Ok(url)
 }
@@ -321,6 +333,7 @@ mod tests {
             workspace: Arc::new(workspace),
             data: Arc::new(data),
             origin: format!("http://{worker_address}"),
+            api_token: std::sync::Arc::from("test-token"),
             plugins: Default::default(),
             harness_jobs: Default::default(),
             interactions: Default::default(),
@@ -509,6 +522,7 @@ mod tests {
             "http://host/api",
             "http://host/?key=secret",
             "http://host/#fragment",
+            "http://worker.example",
         ] {
             assert!(validate_url(url).is_err(), "{url}");
         }

@@ -192,7 +192,7 @@ enum Command {
         #[arg(long, conflicts_with = "connect")]
         serve: bool,
         /// Address to bind when serving.
-        #[arg(long, default_value = "0.0.0.0:9797")]
+        #[arg(long, default_value = "127.0.0.1:9797")]
         bind: String,
         /// Address of a bench server to measure against.
         #[arg(long)]

@@ -14,17 +14,17 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxMode {
-    #[default]
     Unsandboxed,
     ReadOnly,
+    #[default]
     WorkspaceWrite,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalPolicy {
-    #[default]
     Never,
+    #[default]
     Commands,
     WritesAndCommands,
     Always,
@@ -181,6 +181,9 @@ pub(crate) fn build_sbpl_profile(
     }
     if allow_loopback_ipc {
         lines.push("(allow network-outbound (remote ip \"localhost:*\"))".to_string());
+    } else {
+        // Keep sandboxed commands away from local services, the Studio API included.
+        lines.push("(deny network-outbound (remote ip \"localhost:*\"))".to_string());
     }
     // Always protect Studio data directory last so more general rules cannot expose it.
     for variant in expand_path_variants(data_dir) {
@@ -190,6 +193,39 @@ pub(crate) fn build_sbpl_profile(
         ));
     }
     Ok(lines.join("\n"))
+}
+
+/// Variables a spawned command may inherit. Everything else (provider keys,
+/// `ALLPAKA_CLUSTER_KEY`, tokens) stays in the Studio process.
+const ENV_ALLOW: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "LANG",
+    "TMPDIR",
+    "TZ",
+    // Windows needs these to start most programs at all.
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+    "TEMP",
+    "TMP",
+];
+
+fn env_allowed(key: &str) -> bool {
+    ENV_ALLOW.iter().any(|k| key.eq_ignore_ascii_case(k)) || key.starts_with("LC_")
+}
+
+/// The allowlisted subset of the Studio environment for child processes.
+pub(crate) fn child_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    std::env::vars_os()
+        .filter(|(k, _)| k.to_str().is_some_and(env_allowed))
+        .collect()
 }
 
 pub(crate) fn build_command(
@@ -203,7 +239,10 @@ pub(crate) fn build_command(
 ) -> Result<tokio::process::Command> {
     if mode == SandboxMode::Unsandboxed {
         let mut cmd = tokio::process::Command::new(program);
-        cmd.args(args).current_dir(cwd);
+        cmd.args(args)
+            .current_dir(cwd)
+            .env_clear()
+            .envs(child_env());
         return Ok(cmd);
     }
 
@@ -219,7 +258,9 @@ pub(crate) fn build_command(
             .arg(profile)
             .arg(program)
             .args(args)
-            .current_dir(cwd);
+            .current_dir(cwd)
+            .env_clear()
+            .envs(child_env());
         Ok(cmd)
     }
 
@@ -258,7 +299,12 @@ pub(crate) fn build_command(
                 cmd.args(["--tmpfs", s]);
             }
         }
-        cmd.arg("--").arg(program).args(args).current_dir(cwd);
+        cmd.arg("--")
+            .arg(program)
+            .args(args)
+            .current_dir(cwd)
+            .env_clear()
+            .envs(child_env());
         return Ok(cmd);
     }
 
@@ -351,6 +397,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn child_env_drops_secrets() {
+        for key in ["PATH", "HOME", "LANG", "LC_ALL", "TERM", "TMPDIR"] {
+            assert!(env_allowed(key), "{key}");
+        }
+        for key in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GITHUB_TOKEN",
+            "ALLPAKA_CLUSTER_KEY",
+            "ALLPAKA_STUDIO_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+        ] {
+            assert!(!env_allowed(key), "{key}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawned_commands_do_not_see_provider_keys() {
+        let out = build_command(
+            "/usr/bin/env",
+            &[],
+            Path::new("/"),
+            SandboxMode::Unsandboxed,
+            &[],
+            Path::new("/nonexistent"),
+            false,
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.lines().all(|l| {
+                let key = l.split('=').next().unwrap_or("");
+                env_allowed(key)
+            }),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn sbpl_profile_protects_data_dir_and_scopes_writes() {
         let profile = build_sbpl_profile(
             SandboxMode::WorkspaceWrite,
@@ -362,6 +451,7 @@ mod tests {
         assert!(profile.contains("(deny file-write*)"));
         assert!(profile.contains("(allow file-write* (subpath \"/tmp/work\"))"));
         assert!(profile.contains("(deny file-read* file-write* (subpath \"/tmp/studio-data\"))"));
+        assert!(profile.contains("(deny network-outbound (remote ip \"localhost:*\"))"));
     }
 
     #[cfg(target_os = "macos")]
@@ -464,6 +554,31 @@ mod tests {
         .unwrap();
         assert!(!cmd_readonly.status.success());
         assert!(!work_c.join("blocked").exists());
+
+        // WorkspaceWrite cannot reach services on loopback.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cmd_loopback = build_command(
+            "/usr/bin/nc",
+            &[
+                "-z".into(),
+                "-w".into(),
+                "2".into(),
+                "127.0.0.1".into(),
+                port.to_string(),
+            ],
+            &work_c,
+            SandboxMode::WorkspaceWrite,
+            std::slice::from_ref(&work_c),
+            &data_c,
+            false,
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap();
+        assert!(!cmd_loopback.status.success());
+        drop(listener);
 
         let _ = std::fs::remove_dir_all(&base);
     }

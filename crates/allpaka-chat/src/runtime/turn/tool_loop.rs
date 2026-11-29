@@ -96,6 +96,7 @@ impl Turn<'_> {
             name,
             raw_args,
             cmd_enabled,
+            &ctx.hook_exec(app),
         )
         .await;
         if let Some(reason) = blocked {
@@ -324,8 +325,11 @@ impl Turn<'_> {
                 let Some(root) = project.roots.first() else {
                     break;
                 };
+                let exec = self.ctx.hook_exec(self.app);
                 content =
-                    match transform_output(&root.path, program, tool, raw_args, &content).await {
+                    match transform_output(&root.path, program, tool, raw_args, &content, &exec)
+                        .await
+                    {
                         Ok(text) => text,
                         Err(e) => {
                             format!("{content}\n\n[harness hook] transform failed: {e}")
@@ -341,6 +345,7 @@ impl Turn<'_> {
             &hooks.post_tool,
             Some((tool, raw_args)),
             cmd_enabled,
+            &self.ctx.hook_exec(self.app),
         )
         .await;
         if !notes.is_empty() {

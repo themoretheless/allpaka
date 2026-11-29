@@ -118,6 +118,10 @@ pub(crate) struct App {
     pub(crate) workspace: Arc<PathBuf>,
     pub(crate) data: Arc<PathBuf>,
     pub(crate) origin: String,
+    /// Per-launch secret every API mutation must carry in `x-allpaka-token`.
+    /// The Studio page receives it embedded in `/`; local tools read it from
+    /// `<data>/studio.token` (owner-only). Never passed to child processes.
+    pub(crate) api_token: Arc<str>,
     pub(crate) key_mutations: Arc<tokio::sync::Mutex<()>>,
     pub(crate) plugins: plugins::Registry,
     pub(crate) harness_jobs: harness_refine::Manager,
@@ -434,6 +438,7 @@ pub fn run_with_options(opts: StudioOptions) -> Result<()> {
                 workspace: Arc::new(workspace),
                 data: Arc::new(data),
                 origin: format!("http://{addr}"),
+                api_token: Arc::from(ext::random_hex_token(32)),
                 plugins: plugin_registry,
                 harness_jobs: Default::default(),
                 interactions: Default::default(),
@@ -548,6 +553,7 @@ pub fn run_with_options(opts: StudioOptions) -> Result<()> {
                 attach(&app, session);
                 }
             }
+            api::write_token_file(&app.data, &app.api_token)?;
             let router = routes(app.clone());
             eprintln!(
                 "allpaka studio: {}\nWorkspace: {}\nHistory: {}",

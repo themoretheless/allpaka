@@ -404,11 +404,14 @@ pub(crate) fn trigger_now(app: &App, id: &str) -> Result<Value> {
     let now = storage::now_ms();
     let entry = &list[pos];
     let mut settings = default_settings(app, &entry.project_id);
+    let mut profiled = false;
     if let Some(profile_id) = &entry.profile {
         if let Ok(prof) = crate::bundles::resolve_profile(app, profile_id) {
             crate::bundles::apply_profile(&prof, &mut settings);
+            profiled = true;
         }
     }
+    crate::ext::harden_unattended(&mut settings, profiled);
     let title = format!("Schedule: {}", entry.name);
     let session_id = spawn_scheduled_session(app, title, settings, entry.prompt.clone())?;
     let next = next_fire_ms(&entry.schedule, now)?;

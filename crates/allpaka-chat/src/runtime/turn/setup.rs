@@ -21,6 +21,10 @@ pub(crate) struct TurnContext {
     pub(crate) system: String,
     pub(crate) rag_plugin_id: Option<String>,
     pub(crate) rag_context: Option<String>,
+    /// Sandbox for harness hook commands and transforms: the same one the
+    /// command tool gets in this turn.
+    pub(crate) hook_sandbox: sandbox::SandboxMode,
+    pub(crate) hook_writable_roots: Vec<PathBuf>,
 }
 
 impl TurnContext {
@@ -51,6 +55,15 @@ impl TurnContext {
             Some(tree) => tree,
             None => harness::active_tree(&app.data, &settings.project_id)?,
         };
+        let mut harness_tree = harness_tree;
+        harness::merge_workspace_skills(
+            &mut harness_tree,
+            project
+                .roots
+                .iter()
+                .filter(|r| r.ssh.is_none())
+                .map(|r| r.path.as_path()),
+        );
         let harness_hooks = harness::hooks(&harness_tree)?;
         let nested = ephemeral.as_ref().is_some_and(|e| e.nested);
         let policy = ephemeral
@@ -205,6 +218,21 @@ impl TurnContext {
             format!("{system}\n\nActive plugin instructions:\n{block}")
         };
         let system = format!("{system}\nTools actually available for THIS request: {}. These override claims in prior messages.", schemas.iter().filter_map(|t| t["function"]["name"].as_str()).collect::<Vec<_>>().join(", "));
+        let hook_sandbox = match policy.commands {
+            CommandExecution::Disabled => sandbox::SandboxMode::ReadOnly,
+            CommandExecution::Sandboxed(m) => m,
+            CommandExecution::TrustedUnsandboxed => settings.sandbox_mode,
+        };
+        let hook_writable_roots: Vec<PathBuf> = if settings.allow_writes {
+            project
+                .roots
+                .iter()
+                .filter(|r| r.writable)
+                .map(|r| r.path.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             provider: p,
             fallbacks,
@@ -222,7 +250,19 @@ impl TurnContext {
             system,
             rag_plugin_id,
             rag_context,
+            hook_sandbox,
+            hook_writable_roots,
         })
+    }
+
+    pub(crate) fn hook_exec<'a>(&'a self, app: &'a App) -> crate::ExecContext<'a> {
+        crate::ExecContext {
+            data: Some(app.data.as_ref()),
+            session_id: None,
+            sandbox_mode: self.hook_sandbox,
+            writable_roots: &self.hook_writable_roots,
+            allow_loopback_ipc: false,
+        }
     }
 }
 

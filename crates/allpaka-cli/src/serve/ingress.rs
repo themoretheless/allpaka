@@ -43,7 +43,12 @@ pub(super) fn start(
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
             let mut error_stream = stream.try_clone().ok();
-            match prepare_connection(stream, &model, max_context_tokens, &registry) {
+            // A panic while reading one request must not shrink the pool.
+            let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                prepare_connection(stream, &model, max_context_tokens, &registry)
+            }))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error reading request")));
+            match prepared {
                 Ok(Some(prepared)) => match sender.try_send(prepared) {
                     Ok(()) => {}
                     Err(TrySendError::Full((_, _, mut request))) => {

@@ -809,7 +809,9 @@ pub(crate) fn load(data: &Path, id: &str) -> Result<Record> {
 }
 
 /// Fetches a URL with a byte cap and timeout; returns the name and the body.
-async fn fetch(client: &reqwest::Client, url: &str) -> Result<(String, Vec<u8>)> {
+/// Only public addresses are reachable: each redirect hop is checked and
+/// pinned like `web_fetch`.
+async fn fetch(url: &str) -> Result<(String, Vec<u8>)> {
     if url.len() > MAX_URL_LEN {
         bail!("URL is longer than {MAX_URL_LEN} bytes");
     }
@@ -818,10 +820,7 @@ async fn fetch(client: &reqwest::Client, url: &str) -> Result<(String, Vec<u8>)>
         bail!("Only http and https URLs can be fetched");
     }
     let cap = Kind::Video.max_bytes();
-    let mut response = client
-        .get(parsed.clone())
-        .timeout(URL_TIMEOUT)
-        .send()
+    let (parsed, mut response) = crate::web_tools::get_public(url, "*/*", URL_TIMEOUT)
         .await
         .context("Fetch failed")?;
     if !response.status().is_success() {
@@ -894,9 +893,7 @@ pub(crate) struct UrlRequest {
 }
 /// `POST /api/extract/url` with `{"url": "https://..."}`.
 pub(crate) async fn url(State(app): State<App>, Json(input): Json<UrlRequest>) -> ApiResult<Value> {
-    let (name, bytes) = fetch(&app.client, input.url.trim())
-        .await
-        .map_err(crate::bad_request)?;
+    let (name, bytes) = fetch(input.url.trim()).await.map_err(crate::bad_request)?;
     run(app, name, Some(input.url.trim().to_string()), bytes).await
 }
 

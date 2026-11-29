@@ -250,69 +250,40 @@ fn is_read_only_builtin(tool: &str, args: &Value) -> bool {
             | "list_mcp_resources"
             | "list_mcp_resource_templates"
             | "read_mcp_resource"
-            | "lsp"
             | "web_fetch"
             | "web_search"
     )
 }
 
-fn is_command_or_exec_tool(tool: &str) -> bool {
+/// Tools that only change this session's own state (plan, skill text, team
+/// task board). They never start processes or reach outside the session.
+fn is_session_state_tool(tool: &str) -> bool {
     matches!(
         tool,
-        "run_command"
-            | "background"
-            | "run_script"
-            | "terminal_open"
-            | "terminal_send"
-            | "terminal_signal"
-            | "terminal_close"
-            | "run_code"
-            | "ralph"
-            | "workflow"
-            | "create_worktree"
-            | "forge_pr"
-            | "subagent_spawn"
-            | "send_agent_message"
-            | "interrupt_agent"
-            | "browser_use"
-            | "computer_use"
-            | "plugin_manager"
+        "set_plan" | "load_skill" | "team_task_create" | "team_task_update"
     )
 }
 
-fn is_write_tool(tool: &str, args: &Value) -> bool {
-    if crate::tools::writes(tool)
-        || matches!(tool, "apply_patch" | "schedule_create" | "schedule_edit")
-    {
-        return true;
-    }
-    if tool == "working_directory" && args.get("action").and_then(Value::as_str) == Some("set") {
-        return true;
-    }
-    if let Some(mcp_name) = tool.strip_prefix("mcp_") {
-        return !is_read_only_builtin(mcp_name, args)
-            && [
-                "write", "update", "delete", "create", "remove", "apply", "set_",
-            ]
-            .iter()
-            .any(|k| mcp_name.contains(k));
-    }
-    false
+/// File edits inside the project roots, which `Commands` lets through and
+/// `WritesAndCommands` asks about.
+fn is_project_edit_tool(tool: &str) -> bool {
+    crate::tools::writes(tool) || matches!(tool, "apply_patch" | "working_directory")
 }
 
+/// Approval is an allowlist: anything not known to be read-only (or, under
+/// `Commands`, a plain project edit) asks first, so new tools, MCP tools and
+/// `lsp` cannot slip through unreviewed.
 pub(crate) fn requires_approval(policy: ApprovalPolicy, tool: &str, args: &Value) -> bool {
     if tool == "ask_user_question" {
         return false;
     }
+    let safe = is_read_only_builtin(tool, args)
+        || crate::tools::reads(tool)
+        || is_session_state_tool(tool);
     match policy {
         ApprovalPolicy::Never => false,
-        ApprovalPolicy::Commands => {
-            is_command_or_exec_tool(tool) && !is_read_only_builtin(tool, args)
-        }
-        ApprovalPolicy::WritesAndCommands => {
-            (is_command_or_exec_tool(tool) || is_write_tool(tool, args))
-                && !is_read_only_builtin(tool, args)
-        }
+        ApprovalPolicy::Commands => !safe && !is_project_edit_tool(tool),
+        ApprovalPolicy::WritesAndCommands => !safe,
         ApprovalPolicy::Always => true,
     }
 }
@@ -604,6 +575,24 @@ mod tests {
             "ask_user_question",
             &json!({"questions":[]})
         ));
+        for tool in [
+            "lsp",
+            "mcp_rag_search",
+            "delegate",
+            "schedule_create",
+            "new_tool",
+        ] {
+            assert!(
+                requires_approval(ApprovalPolicy::Commands, tool, &json!({})),
+                "{tool}"
+            );
+        }
+        for tool in ["read_file", "list_files", "set_plan", "web_fetch"] {
+            assert!(
+                !requires_approval(ApprovalPolicy::Commands, tool, &json!({})),
+                "{tool}"
+            );
+        }
     }
 
     #[test]

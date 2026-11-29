@@ -277,6 +277,7 @@ async fn model(
 struct Studio {
     base: String,
     client: reqwest::Client,
+    data: std::path::PathBuf,
 }
 impl Studio {
     async fn send(&self, path: &str, body: Option<Value>) -> (u16, Value) {
@@ -286,6 +287,10 @@ impl Studio {
                 .client
                 .post(url)
                 .header("X-Allpaka-Client", "studio")
+                .header(
+                    "X-Allpaka-Token",
+                    std::fs::read_to_string(self.data.join("studio.token")).unwrap_or_default(),
+                )
                 .json(&body),
             None => self.client.get(url),
         };
@@ -407,6 +412,7 @@ async fn harness_end_to_end() {
     let studio = Studio {
         base: format!("http://127.0.0.1:{port}"),
         client: reqwest::Client::new(),
+        data: data.clone(),
     };
     let started = Instant::now();
     let config = format!("{}/api/config", studio.base);

@@ -190,10 +190,21 @@ class Mock(BaseHTTPRequestHandler):
             self.wfile.write(b'data: [DONE]\n\n');self.wfile.flush()
         except (BrokenPipeError,ConnectionResetError):pass
 
+class _StudioToken(urllib.request.BaseHandler):
+  """Send Studio's per-launch API token, read from the data dir, with every request."""
+  def __init__(self,data):self.data=data
+  def http_request(self,req):
+    if not req.has_header('X-allpaka-token'):
+      try:req.add_unredirected_header('X-Allpaka-Token',(pathlib.Path(self.data)/'studio.token').read_text().strip())
+      except OSError:pass
+    return req
 mock=ThreadingHTTPServer(('127.0.0.1',0),Mock);threading.Thread(target=mock.serve_forever,daemon=True).start()
 with tempfile.TemporaryDirectory(prefix='allpaka-studio-test-') as tmp:
     root=pathlib.Path(tmp);workspace=root/'workspace';workspace.mkdir();reference=root/'reference';reference.mkdir();(reference/'context.txt').write_text('second-root-context')
     data=root/'history';data.mkdir()
+    urllib.request.install_opener(urllib.request.build_opener(_StudioToken(data)))
+    # The SDK and helper scripts read the token from this data dir.
+    os.environ['ALLPAKA_STUDIO_DATA_DIR']=str(data)
     sock=socket.socket();sock.bind(('127.0.0.1',0));port=sock.getsockname()[1];sock.close();base=f'http://127.0.0.1:{port}'
     env=dict(os.environ,ALLPAKA_ONLINE_WORKER='0',OPENROUTER_API_KEY='',ALLPAKA_LOCAL_BASE_URL=f'http://127.0.0.1:{mock.server_port}/v1')
     binary=pathlib.Path(os.environ.get('ALLPAKA_TEST_BINARY',str(pathlib.Path(__file__).resolve().parents[1]/'target/debug/allpaka')))
@@ -219,7 +230,8 @@ with tempfile.TemporaryDirectory(prefix='allpaka-studio-test-') as tmp:
             if predicate(s):return s
             time.sleep(.03)
         raise AssertionError(s)
-    settings=dict(project_id='default',provider='local',model='mock',mode='chat',max_steps=8,allow_writes=False)
+    # Studio now defaults to command approval; these fixtures exercise tools without a human.
+    settings=dict(project_id='default',provider='local',model='mock',mode='chat',max_steps=8,allow_writes=False,approval_policy='never')
     def create(**kw):return api('sessions',dict(settings,**kw))['id']
     def trace_rows(session_id):return api('observability/traces?session_id='+session_id)['traces']
     def assert_trace_tree(trace):
@@ -2387,7 +2399,8 @@ with tempfile.TemporaryDirectory(prefix='allpaka-studio-test-') as tmp:
         searched_state=wait(searched,lambda s:s['status']=='idle' and len(s['messages'])>=4)
         found=json.loads(next(m['content'] for m in searched_state['messages'] if m['role']=='tool'))
         assert any(m['path']=='result.txt' for m in found['matches'])
-        bg=create(mode='auto');act(bg,'send','TRY_BACKGROUND')
+        # Unsandboxed: a later fixture writes a crash marker outside the workspace.
+        bg=create(mode='auto',sandbox_mode='unsandboxed');act(bg,'send','TRY_BACKGROUND')
         bg_state=wait(bg,lambda s:s['status']=='idle' and len(s['messages'])>=4)
         bg_id=json.loads(next(m['content'] for m in bg_state['messages'] if m['role']=='tool'))['id']
         result=Studio(base).wait_background(bg,[bg_id],wait_seconds=3)

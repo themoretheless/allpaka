@@ -2,10 +2,19 @@
 """Automatic online evaluation lifecycle over HTTP; no inference provider required."""
 import json, os, pathlib, socket, subprocess, tempfile, time, urllib.request
 
+class _StudioToken(urllib.request.BaseHandler):
+  """Send Studio's per-launch API token, read from the data dir, with every request."""
+  def __init__(self,data):self.data=data
+  def http_request(self,req):
+    if not req.has_header('X-allpaka-token'):
+      try:req.add_unredirected_header('X-Allpaka-Token',(pathlib.Path(self.data)/'studio.token').read_text().strip())
+      except OSError:pass
+    return req
 repo=pathlib.Path(__file__).resolve().parents[1]
 binary=pathlib.Path(os.environ.get('ALLPAKA_TEST_BINARY',str(repo/'target/debug/allpaka')))
 with tempfile.TemporaryDirectory(prefix='allpaka-online-worker-') as tmp:
     root=pathlib.Path(tmp);data=root/'history';data.mkdir();workspace=root/'workspace';workspace.mkdir()
+    urllib.request.install_opener(urllib.request.build_opener(_StudioToken(data)))
     with socket.socket() as sock:
         sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
     base=f'http://127.0.0.1:{port}/api/'

@@ -34,7 +34,6 @@ fn json_response(status: u16, body: &str) -> String {
     let reason = if status == 200 { "OK" } else { "Error" };
     format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n\
-         Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
@@ -52,7 +51,7 @@ fn prepare(line: &str, body: &str, registry: &Arc<RequestRegistry>) -> Prepared 
     let (mut client, server) = connected_pair();
     write!(
         client,
-        "{line}\r\nHost: test\r\nContent-Length: {}\r\n\r\n{body}",
+        "{line}\r\nHost: test\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     )
     .unwrap();

@@ -84,6 +84,11 @@ impl Turn<'_> {
             )));
         }
         if name == "lsp" {
+            if !matches!(settings.mode, Mode::Plan | Mode::Auto | Mode::Goal) {
+                return Ok(Some(Err(anyhow::anyhow!(
+                    "lsp is available only in Plan, Auto and Goal modes"
+                ))));
+            }
             if restricted || ctx.ephemeral.is_some() {
                 return Ok(Some(Err(anyhow::anyhow!(
                     "lsp requires a non-ephemeral session"

@@ -1253,6 +1253,7 @@ pub(crate) async fn fixture(model: fn(&Value) -> Value) -> Fixture {
         workspace: Arc::new(workspace.clone()),
         data: Arc::new(data.clone()),
         origin: "http://127.0.0.1:1".into(),
+        api_token: std::sync::Arc::from("test-token"),
         plugins: Default::default(),
         harness_jobs: Default::default(),
         interactions: Default::default(),

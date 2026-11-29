@@ -48,6 +48,12 @@ fn request_within(
         .context("setting read timeout")?;
     let payload = body.map(|b| b.to_string()).unwrap_or_default();
     let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    if let Some(key) = std::env::var("ALLPAKA_API_KEY")
+        .ok()
+        .filter(|key| !key.is_empty())
+    {
+        head += &format!("Authorization: Bearer {key}\r\n");
+    }
     if body.is_some() {
         head += &format!(
             "Content-Type: application/json\r\nContent-Length: {}\r\n",

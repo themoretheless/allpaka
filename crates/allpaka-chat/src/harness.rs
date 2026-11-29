@@ -648,6 +648,76 @@ pub fn similarity(trees: &[&Tree]) -> Option<f64> {
     }
 }
 
+/// Merge skills checked into the project's own roots under
+/// `.agents/skills/<name>/SKILL.md` (plus `scripts/*.sh|py` next to it), the
+/// layout Codex and other agents share. A skill already in the harness wins;
+/// invalid names, oversized files and remote (SSH) roots are skipped, and the
+/// harness size limits still bound what gets added.
+pub fn merge_workspace_skills<'a>(
+    tree: &mut Tree,
+    roots: impl IntoIterator<Item = &'a std::path::Path>,
+) {
+    let mut files = tree.len();
+    let mut bytes: usize = tree.values().map(String::len).sum();
+    let mut add = |tree: &mut Tree, key: String, path: &std::path::Path| -> bool {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        if !meta.is_file() || meta.len() as usize > MAX_FILE_BYTES {
+            return false;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        if files >= MAX_FILES || bytes + text.len() > MAX_TREE_BYTES {
+            return false;
+        }
+        files += 1;
+        bytes += text.len();
+        tree.insert(key, text);
+        true
+    };
+    for root in roots {
+        let Ok(dirs) = std::fs::read_dir(root.join(".agents/skills")) else {
+            continue;
+        };
+        let mut dirs: Vec<_> = dirs.flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        for dir in dirs {
+            let Some(name) = dir.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+                continue;
+            };
+            let key = format!("skills/{name}/SKILL.md");
+            if !valid_name(&name) || tree.contains_key(&key) {
+                continue;
+            }
+            let skill = dir.join("SKILL.md");
+            let Ok(text) = std::fs::read_to_string(&skill) else {
+                continue;
+            };
+            let fm = frontmatter(&text).0;
+            if fm.get("name").is_some_and(|n| n != &name) {
+                continue;
+            }
+            if !add(tree, key, &skill) {
+                continue;
+            }
+            let Ok(scripts) = std::fs::read_dir(dir.join("scripts")) else {
+                continue;
+            };
+            let mut scripts: Vec<_> = scripts.flatten().map(|e| e.path()).collect();
+            scripts.sort();
+            for script in scripts {
+                if let Some(file) = script.file_name().and_then(|f| f.to_str()) {
+                    if is_script(file) {
+                        add(tree, format!("skills/{name}/scripts/{file}"), &script);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The body of one skill and the scripts it ships, for the load_skill tool.
 pub fn load_skill(tree: &Tree, name: &str) -> Result<Value> {
     let text = tree
@@ -1083,6 +1153,41 @@ mod tests {
             .collect()
     }
     const SKILL: &str = "---\nname: cite\ndescription: the answer quotes a source file\n---\nQuote the exact line and path.\n";
+
+    #[test]
+    fn workspace_skills_merge_from_dot_agents() {
+        let root = std::env::temp_dir().join(format!("allpaka-agents-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let base = root.join(".agents/skills");
+        for (dir, text) in [
+            ("cite", "---\nname: cite\n---\nworkspace copy"),
+            (
+                "note",
+                "---\nname: note\ndescription: write notes\n---\nbody",
+            ),
+            ("Bad", "---\nname: Bad\n---\n"),
+            ("mismatch", "---\nname: other\n---\n"),
+        ] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+            std::fs::write(base.join(dir).join("SKILL.md"), text).unwrap();
+        }
+        std::fs::create_dir_all(base.join("note/scripts")).unwrap();
+        std::fs::write(base.join("note/scripts/run.sh"), "echo hi").unwrap();
+        std::fs::write(base.join("note/scripts/readme.txt"), "x").unwrap();
+
+        let mut t = tree(&[("skills/cite/SKILL.md", SKILL)]);
+        merge_workspace_skills(&mut t, [root.as_path()]);
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(t["skills/cite/SKILL.md"], SKILL, "harness skill wins");
+        let names: Vec<_> = skills(&t).into_iter().map(|s| s.name).collect();
+        assert_eq!(names, vec!["cite", "note"]);
+        assert_eq!(
+            load_skill(&t, "note").unwrap()["scripts"],
+            json!(["skills/note/scripts/run.sh"])
+        );
+        assert!(compose_system(&t, true, false).contains("- note: write notes"));
+    }
 
     #[test]
     fn empty_and_placeholder_trees_compose_nothing() {

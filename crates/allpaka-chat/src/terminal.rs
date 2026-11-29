@@ -210,6 +210,26 @@ fn libc_sigkill() -> i32 {
 pub(crate) struct TerminalManager {
     seq: Arc<AtomicU64>,
     terminals: Arc<Mutex<HashMap<String, Arc<TerminalInstance>>>>,
+    /// Slots taken by `open` calls still spawning, per session, so the limit
+    /// check and the insert cannot race.
+    reserved: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+struct Reservation {
+    reserved: Arc<Mutex<HashMap<String, usize>>>,
+    session_id: String,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut map = self.reserved.lock().unwrap();
+        if let Some(n) = map.get_mut(&self.session_id) {
+            *n -= 1;
+            if *n == 0 {
+                map.remove(&self.session_id);
+            }
+        }
+    }
 }
 
 pub(crate) fn schema_list() -> Vec<Value> {
@@ -342,13 +362,20 @@ impl TerminalManager {
         writable_roots: &[PathBuf],
         data_dir: &std::path::Path,
     ) -> Result<Value> {
-        {
+        let _reservation = {
             let map = self.terminals.lock().unwrap();
-            let count = map.values().filter(|t| t.session_id == session_id).count();
+            let mut reserved = self.reserved.lock().unwrap();
+            let pending = reserved.get(session_id).copied().unwrap_or(0);
+            let count = map.values().filter(|t| t.session_id == session_id).count() + pending;
             if count >= MAX_TERMINALS_PER_SESSION {
                 bail!("Maximum {MAX_TERMINALS_PER_SESSION} terminals active in this session");
             }
-        }
+            reserved.insert(session_id.to_owned(), pending + 1);
+            Reservation {
+                reserved: self.reserved.clone(),
+                session_id: session_id.to_owned(),
+            }
+        };
         let cols = cols.clamp(20, 400);
         let rows = rows.clamp(5, 200);
 
@@ -398,6 +425,8 @@ impl TerminalManager {
             let mut cmd = std::process::Command::new(&prog);
             cmd.args(&prog_args)
                 .current_dir(cwd)
+                .env_clear()
+                .envs(sandbox::child_env())
                 .env("TERM", "xterm-256color")
                 .env("PS1", "$ ");
             unsafe {

@@ -240,11 +240,14 @@ pub(crate) async fn trigger_api(
     };
 
     let mut settings = default_settings(&app, &list[pos].project_id);
+    let mut profiled = false;
     if let Some(pid) = &list[pos].profile {
         if let Ok(prof) = crate::bundles::resolve_profile(&app, pid) {
             crate::bundles::apply_profile(&prof, &mut settings);
+            profiled = true;
         }
     }
+    crate::ext::harden_unattended(&mut settings, profiled);
     let session_id = spawn_scheduled_session(
         &app,
         format!("Webhook: {}", list[pos].name),

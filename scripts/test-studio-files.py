@@ -1,9 +1,18 @@
 #!/usr/bin/env python3
 """File-browser HTTP contract on a temporary Studio; never calls a model."""
 import json,os,pathlib,socket,subprocess,tempfile,time,urllib.request,urllib.error
+class _StudioToken(urllib.request.BaseHandler):
+  """Send Studio's per-launch API token, read from the data dir, with every request."""
+  def __init__(self,data):self.data=data
+  def http_request(self,req):
+    if not req.has_header('X-allpaka-token'):
+      try:req.add_unredirected_header('X-Allpaka-Token',(pathlib.Path(self.data)/'studio.token').read_text().strip())
+      except OSError:pass
+    return req
 binary=pathlib.Path(os.environ.get('ALLPAKA_TEST_BINARY','target/debug/allpaka')).resolve()
 with tempfile.TemporaryDirectory(prefix='studio-files-http-') as tmp:
  root=pathlib.Path(tmp); workspace=root/'project';workspace.mkdir();data=workspace/'history';data.mkdir()
+ urllib.request.install_opener(urllib.request.build_opener(_StudioToken(data)))
  (workspace/'example.rs').write_text('first\nsecond\nthird\n');(workspace/'.env').write_text('SECRET');(data/'private').write_text('HISTORY_SECRET')
  (workspace/'binary').write_bytes(b'a\x00b');(workspace/'large').write_bytes(b'x'*100001);(workspace/'outside').symlink_to(root)
  sock=socket.socket();sock.bind(('127.0.0.1',0));port=sock.getsockname()[1];sock.close();base=f'http://127.0.0.1:{port}'

@@ -162,6 +162,16 @@ pub(crate) fn default_settings(app: &App, project_id: &str) -> Settings {
     }
 }
 
+/// Webhook and scheduled sessions run without a user watching: they get an
+/// OS-sandboxed read-only workspace unless an explicitly selected profile
+/// chose its own sandbox mode.
+pub(crate) fn harden_unattended(settings: &mut Settings, profile_applied: bool) {
+    if !profile_applied {
+        settings.sandbox_mode = crate::sandbox::SandboxMode::ReadOnly;
+        settings.allow_writes = false;
+    }
+}
+
 pub(crate) fn spawn_scheduled_session(
     app: &App,
     title: String,
@@ -227,6 +237,7 @@ pub(crate) fn test_app(
         workspace: std::sync::Arc::new(workspace),
         data: std::sync::Arc::new(data),
         origin: "http://127.0.0.1:0".into(),
+        api_token: std::sync::Arc::from("test-token"),
         plugins: Default::default(),
         harness_jobs: Default::default(),
         interactions: Default::default(),

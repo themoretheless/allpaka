@@ -97,12 +97,13 @@ const commands = [
   {cmd:'/help',desc:'Список команд'},
 ];
 let commandIndex=0,commandMatches=[];
+function studioHeaders(extra){return {...extra,'X-Allpaka-Client':'studio','X-Allpaka-Token':document.querySelector?.('meta[name="allpaka-token"]')?.content||''};}
 async function api(path, body, signal) {
-  const r = await fetch('/api/' + path, {signal,method:body === undefined?'GET':'POST',headers:body === undefined?{}:{'Content-Type':'application/json','X-Allpaka-Client':'studio'},body:body === undefined?undefined:JSON.stringify(body)});
+  const r = await fetch('/api/' + path, {signal,method:body === undefined?'GET':'POST',headers:body === undefined?{}:studioHeaders({'Content-Type':'application/json'}),body:body === undefined?undefined:JSON.stringify(body)});
   const value = await r.json(); if (!r.ok) throw new Error(value.error || `HTTP ${r.status}`); return value;
 }
 async function del(path) {
-  const r = await fetch('/api/' + path, {method:'DELETE',headers:{'X-Allpaka-Client':'studio'}});
+  const r = await fetch('/api/' + path, {method:'DELETE',headers:studioHeaders({})});
   const value = await r.json(); if (!r.ok) throw new Error(value.error || `HTTP ${r.status}`); return value;
 }
 function notify(text) {$('toast').textContent=text;$('toast').hidden=false;setTimeout(()=>$('toast').hidden=true,4000);}
@@ -2165,7 +2166,7 @@ $('guardrail-policy-save').onclick=async()=>{
   const imported=policyImport,epoch=policyImportEpoch;if(!imported||imported.project!==$('project').value||imported.catalog!==policyCatalogEpoch||!$('guardrail-policies-dialog').open)return;
   const current=()=>epoch===policyImportEpoch&&imported===policyImport&&imported.catalog===policyCatalogEpoch&&imported.project===$('project').value&&$('guardrail-policies-dialog').open;
   $('guardrail-policy-save').disabled=true;
-  try{const response=await fetch('/api/guardrail-policies',{method:'POST',headers:{'Content-Type':'application/json','X-Allpaka-Client':'studio'},body:imported.raw});const receipt=await response.json();if(!current())return;if(!response.ok)throw new Error(receipt.error||'Не удалось сохранить правила.');if(receipt.provider_calls!==0||receipt.policy?.policy_sha256!==imported.manifest.policy_sha256)throw new Error('Несовместимый ответ сохранения.');$('guardrail-policy-preview').replaceChildren(node('p','Правила сохранены: '+receipt.policy.policy_sha256));policyImport=null;notify('Правила сохранены');$('guardrail-policies-open').click();
+  try{const response=await fetch('/api/guardrail-policies',{method:'POST',headers:studioHeaders({'Content-Type':'application/json'}),body:imported.raw});const receipt=await response.json();if(!current())return;if(!response.ok)throw new Error(receipt.error||'Не удалось сохранить правила.');if(receipt.provider_calls!==0||receipt.policy?.policy_sha256!==imported.manifest.policy_sha256)throw new Error('Несовместимый ответ сохранения.');$('guardrail-policy-preview').replaceChildren(node('p','Правила сохранены: '+receipt.policy.policy_sha256));policyImport=null;notify('Правила сохранены');$('guardrail-policies-open').click();
   }catch(error){if(current()){$('guardrail-policy-preview').append(node('p',error.message));$('guardrail-policy-save').disabled=false;}}
 };
 $('guardrail-policies-close').onclick=()=>{policyCatalogEpoch++;clearPolicyImport();$('guardrail-policies-dialog').close();};

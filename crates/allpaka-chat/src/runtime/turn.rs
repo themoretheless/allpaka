@@ -201,8 +201,14 @@ impl Turn<'_> {
         }
         if !state.stop_check_done && !ctx.harness_hooks.stop.is_empty() {
             state.stop_check_done = true;
-            let notes =
-                hook_notes(&ctx.project, &ctx.harness_hooks.stop, None, ctx.cmd_enabled).await;
+            let notes = hook_notes(
+                &ctx.project,
+                &ctx.harness_hooks.stop,
+                None,
+                ctx.cmd_enabled,
+                &ctx.hook_exec(app),
+            )
+            .await;
             if !notes.is_empty() {
                 self.push_message(Message::text("user", format!("Pre-completion check from the harness:\n{notes}\nIf the result already satisfies it, restate the final answer; otherwise fix what is missing first. Do not repeat completed side effects.")));
                 return None;
@@ -236,27 +242,26 @@ pub(crate) async fn transform_output(
     tool: &str,
     args: &str,
     input: &str,
+    exec: &crate::ExecContext<'_>,
 ) -> Result<String> {
-    use tokio::io::AsyncWriteExt;
-    let mut child = crate::shell::command(program)
-        .current_dir(cwd)
-        .env("ALLPAKA_TOOL", tool)
-        .env("ALLPAKA_TOOL_ARGS", args)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .context("Failed to start transform")?;
-    let mut stdin = child.stdin.take().context("No stdin")?;
-    let data = input.as_bytes().to_vec();
-    let writer = tokio::spawn(async move {
-        let _ = stdin.write_all(&data).await;
-    });
-    let output = tokio::time::timeout(std::time::Duration::from_secs(30), child.wait_with_output())
-        .await
-        .context("Transform timed out")??;
-    let _ = writer.await;
+    let &(shell, flag) = crate::shell::program();
+    let mut cmd = crate::sandbox::build_command(
+        shell,
+        &[flag.to_string(), program.to_string()],
+        cwd,
+        exec.sandbox_mode,
+        exec.writable_roots,
+        exec.data.unwrap_or(std::path::Path::new("/nonexistent")),
+        exec.allow_loopback_ipc,
+    )?;
+    cmd.env("ALLPAKA_TOOL", tool).env("ALLPAKA_TOOL_ARGS", args);
+    let output = crate::runtime::exec::run_bounded(
+        cmd,
+        Some(input.as_bytes().to_vec()),
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .context("Transform failed")?;
     if !output.status.success() {
         bail!(
             "exit {:?}: {}",
@@ -277,6 +282,7 @@ pub(crate) async fn pre_tool_block(
     tool: &str,
     args: &str,
     cmd_enabled: bool,
+    exec: &crate::ExecContext<'_>,
 ) -> Option<String> {
     for hook in hooks.iter().filter(|h| h.matches(tool, args)) {
         if let Some(reason) = &hook.block {
@@ -292,7 +298,13 @@ pub(crate) async fn pre_tool_block(
                 quote(args),
                 quote(command)
             );
-            match execute_command(&root.path, &json!({"command":command,"timeout":30})).await {
+            match crate::runtime::exec::execute_command_ctx(
+                &root.path,
+                &json!({"command":command,"timeout":30}),
+                exec,
+            )
+            .await
+            {
                 Ok(out) if out["exit_code"] == json!(0) => {}
                 Ok(out) => {
                     let text = format!(
@@ -317,6 +329,7 @@ pub(crate) async fn hook_notes(
     hooks: &[harness::Hook],
     tool: Option<(&str, &str)>,
     cmd_enabled: bool,
+    exec: &crate::ExecContext<'_>,
 ) -> String {
     let mut notes = vec![];
     for hook in hooks
@@ -328,7 +341,13 @@ pub(crate) async fn hook_notes(
         } else if let (Some(command), true, Some(root)) =
             (&hook.command, cmd_enabled, project.roots.first())
         {
-            match execute_command(&root.path, &json!({"command":command,"timeout":30})).await {
+            match crate::runtime::exec::execute_command_ctx(
+                &root.path,
+                &json!({"command":command,"timeout":30}),
+                exec,
+            )
+            .await
+            {
                 Ok(out) => {
                     let text: String = out["stdout"]
                         .as_str()

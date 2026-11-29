@@ -24,13 +24,60 @@ pub(crate) fn max_body_bytes() -> usize {
         .get_or_init(|| max_body_bytes_from(std::env::var("ALLPAKA_MAX_BODY_MIB").ok().as_deref()))
 }
 
+/// Largest accepted header block.
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+
+/// Wall-clock budget for reading one request (headers and body). A per-read
+/// timeout alone lets a client trickle one byte at a time and hold a reader.
+pub(crate) const REQUEST_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A parsed request: its line, header fields, and body.
+pub(crate) struct Request {
+    pub line: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+impl Request {
+    /// The first header named `name` (ASCII case-insensitive), trimmed.
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
 pub(crate) fn read_request(stream: &mut TcpStream) -> Result<(String, String)> {
+    let request = read_request_full(stream)?;
+    Ok((request.line, request.body))
+}
+
+/// Read into `chunk` with whatever is left of the request deadline.
+fn read_before(
+    stream: &mut TcpStream,
+    chunk: &mut [u8],
+    deadline: std::time::Instant,
+) -> Result<usize> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        bail!(
+            "request not received within {}s",
+            REQUEST_READ_DEADLINE.as_secs()
+        );
+    }
+    stream.set_read_timeout(Some(remaining))?;
+    Ok(stream.read(chunk)?)
+}
+
+pub(crate) fn read_request_full(stream: &mut TcpStream) -> Result<Request> {
+    let deadline = std::time::Instant::now() + REQUEST_READ_DEADLINE;
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let header_end;
     loop {
         let prev_len = buf.len();
-        let n = stream.read(&mut chunk)?;
+        let n = read_before(stream, &mut chunk, deadline)?;
         if n == 0 {
             bail!("connection closed mid-request");
         }
@@ -40,19 +87,25 @@ pub(crate) fn read_request(stream: &mut TcpStream) -> Result<(String, String)> {
             header_end = scan_start + rel;
             break;
         }
-        if buf.len() > 1 << 20 {
-            bail!("request headers over 1 MiB");
+        if buf.len() > MAX_HEADER_BYTES {
+            bail!("request headers over 64 KiB");
         }
     }
+    anyhow::ensure!(
+        header_end <= MAX_HEADER_BYTES,
+        "request headers over 64 KiB"
+    );
     let head = String::from_utf8_lossy(&buf[..header_end]);
-    let request_line = head.lines().next().unwrap_or_default().to_string();
-    let content_length: usize = head
-        .lines()
-        .find_map(|l| {
-            l.split_once(':')
-                .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-        })
-        .and_then(|(_, v)| v.trim().parse().ok())
+    let mut lines = head.lines();
+    let request_line = lines.next().unwrap_or_default().to_string();
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect();
+    let content_length: usize = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.parse().ok())
         .unwrap_or(0);
     let limit = max_body_bytes();
     anyhow::ensure!(
@@ -65,16 +118,20 @@ pub(crate) fn read_request(stream: &mut TcpStream) -> Result<(String, String)> {
     let mut body = Vec::with_capacity(content_length.max(already));
     body.extend_from_slice(&buf[header_end + 4..]);
     while body.len() < content_length {
-        let n = stream.read(&mut chunk)?;
+        let n = read_before(stream, &mut chunk, deadline)?;
         if n == 0 {
             bail!("connection closed mid-body");
         }
         body.extend_from_slice(&chunk[..n]);
     }
     body.truncate(content_length);
-    let body_str = String::from_utf8(body)
+    let body = String::from_utf8(body)
         .unwrap_or_else(|e| String::from_utf8_lossy(&e.into_bytes()).into_owned());
-    Ok((request_line, body_str))
+    Ok(Request {
+        line: request_line,
+        headers,
+        body,
+    })
 }
 
 pub(crate) fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -99,9 +156,7 @@ pub(crate) fn respond_with_headers(
         .map(|(name, value)| format!("{name}: {value}\r\n"))
         .collect();
     let response = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Headers: Content-Type\r\n{extra}\
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{extra}\
          Content-Length: {}\r\nConnection: close\r\n\r\n{text}",
         text.len()
     );
@@ -112,7 +167,7 @@ pub(crate) fn respond_with_headers(
 pub(crate) fn write_sse_headers(stream: &mut TcpStream) -> Result<()> {
     stream.write_all(
         b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
-          Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n\
+          Cache-Control: no-cache\r\n\
           Connection: close\r\n\r\n",
     )?;
     Ok(())
