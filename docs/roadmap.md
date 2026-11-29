@@ -84,31 +84,51 @@
 **DoD:** холодный A/B GLM decode ≥ 1.0× llama с артефактом в `docs/benchmarks/`,
 либо задокументированный отрицательный результат с GPU capture.
 
-### P5. Metal: 235B decode (Q2_K путь)
+### P5. Metal: 235B decode (`UD-Q2_K_XL`: `Q2_K` + `Q3_K` путь)
 
-Строго после P4 (векторизованный `matvec_q2_k_mv` уже в `main`, нужен сквозной
-холодный прогон 235B против llama.cpp).
+Векторизованный `matvec_q2_k_mv` уже в `main`, но сквозной парный замер 235B
+(`docs/benchmarks/2026-11-30-metal-matrix-m4max.md`) показал `0.72×` llama на
+decode (`18.3` vs `25.3 tok/s`), а `gpu_ffnbench` локализовал узкое место:
+25.46 GiB экспертных `ffn_down` в `UD-Q2_K_XL` хранятся в `Q3_K`, и
+`matvec_q3_k_mv` даёт лишь `169.8 GB/s` против `294.4 GB/s` у `Q4_K` (`0.58×`
+по байтам). Нужно векторизовать `matvec_q3_k_mv` (пакетные чтения `qs`/`hmask`
+и подбор `NR0`) и перемерить 235B на тихой машине.
 
 **DoD:** decode ≥ 0.9× llama на холодной машине с парным артефактом в
 `docs/benchmarks/`.
 
-### P6. Metal: остаток prefill на 30B и аномалия `mmbench` `q6_k`
+### P6. Metal: остаток prefill на 30B, `PF_FQK` под нагрузкой и `mmbench` `q6_k`
 
-pp480 — 481 dispatch в одном command buffer, GPU занят 321/322 мс; остаток ~10%
-внутри графа при паритете изолированного микробенча. Перемерить на тихой машине
-`MM_FMT=q6_k MM_NIN=12288 MM_NOUT=4096 MM_M=480 MM_LLAMA=1` против контроля
-`q4_k` той же формы.
+Парный раунд `docs/benchmarks/2026-11-30-metal-matrix-m4max.md` показал:
+1. В `mmbench` (`12288 -> 4096`, `m = 480`) `mmll_q6_k` обгоняет `llama_mm_q6_K`
+   (`1.15–1.29×`), тогда как двубуферный `mmllp_q6_k` на 2–9% медленнее
+   `mmll_q6_k` из-за давления на регистры/threadgroup, а в `MM_SANE=1` для
+   `q6_k` нужно поправить размер блока (`210` вместо `144`).
+2. Дефолтный `ALLPAKA_PF_FQK=1` (`attend_mm_fq` со spin-wait на device-атомике)
+   при фоновой GPU-нагрузке голодает на продюсерах и роняет `pp480` до **12.6×**
+   на `0.6B` (`651` -> `8188 tok/s` при `ALLPAKA_PF_FQK=0`) и на **57%** на `8B`
+   (`250.6` -> `393.8 tok/s`); нужно переключить `pf_fused_qk` в opt-in (`false`
+   по умолчанию).
+3. С `ALLPAKA_PF_FQK=0` остаток in-graph на 8B/30B составляет ~8–9% (`0.92×` и
+   `0.91×` против llama.cpp); осталось снять quiet-machine GPU capture.
 
-**DoD:** объяснённый через GPU capture разрыв in-graph vs microbench и либо
-≥ 1.0× pp, либо опубликованный отрицательный результат.
+**DoD:** `pf_fused_qk` переведён в opt-in, `mmbench` `q6_k` исправлен, разрыв
+in-graph vs microbench объяснён на тихой машине и либо ≥ 1.0× pp, либо
+опубликованный отрицательный результат.
 
 ### P7. Перемеры на тихом Mac после смены дефолтов
 
+На нагруженной машине снят парный срез `0.6B / 8B / 30B / 235B`
+(`docs/benchmarks/2026-11-30-metal-matrix-m4max.md`), но для закрытия слотов
+нужны прогоны при `GPU Utilization = 0%` и скачанные чекпоинты `35B` и `GLM`:
 - `qwen35-35B`: `SWFUSE` стал opt-in 2026-09-26, цифры в
-  `docs/benchmarks/qwen35-35b-m4-max-pending.md` сняты в старом fused-режиме.
+  `docs/benchmarks/qwen35-35b-m4-max-pending.md` сняты в старом fused-режиме
+  (модель отсутствует в `~/.cache/allpaka/models/`).
 - `GLM-4.5-Air`: перемер `docs/benchmarks/glm45-air-m4-max-pending.md` на
-  холодной машине.
-- Парный перемер матрицы 8B/30B против llama.cpp (`docs/bench-vs-llama-remote.md`).
+  холодной машине (`gpu_glm_mvbench` подтвердил `2.03×` выигрыш `MV_ID=on` на
+  `idx gate/up ×8`: `263.3` vs `129.9 GB/s`, но сам 61 GiB GGUF нужно скачать).
+- Парный перемер матрицы 0.6B/8B/30B против llama.cpp на полностью тихой машине
+  (`scripts/quiet-round.sh`).
 
 **DoD:** свежие парные артефакты на тихой машине; файлы `*-pending.md` заменены
 финальными отчётами.

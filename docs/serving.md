@@ -194,9 +194,19 @@ with it: the model is then free to answer in text.
 ## Request lifetime and sessions
 
 HTTP admission continues while inference runs. Readers are limited to 16, with
-five-second socket timeouts and a 16 MiB body limit (`ALLPAKA_MAX_BODY_MIB`,
+five-second socket timeouts, a 30-second deadline for the whole request, a
+64 KiB header limit and a 16 MiB body limit (`ALLPAKA_MAX_BODY_MIB`,
 1..1024, default 16). Queue exhaustion returns
 HTTP 429. Inference remains owned by one thread.
+
+Admission: a POST with a body must be `Content-Type: application/json` (415
+otherwise). No CORS headers are sent, and a request whose `Origin` differs
+from its `Host` gets 403. On a loopback bind the `Host` header must name a
+loopback host with the bound port (403 otherwise), which blocks DNS
+rebinding. With `ALLPAKA_API_KEY` set, every route except `/health` needs
+`Authorization: Bearer <key>` (401 otherwise); `allpaka client` sends it from
+the same variable. `POST /v1/launch` only accepts a path listed by
+`GET /v1/catalog`.
 
 Chat requests may specify `request_id` (ASCII letters, digits, `-` or `_`, at
 most 128 bytes), `timeout_ms` (1..600000, default 120000), and `session_id`
