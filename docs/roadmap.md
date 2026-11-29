@@ -16,7 +16,7 @@
 2. Число без ссылки на артефакт не считается результатом.
 3. Сделанный пункт удаляется из плана, а не помечается «done».
 
-Сверено с деревом на `919a4cf`.
+Сверено с деревом на `37f06e6`.
 
 ---
 
@@ -24,10 +24,10 @@
 
 | Где делать | Пункты |
 |---|---|
-| Везде (код, без спецжелеза) | A6, A7 (контейнер/ядра CPU), C1–C2, D3–D7 |
-| Нужен Mac (Metal) | P4, P5, P6, P7, P9 (Metal), D3 (замер A/B), D2 (Metal-раннер) |
-| Нужен Windows + CUDA GPU | P8, P9 (CUDA), A5, D4 (проверка CUDA), D2 (CUDA-раннер) |
-| Нужна вторая машина | B1 → B3 |
+| Везде (код, без спецжелеза) | A6 (частичный hit `PrefixCache`), A7 (рантайм-ядра MLX), B1 (пул TCP gateway), C1 (фоновый `persist` / кэш индексов / `VerifiedStore`), D3, D4 (глобальный `PrefillSessionGuard`), D5 (tree-kill / атомарность `webhook`+`credentials`), D7 (`ExecutionPolicy`/`Budget`/`ModelError`/unit-тесты) |
+| Нужен Mac (Metal) | P4, P5, P6 (GPU capture), P7, P9 (Metal), D3 (замер A/B), D2 (Metal-раннер) |
+| Нужен Windows + CUDA GPU | P8, P9 (CUDA), A5, D4 (runtime-проверка CUDA на `dense_forward`/MoE/embed), D2 (CUDA-раннер) |
+| Нужна вторая машина | B1 (стенд Mac–PC) → B3 |
 | Нужен доступ владельца к GitHub / решению | D1 (branch protection), D2 (регистрация раннеров), D6 (debug-пробы) |
 
 ---
@@ -97,24 +97,15 @@ decode (`18.3` vs `25.3 tok/s`), а `gpu_ffnbench` локализовал узк
 **DoD:** decode ≥ 0.9× llama на холодной машине с парным артефактом в
 `docs/benchmarks/`.
 
-### P6. Metal: остаток prefill на 30B, `PF_FQK` под нагрузкой и `mmbench` `q6_k`
+### P6. Metal: остаток prefill на 30B (capture на тихой машине)
 
-Парный раунд `docs/benchmarks/2026-11-30-metal-matrix-m4max.md` показал:
-1. В `mmbench` (`12288 -> 4096`, `m = 480`) `mmll_q6_k` обгоняет `llama_mm_q6_K`
-   (`1.15–1.29×`), тогда как двубуферный `mmllp_q6_k` на 2–9% медленнее
-   `mmll_q6_k` из-за давления на регистры/threadgroup, а в `MM_SANE=1` для
-   `q6_k` нужно поправить размер блока (`210` вместо `144`).
-2. Дефолтный `ALLPAKA_PF_FQK=1` (`attend_mm_fq` со spin-wait на device-атомике)
-   при фоновой GPU-нагрузке голодает на продюсерах и роняет `pp480` до **12.6×**
-   на `0.6B` (`651` -> `8188 tok/s` при `ALLPAKA_PF_FQK=0`) и на **57%** на `8B`
-   (`250.6` -> `393.8 tok/s`); нужно переключить `pf_fused_qk` в opt-in (`false`
-   по умолчанию).
-3. С `ALLPAKA_PF_FQK=0` остаток in-graph на 8B/30B составляет ~8–9% (`0.92×` и
-   `0.91×` против llama.cpp); осталось снять quiet-machine GPU capture.
+`ALLPAKA_PF_FQK` переведён в opt-in (`false` по умолчанию в
+`crates/allpaka-backend/src/runtime.rs`), `MM_SANE=1` для `q6_k` (блок 210
+байт) в `mmbench.rs` исправлен. Остаток in-graph на 8B/30B составляет ~8–9%
+(`0.92×` и `0.91×` против llama.cpp); осталось снять quiet-machine GPU capture.
 
-**DoD:** `pf_fused_qk` переведён в opt-in, `mmbench` `q6_k` исправлен, разрыв
-in-graph vs microbench объяснён на тихой машине и либо ≥ 1.0× pp, либо
-опубликованный отрицательный результат.
+**DoD:** разрыв in-graph vs microbench объяснён через GPU capture на тихой
+машине и либо ≥ 1.0× pp, либо опубликованный отрицательный результат.
 
 ### P7. Перемеры на тихом Mac после смены дефолтов
 
@@ -199,44 +190,30 @@ in-graph vs microbench объяснён на тихой машине и либо
 и выбор между `latency`, `throughput` и `memory` статистически отделим от шума с
 артефактом.
 
-### A6. Частичные попадания `PrefixCache`, точный бюджет гибридных сессий и prefill без лишних логитов
+### A6. Частичные попадания `PrefixCache` и замер длинного prefill
 
-1. В `crates/allpaka-cli/src/serve/session.rs` (`exact_prefix_snapshot`)
-   использовать частичные совпадения префиксного дерева (`hit.matched_tokens <
-   key.len()`), чтобы общий системный промпт не пересчитывался с нуля при новом
-   сообщении.
-2. В `serve/inference.rs` считать промежуточные чанки prefill (`0..n-1`) и
-   `prewarm_prompt` через `forward_batch_hidden`, не вычисляя и не отбрасывая
-   выходную голову `logits` на каждом чанке.
-3. В `serve/memory.rs` (`session_bytes`) учитывать фактическое число активных
-   attention- и GDN-слоёв гибридной модели вместо умножения обоих кэшей на все
-   `n_layers` (сейчас завышает оценку памяти сессии в 3–4 раза на `qwen35moe`).
+Промежуточные чанки prefill и `prewarm_prompt` переведены на
+`forward_batch_hidden` (`serve/inference.rs`), а `session_bytes`
+(`serve/memory.rs`) использует фактическое число активных attention/GDN-слоёв
+(`Model::kv_layer_count` / `ssm_layer_count`). Осталось: в
+`crates/allpaka-cli/src/serve/session.rs` (`exact_prefix_snapshot`) использовать
+частичные совпадения префиксного дерева (`hit.matched_tokens < key.len()`),
+чтобы общий системный промпт не пересчитывался с нуля при новом сообщении.
 
 **DoD:** интеграционный тест частичного hit префикс-кэша в `serve`, точное
 совпадение оценки `session_bytes` с фактической аллокацией `KvCache`+`SsmCache`
 на гибридной модели и замер времени длинного prefill.
 
-### A7. MLX-формат в рантайме и исправление контейнера `allpaka-mlx`
+### A7. MLX-формат в рантайме (`MlxQ4`/`MlxQ8`)
 
-В `allpaka-mlx` сейчас открыты дефекты чтения реальных чекпоинтов HuggingFace /
-`mlx-lm` и отсутствует прямое исполнение `MlxQ4`/`MlxQ8` в `allpaka-backend`:
+Дефекты контейнера `.safetensors` и дублирующийся `enum GgmlType` в
+`allpaka-mlx` устранены (`container.rs`, `ffi.rs`). Осталось: matmul/matvec
+прямо по блокам `MlxQ4`/`MlxQ8` в `allpaka-backend`/`allpaka-model` (или
+перепаковка при загрузке без полного декванта в F32) + гейтинговый прогон
+`docs/benchmarks/2026-09-27-mlx-qwen-matrix/wait-then-run.sh` (при наличии
+чекпоинта).
 
-1. **Контейнер и FFI (`crates/allpaka-mlx/src/`):**
-   - убрать округление `data_start` вверх до 32 байт в `parse_safetensors_header`
-     (`container.rs:200-210`), сдвигающее начало данных стандартных
-     `.safetensors` файлов;
-   - возвращать ошибку на инвертированных `end_offset < offset`, не мутировать
-     `TensorInfo::name` префиксом шарда (хранить `shard: usize` в `TensorInfo`),
-     поддержать fallback на отсортированный `model-*.safetensors` без
-     `index.json`;
-   - удалить дублирующий `enum GgmlType` из `ffi.rs:97-119`, где `F16` ошибочно
-     маппится в `FLOAT32`.
-2. **Рантайм (`allpaka-backend` / `allpaka-model`):** matmul/matvec прямо по
-   блокам `MlxQ4`/`MlxQ8` (или перепаковка при загрузке без полного декванта в
-   F32) + гейтинговый прогон `docs/benchmarks/2026-09-27-mlx-qwen-matrix/wait-then-run.sh`.
-
-**DoD:** unit-тест на невыровненном стандартном `.safetensors` без ручного
-паддинга, рабочий инференс MLX-чекпоинта в рантайме, артефакт гейтингового
+**DoD:** рабочий инференс MLX-чекпоинта в рантайме, артефакт гейтингового
 прогона и CI-проверка на эталонной фикстуре.
 
 ---
@@ -267,15 +244,15 @@ in-graph vs microbench объяснён на тихой машине и либо
 
 ### C1. Асинхронная запись сессий и индекс каталогов (без блокировки Tokio)
 
+Конструирование тела запроса в `provider::body_with_effort` уже избавлено от
+сериализации `images`/`swarm` в промежуточный `Value`, а `strict_json::parse`
+работает в один проход через `Unique`. Осталось:
 1. Вынести периодический `persist` во время стриминга (`runtime/turn/model.rs`)
-   из-под `Mutex` сессии и с потока Tokio в фоновую очередь / `spawn_blocking`,
-   исключить сериализацию многомегабайтных `images`/`swarm` в промежуточный
-   `serde_json::Value` ради `.remove()` в `provider::body_with_effort`.
+   из-под `Mutex` сессии и с потока Tokio в фоновую очередь / `spawn_blocking`.
 2. Кэшировать индекс сессий, правил `online_evaluation` и ревизий хранилищ
    (`evaluation`, `prompts`, `memory`) в памяти вместо полного чтения всех JSON
    и пересчёта SHA-256 при каждом `list()`, поиске `/api/history` и завершении
-   трейса (`enqueue_trace`); убрать тройной `self.load` в `memory::save` и
-   двойной парсинг через `Value` в `strict_json::parse`.
+   трейса (`enqueue_trace`), а также убрать тройной `self.load` в `memory::save`.
 3. Объединить дублирующийся код файловых хранилищ (`evaluation`, `prompts`,
    `memory`, `guardrail_policies`, `model_evaluators`, `online_sources`) в
    обобщённый `VerifiedStore<T>`.
@@ -331,122 +308,80 @@ GPU/serving smoke-тесты на реальных моделях.
 слоёв, нулевые heap-аллокации на барьерах энкодера, парный замер A B A B на Mac
 без регрессии за пределы шума и greedy-паритет.
 
-### D4. Дефекты корректности GPU, гибридных моделей и памяти (найдены при аудите `HEAD`)
+### D4. Дефекты корректности GPU, гибридных моделей и памяти
 
-Каждый пункт чинится отдельным коммитом со своим регрессионным тестом:
+Закрыты кодом в текущей волне: трекинг владельца в `CudaGpu::detach_mapping` и
+`host_len` для `_owned_weights`, все 10 форматов (`Q2_K`/`Q3_K`/`Q5_0`/`BF16`) в
+`cuda/kernels.rs::embed_row_f32*` с `embed_row_groups`, `shared_gate` в
+`cuda/ffn_grouped.rs`, очистка/пиннинг `MTLResidencySet` в Metal, GDN
+`attn_qkv.weight` / `has_attn_bias` / короткий `rope_sections` в `config.rs`,
+`_span` в `decode.rs` / `moe.rs`, лимит глубины `skip_array` (`MAX_ARRAY_DEPTH`)
+и `elements_checked` в `allpaka-gguf`, отказ на гибридных SSM в `Speculator` и
+откат слотов в `MtpSpeculator`/`PromptLookupSpeculator`. Осталось:
 
-1. **Падение `tests/dense_forward.rs` с `--features cuda` (`detach_mapping`):**
-   `Model::load` передаёт в `gpu::attach` кучевые буферы `_owned_weights`
-   (`Box<[f32]>` после перестановки голов Llama в NEOX), не выровненные по
-   16 КиБ, а `CudaGpu::detach_mapping` (`cuda/runtime/device.rs:618`) округляет
-   конец диапазона вверх до 16 КиБ и выбивает окна соседних живых аллокаций.
-2. **CUDA GPU-эмбеддинги зануляют 4 из 10 форматов:** `cuda::can_embed_on_gpu`
-   (`cuda/mod.rs:131-136`) разрешает все 10 типов `dq_fmt`, но ядра
-   `embed_row_f32` и `embed_row_f32_dtoken` (`cuda/kernels.rs:3952-4135`) не
-   обрабатывают `Q2_K` (`4`), `Q3_K` (`5`), `Q5_0` (`6`) и `BF16` (`9`), молча
-   оставляя нули в активациях (а для `Q8_0`/`F16`/`F32` крутят цикл в 1 потоке).
-3. **CUDA MoE prefill игнорирует `shared_gate`:** `cuda/ffn_grouped.rs:115-119`
-   всегда складывает общий эксперт с весом `1.0`, игнорируя
-   `GroupedShared::gate_out` (`sigmoid(gate · hs)` на `qwen35moe`).
-4. **Глобальное состояние GPU и префилла при нескольких моделях/потоках:**
+1. **Глобальное состояние GPU и префилла при нескольких моделях/потоках:**
    `set_rope_inv_freq`, `set_rope_inv_freq_swa` и `set_quant_gemm` мутируют
    глобальные синглтоны GPU при загрузке второй модели (например, draft-модели в
    `Speculator` или `ModelRegistry`), а состояние префилла (`pf_x`, `pf_hs`,
    `pf_active`) отпускает `Mutex<Gpu>` между `prefill_begin` и `prefill_end` без
    RAII-гарда `PrefillSessionGuard`.
-5. **Утечка старых буферов в `MTLResidencySet` и отсутствие пиннинга KV/SSM:**
-   `ensure_prefill`, `ensure_arenas` и `ensure_route` (`metal/device.rs:966-1027`)
-   не вызывают `removeAllocation:` перед заменой выросших буферов, а
-   `wrap_region` (`metal/region.rs`) не добавляет `SharedRegion` KV/SSM в
-   `residency`; попутно убрать мёртвую запись `*yp.add(wts_at + *n_used) = 1.0`
-   в `metal/decode.rs:914, 2519`.
-6. **Гибридные GDN-модели и спекуляция в `allpaka-model`:**
-   - `Config::from_gguf` (`config.rs:259-302`): обрезка хвостовых слоёв проверяет
-     только `attn_q.weight` (отрезая валидные GDN-слои с `attn_qkv.weight`),
-     `has_attn_bias` проверяет только `blk.0`, а `mrope_sections` паникует при
-     `< 4` элементах;
-   - `Speculator::round` (`speculate.rs:51-154`): не сохраняет/не откатывает
-     слоты `SsmCache` при отклонении драфт-токенов на гибридных моделях и иначе
-     разрешает ничьи в `argmax` (`>` против `max_by`);
-   - `try_forward_greedy_chain` (`model/decode.rs:707`) передаёт `ssm: None`, а
-     спаны `profile::span` в `model/decode.rs:408, 622` и `moe.rs:250`
-     дропаются сразу в `;` с нулевой длительностью.
-7. **Переполнение/рекурсия в `allpaka-gguf`:** ограничить глубину рекурсии
-   `skip_array` на вложенных массивах (`elem_type == 9`, `gguf/src/metadata.rs:454`)
-   и заменить `saturating_mul` + `as usize` на проверяемую арифметику в
-   `TensorInfo::elements` / `GgufFile::dequant` (`gguf/src/tensors.rs:26, 257`).
+2. **Runtime-проверка CUDA на Windows + RTX 5090:** прогнать
+   `tests/dense_forward.rs --features cuda`, `gpu_cuda_parity` (10 форматов
+   эмбеддингов) и `shared_gate` MoE prefill на реальном GPU.
 
-**DoD:** все 7 подпунктов закрыты отдельными коммитами с тестами;
-`cargo test --workspace` проходит **включая** `--features cuda` (в т.ч.
-`tests/dense_forward.rs`).
+**DoD:** `PrefillSessionGuard` и per-model состояние RoPE/gemm покрыты тестами;
+`cargo test --workspace --features cuda` проходит на CUDA-стенде.
 
-### D5. Безопасность, процессы и гонки состояния в `allpaka-backend`, `allpaka-cli` и `allpaka-chat`
+### D5. Безопасность, процессы и гонки состояния
 
-1. **Убрать UB `std::env::set_var("PATH", ...)` в рантайме CUDA:** в
-   `cuda/ggml.rs:126` и `cuda/runtime/device.rs:930` заменить мутацию окружения
-   многопоточного процесса на `AddDllDirectory` / `LoadLibraryExW`
-   (`LOAD_WITH_ALTERED_SEARCH_PATH`).
-2. **Закрыть неаутентифицированный `POST /v1/launch` (`allpaka-cli`):** в
-   `serve/router.rs` и `serve/launch.rs` требовать локальный токен/флаг
-   разрешения, убрать предсказуемый путь `/tmp/allpaka-relaunch.sh` без `O_EXCL`
-   и экранировать невалидный JSON в `<tool_call>` (`serve/messages.rs:89-91`).
-3. **Группы процессов при таймауте команд Studio:** в `runtime/exec.rs:59-73` и
-   `automation_seams.rs` запускать дочерние процессы в отдельной группе
-   (`process_group(0)`) и завершать всю группу (`killpg`), чтобы внучатые
-   процессы `/bin/sh -c` не зависали сиротами при таймауте.
-4. **Константное сравнение секретов, SSRF и атомарность в `allpaka-chat` / `pipeline`:**
-   - перевести проверку ключа кластера в `pipeline.rs:371` и
-     `chat/src/remote_worker.rs:38-43` на константное по времени сравнение;
-   - подключить SSRF-проверку (`validate_and_resolve_public_url`) к URL
-     кастомных провайдеров, MCP-плагинов и `remote_worker` (с явным opt-in для
-     локальной сети);
-   - перевести `webhook.rs` и `credentials.rs` на сериализованное обновление
-     через `state_file` (и не хранить секреты вебхуков открытым текстом), а
-     `tools::write_verified` — на атомарную запись через временный файл;
-   - заменить `.lock().unwrap()` в обработчиках Studio на `unwrap_or_else(|e|
-     e.into_inner())` / контролируемую ошибку.
+Закрыты кодом: замена `env::set_var("PATH", ...)` на `AddDllDirectory` /
+`LoadLibraryExW` (`D5.1`), политика допуска HTTP + авторизация `/v1/launch`
+(`access.rs`, `launch::schedule_known`), константное сравнение ключей в
+`pipeline.rs` и `remote_worker.rs`, SSRF-валидация + ограниченный вывод дочерних
+процессов (`run_bounded`) и атомарный `tools::write_verified` с сохранением
+прав. Осталось:
 
-**DoD:** ни одного вызова `env::set_var` вне однопоточного старта/тестов, тесты
-на убийство дерева процессов по таймауту, конкурентные мутации `webhooks` /
-`credentials` без потери записей, отказ `POST /v1/launch` без авторизации.
+1. **Группы процессов при таймауте (`process_group(0)` + `killpg`):** в
+   `runtime/exec.rs` и `automation_seams.rs` принудительно убивать всю группу
+   процессов при таймауте, чтобы внучатые процессы `/bin/sh -c` не зависали
+   сиротами.
+2. **Сериализованное обновление и секреты `webhook.rs` / `credentials.rs`, и
+   оставшиеся `.lock().unwrap()`:** не хранить секреты вебхуков открытым
+   текстом, убрать оставшиеся `.lock().unwrap()` в обработчиках Studio.
 
-### D6. Одноразовые debug-пробы, кэширование env в `model` и артефакты в `docs/benchmarks/`
+**DoD:** тесты на убийство дерева процессов по таймауту, конкурентные мутации
+`webhooks`/`credentials` без потери записей.
 
-1. Одноразовые debug-переключатели (`ALLPAKA_*_ZERO`, `ALLPAKA_ROWS_DEBUG`,
-   `ALLPAKA_TOKENBUF_DEBUG`, `ALLPAKA_VERIFY_DEBUG`, `ALLPAKA_MEGA_DEBUG` и др.):
-   по решению владельца либо зафиксировать вывод в `docs/` и удалить ветки из
-   кода, либо оставить штатными в `docs/env-reference.md`.
-2. В `crates/allpaka-model/src/model/mod.rs` перевести чтение переключателей
-   декодирования (`cpu_attn`, `no_tokenbuf`, `no_argmax`, `greedy_chain`) с
-   потокенного `std::env::var` на структуру конфигурации модели/сессии (чтобы и
-   не дергать ОС-лок окружения на каждый токен, и не ломать тесты глобальным
-   `OnceLock`).
-3. Удалить случайно закоммиченные исполняемые бинарники `allpaka` / `gpu_ffnbench`
-   (~45 МБ суммарно) и `.pyc` из `docs/benchmarks/2026-09-*`, оставив только
-   текстовые/JSON отчёты и скрипты воспроизведения.
+### D6. Одноразовые debug-пробы
 
-**DoD:** нет `std::env::var` на горячем пути токена, в `docs/benchmarks/` нет
-скомпилированных бинарников и `__pycache__`, `docs/env-reference.md` синхронен с
-`env_reference_is_current`.
+Переключатели декодирования (`cpu_attn`, `no_tokenbuf`, `no_argmax`,
+`greedy_chain`) перенесены на `DecodeOptions` в `Session` (без `std::env::var`
+на каждом токене), `ALLPAKA_PF_FQK` синхронизирован с `env_reference_is_current`,
+а закоммиченные бинарники и `.pyc` из `docs/benchmarks/2026-09-*` удалены.
+Осталось:
+
+- Одноразовые debug-переключатели (`ALLPAKA_*_ZERO`, `ALLPAKA_ROWS_DEBUG`,
+  `ALLPAKA_TOKENBUF_DEBUG`, `ALLPAKA_VERIFY_DEBUG`, `ALLPAKA_MEGA_DEBUG` и др.):
+  по решению владельца либо зафиксировать вывод в `docs/` и удалить ветки из
+  кода, либо оставить штатными в `docs/env-reference.md`.
 
 ### D7. Архитектурная чистота границ крейтов и тестов
 
-1. Перенести скалярные блок-деквантизаторы (`dequant_q*_block`, `scale_min_k4`)
-   из `allpaka-gguf::dequant` в `allpaka-dtype`, полностью разорвав зависимость
-   `allpaka-backend -> allpaka-gguf`.
-2. Подключить либо удалить неиспользуемые пути `execution::ExecutionPolicy` и
+Сделано: блок-деквантизаторы вынесены в `allpaka-dtype::dequant` (зависимость
+`allpaka-backend -> allpaka-gguf` полностью удалена), все 63 UI-теста Studio
+работают через общий `scripts/studio-ui-tests/harness.js`. Осталось:
+
+1. Подключить либо удалить неиспользуемые пути `execution::ExecutionPolicy` и
    подключить `memory::Budget` / `telemetry::PhaseTrace` к аллокациям GPU-арен и
    CUDA/CPU стадиям; документировать оставшиеся `// SAFETY:` в `allpaka-backend`.
-3. Довести типизированный `ModelError` в `allpaka-model` (вместо `anyhow` в
+2. Довести типизированный `ModelError` в `allpaka-model` (вместо `anyhow` в
    библиотечном API) и enum-статусы в `observability/model.rs` и `judge_runs.rs`.
-4. Перевести оставшиеся 5 UI-тестов Studio (`test-studio-{agents-team,interactions,ops-automation,sandbox-presets,terminals}-ui.js`)
-   на общий `scripts/studio-ui-tests/harness.js` и добавить прямые unit-тесты в
-   модули без `#[cfg(test)]` (`gguf/tensors.rs`, `mlx/container.rs`,
+3. Добавить прямые unit-тесты в модули без `#[cfg(test)]`
+   (`gguf/tensors.rs` уже покрыт; остались `mlx/container.rs`,
    `core/{cost,presets}.rs`, `chat/{judge_runs,plugins,history,rag}.rs`).
 
-**DoD:** `cargo tree -p allpaka-backend` не содержит `allpaka-gguf`, все 63
-UI-теста работают через `harness.js`, `check-backends.sh` и `clippy -D warnings`
-зелёные.
+**DoD:** оставшиеся границы типов и тестовое покрытие закрыты без регрессий в
+`check-backends.sh` и `clippy -D warnings`.
 
 ---
 
