@@ -280,9 +280,18 @@ pub fn ffn_batch_grouped(req: &GroupedFfnReq) -> Option<Vec<f32>> {
         let u = with_gpu(|gpu| run_matvec(gpu, sh.up.0, sh.up.1, req.hidden, sh.ffn, hs, comb.m))?;
         let mut act = g;
         crate::ops::swiglu(&mut act, &u);
-        let d = with_gpu(|gpu| {
+        let mut d = with_gpu(|gpu| {
             run_matvec(gpu, sh.down.0, sh.down.1, sh.ffn, req.hidden, &act, comb.m)
         })?;
+        if let Some((go_ty, go_w)) = sh.gate_out {
+            let logits = with_gpu(|gpu| run_matvec(gpu, go_ty, go_w, req.hidden, 1, hs, comb.m))?;
+            for (i, row) in d.chunks_exact_mut(req.hidden).enumerate() {
+                let w = 1.0f32 / (1.0f32 + (-logits[i]).exp());
+                for v in row {
+                    *v *= w;
+                }
+            }
+        }
         down_out.extend_from_slice(&d);
     }
 

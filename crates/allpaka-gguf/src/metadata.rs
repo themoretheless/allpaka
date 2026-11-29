@@ -366,6 +366,8 @@ pub fn read(path: &Path) -> Result<GgufInfo> {
     })
 }
 
+const MAX_ARRAY_DEPTH: usize = 32;
+
 fn read_value(r: &mut (impl Read + Seek), keep_array: bool) -> Result<Value> {
     let kind = read_u32(r)?;
     Ok(match kind {
@@ -408,8 +410,7 @@ fn read_value(r: &mut (impl Read + Seek), keep_array: bool) -> Result<Value> {
                 }
                 return Ok(Value::U32Array(items));
             }
-            r.seek(SeekFrom::Current(-12i64))?;
-            skip_array(r)?;
+            skip_array_body(r, elem_type, len, 0)?;
             Value::Skipped
         }
         10 => Value::Uint(read_u64(r)?),
@@ -423,10 +424,24 @@ fn read_value(r: &mut (impl Read + Seek), keep_array: bool) -> Result<Value> {
     })
 }
 
-/// Advance past an array without allocating it.
-fn skip_array(r: &mut (impl Read + Seek)) -> Result<()> {
+/// Advance past an array without allocating it, guarding nested array depth.
+fn skip_array(r: &mut (impl Read + Seek), depth: usize) -> Result<()> {
+    if depth >= MAX_ARRAY_DEPTH {
+        return Err(GgufError::Format(format!(
+            "GGUF nested array depth exceeded limit ({MAX_ARRAY_DEPTH})"
+        )));
+    }
     let elem_type = read_u32(r)?;
     let len = read_u64(r)?;
+    skip_array_body(r, elem_type, len, depth)
+}
+
+fn skip_array_body(
+    r: &mut (impl Read + Seek),
+    elem_type: u32,
+    len: u64,
+    depth: usize,
+) -> Result<()> {
     // Fixed-width elements can be skipped with a single seek.
     let width = match elem_type {
         0 | 1 | 7 => Some(1u64),
@@ -454,7 +469,7 @@ fn skip_array(r: &mut (impl Read + Seek)) -> Result<()> {
         }
         None if elem_type == 9 => {
             for _ in 0..len {
-                skip_array(r)?;
+                skip_array(r, depth + 1)?;
             }
         }
         None => {
@@ -746,5 +761,19 @@ mod tests {
         let err = read(&path).unwrap_err().to_string();
         assert!(format!("{err:#}").contains("block_count") || err.contains("block_count"));
         std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn deeply_nested_array_skip_fails_cleanly_instead_of_recursing_forever() {
+        let mut raw = Vec::new();
+        for _ in 0..(MAX_ARRAY_DEPTH + 2) {
+            raw.extend_from_slice(&9u32.to_le_bytes()); // nested array
+            raw.extend_from_slice(&1u64.to_le_bytes()); // length 1
+        }
+        raw.extend_from_slice(&4u32.to_le_bytes()); // u32 leaf
+        raw.extend_from_slice(&0u64.to_le_bytes());
+        let mut cursor = std::io::Cursor::new(raw);
+        let err = skip_array(&mut cursor, 0).unwrap_err().to_string();
+        assert!(err.contains("depth"), "unexpected error: {err}");
     }
 }

@@ -979,6 +979,18 @@ impl Gpu {
         }
     }
 
+    pub(super) fn unpin_buffer_in_residency(&mut self, buf: &Buffer) {
+        use objc::runtime::Object;
+        use objc::{msg_send, sel, sel_impl};
+        if let Some(set) = self.residency {
+            unsafe {
+                let set = set as *mut Object;
+                let _: () = msg_send![set, removeAllocation: buf.as_ptr() as *mut Object];
+                let _: () = msg_send![set, commit];
+            }
+        }
+    }
+
     pub(super) fn ensure_prefill(&mut self, bytes: usize) {
         if bytes > self.pf_x_cap {
             self.prefill_drain();
@@ -987,7 +999,8 @@ impl Gpu {
                 .device
                 .new_buffer(cap as u64, MTLResourceOptions::StorageModeShared);
             self.pin_buffer_in_residency(&buf);
-            self.pf_x = buf;
+            let old = std::mem::replace(&mut self.pf_x, buf);
+            self.unpin_buffer_in_residency(&old);
             self.pf_x_cap = cap;
         }
         if bytes > self.pf_hs_cap {
@@ -997,7 +1010,8 @@ impl Gpu {
                 .device
                 .new_buffer(cap as u64, MTLResourceOptions::StorageModeShared);
             self.pin_buffer_in_residency(&buf);
-            self.pf_hs = buf;
+            let old = std::mem::replace(&mut self.pf_hs, buf);
+            self.unpin_buffer_in_residency(&old);
             self.pf_hs_cap = cap;
         }
     }
@@ -1010,7 +1024,8 @@ impl Gpu {
                 .device
                 .new_buffer(cap as u64, MTLResourceOptions::StorageModeShared);
             self.pin_buffer_in_residency(&buf);
-            self.x_arena = buf;
+            let old = std::mem::replace(&mut self.x_arena, buf);
+            self.unpin_buffer_in_residency(&old);
             self.x_cap = cap;
         }
         if y_need > self.y_cap {
@@ -1020,7 +1035,8 @@ impl Gpu {
                 .device
                 .new_buffer(cap as u64, MTLResourceOptions::StorageModeShared);
             self.pin_buffer_in_residency(&buf);
-            self.y_arena = buf;
+            let old = std::mem::replace(&mut self.y_arena, buf);
+            self.unpin_buffer_in_residency(&old);
             self.y_cap = cap;
         }
     }
@@ -1037,7 +1053,8 @@ impl Gpu {
             // and `buf` is freshly allocated with `cap` bytes of shared storage.
             unsafe { std::ptr::write_bytes(buf.contents() as *mut u8, 0, cap) };
             self.pin_buffer_in_residency(&buf);
-            self.route_buf = buf;
+            let old = std::mem::replace(&mut self.route_buf, buf);
+            self.unpin_buffer_in_residency(&old);
             self.route_cap = cap;
         }
     }

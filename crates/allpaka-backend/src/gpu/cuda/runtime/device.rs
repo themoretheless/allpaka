@@ -108,6 +108,8 @@ pub struct WeightChunk {
     pub buf: CudaSlice<u8>,
     pub start: usize,
     pub len: usize,
+    /// Exact `(ptr, len)` of the attached slice that created this chunk window.
+    pub owner: (usize, usize),
 }
 
 pub struct CudaGpu {
@@ -615,8 +617,9 @@ impl CudaGpu {
         self.attached.swap_remove(at);
         let _ = self.stream.synchronize();
         let _ = self.dq_stream.synchronize();
-        let end = key.0 + key.1.div_ceil(16384) * 16384;
-        self.chunks.retain(|c| c.start < key.0 || c.start >= end);
+        self.chunks.retain(|c| c.owner != key);
+        self.f32_cache
+            .retain(|&k, _| k < key.0 || k >= key.0 + key.1);
         self.drop_graphs();
     }
 
@@ -746,7 +749,8 @@ impl CudaGpu {
             added.push(WeightChunk {
                 buf,
                 start: base + start,
-                len,
+                len: host_len,
+                owner: (base, mapping.len()),
             });
             if start + len >= aligned_len {
                 break;

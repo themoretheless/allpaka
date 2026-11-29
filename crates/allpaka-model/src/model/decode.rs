@@ -405,7 +405,7 @@ impl<'a> Model<'a> {
             if let Some(allpaka_backend::gpu::TokenOut::Logits(logits)) =
                 self.forward_token_gpu(token, s, pos, false)?
             {
-                let _ = profile::span(profile::Phase::Attend);
+                let _span = profile::span(profile::Phase::Attend);
                 s.kv.advance();
                 return Ok(logits);
             } else if dbg {
@@ -619,7 +619,7 @@ impl<'a> Model<'a> {
             if let Some(allpaka_backend::gpu::TokenOut::Argmax(next)) =
                 self.forward_token_gpu(token, s, pos, true)?
             {
-                let _ = profile::span(profile::Phase::Attend);
+                let _span = profile::span(profile::Phase::Attend);
                 s.kv.advance();
                 return Ok(next);
             }

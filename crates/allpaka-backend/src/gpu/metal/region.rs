@@ -55,6 +55,15 @@ unsafe impl Send for SharedRegion {}
 // CPU accesses (see above), so shared references never race on the memory.
 unsafe impl Sync for SharedRegion {}
 
+impl Drop for SharedRegion {
+    fn drop(&mut self) {
+        if let Some(Some(cell)) = GPU.get() {
+            let mut gpu = lock_cell(cell);
+            gpu.unpin_buffer_in_residency(&self.buf);
+        }
+    }
+}
+
 /// Wrap a page-aligned allocation for the GPU. `region` must start on a page
 /// boundary and span whole pages; anything else is declined rather than
 /// silently mapped short.
@@ -63,7 +72,7 @@ pub fn wrap_region(region: &[u8]) -> Option<SharedRegion> {
     if region.is_empty() || region.as_ptr() as usize % PAGE != 0 || region.len() % PAGE != 0 {
         return None;
     }
-    let gpu = lock_gpu()?;
+    let mut gpu = lock_gpu()?;
     let buf = gpu.device.new_buffer_with_bytes_no_copy(
         region.as_ptr() as *const _,
         region.len() as u64,
@@ -73,6 +82,7 @@ pub fn wrap_region(region: &[u8]) -> Option<SharedRegion> {
     if buf.as_ptr().is_null() {
         return None;
     }
+    gpu.pin_buffer_in_residency(&buf);
     Some(SharedRegion {
         buf,
         len: region.len(),

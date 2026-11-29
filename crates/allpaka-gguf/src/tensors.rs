@@ -23,12 +23,19 @@ pub struct TensorInfo {
 }
 
 impl TensorInfo {
-    pub fn elements(&self) -> u64 {
+    pub fn elements_checked(&self) -> Result<u64> {
         self.dims
             .iter()
             .copied()
             .try_fold(1u64, u64::checked_mul)
-            .unwrap_or(u64::MAX)
+            .ok_or_else(|| GgufError::Tensor {
+                name: self.name.clone(),
+                detail: "element count overflows u64".to_string(),
+            })
+    }
+
+    pub fn elements(&self) -> u64 {
+        self.elements_checked().unwrap_or(u64::MAX)
     }
 
     /// Bytes this tensor occupies on disk, or an error for a dtype this crate
@@ -46,15 +53,7 @@ impl TensorInfo {
                 ))
             }
         };
-        let elements = self
-            .dims
-            .iter()
-            .copied()
-            .try_fold(1u64, u64::checked_mul)
-            .ok_or_else(|| GgufError::Tensor {
-                name: self.name.clone(),
-                detail: "element count overflows u64".to_string(),
-            })?;
+        let elements = self.elements_checked()?;
         if elements % be != 0 {
             return Err(GgufError::Tensor {
                 name: self.name.clone(),
@@ -254,17 +253,19 @@ impl GgufFile {
 
     /// One tensor dequantised to f32, allocated fresh.
     pub fn dequant(&self, t: &TensorInfo) -> Result<Vec<f32>> {
-        crate::dequant::dequant(t.ggml_type, self.data(t)?, t.elements() as usize).map_err(|e| {
-            match e {
-                GgufError::Dequant { detail, .. } => GgufError::Dequant {
-                    tensor: Some(t.name.clone()),
-                    detail,
-                },
-                other => GgufError::Dequant {
-                    tensor: Some(t.name.clone()),
-                    detail: other.to_string(),
-                },
-            }
+        let elements = usize::try_from(t.elements_checked()?).map_err(|_| GgufError::Tensor {
+            name: t.name.clone(),
+            detail: "element count overflows usize".to_string(),
+        })?;
+        crate::dequant::dequant(t.ggml_type, self.data(t)?, elements).map_err(|e| match e {
+            GgufError::Dequant { detail, .. } => GgufError::Dequant {
+                tensor: Some(t.name.clone()),
+                detail,
+            },
+            other => GgufError::Dequant {
+                tensor: Some(t.name.clone()),
+                detail: other.to_string(),
+            },
         })
     }
 }
@@ -341,4 +342,22 @@ fn split_paths(path: &Path) -> Result<Vec<std::path::PathBuf>> {
         out.push(p);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tensor_info_elements_checked_rejects_u64_overflow() {
+        let info = TensorInfo {
+            name: "huge.weight".to_string(),
+            dims: vec![u64::MAX, 2],
+            ggml_type: GgmlType::F32,
+            offset: 0,
+            part: 0,
+        };
+        assert!(info.elements_checked().is_err());
+        assert!(info.byte_size().is_err());
+    }
 }

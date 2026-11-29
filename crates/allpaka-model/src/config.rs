@@ -259,6 +259,8 @@ impl Config {
         while n_layers > 0
             && f.tensor(&format!("blk.{}.attn_q.weight", n_layers - 1))
                 .is_none()
+            && f.tensor(&format!("blk.{}.attn_qkv.weight", n_layers - 1))
+                .is_none()
         {
             n_layers -= 1;
         }
@@ -282,7 +284,14 @@ impl Config {
             rope_style,
             rope_sections: f
                 .meta_u32_arr(&key("rope.dimension_sections"))
-                .map(|s| [s[0], s[1], s[2], s[3]])
+                .map(|s| {
+                    [
+                        s.first().copied().unwrap_or(0),
+                        s.get(1).copied().unwrap_or(0),
+                        s.get(2).copied().unwrap_or(0),
+                        s.get(3).copied().unwrap_or(0),
+                    ]
+                })
                 .unwrap_or([0, 0, 0, 0]),
             full_attention_interval: f.meta_u32(&key("full_attention_interval")).unwrap_or(0),
             ssm: match f.meta_u32(&key("ssm.inner_size")) {
@@ -296,10 +305,11 @@ impl Config {
                 None => None,
             },
             // Probe beyond layer 0: qwen35moe's layer 0 is a gated-delta-net
-            // layer, and only its full-attention layers carry q/k norms.
+            // layer, and only its full-attention layers carry q/k norms or biases.
             has_qk_norm: (0..n_layers as usize)
                 .any(|i| f.tensor(&format!("blk.{i}.attn_q_norm.weight")).is_some()),
-            has_attn_bias: f.tensor("blk.0.attn_q.bias").is_some(),
+            has_attn_bias: (0..n_layers as usize)
+                .any(|i| f.tensor(&format!("blk.{i}.attn_q.bias")).is_some()),
             rope_dim,
             gemma: (Architecture::parse(&arch) == Architecture::Gemma3).then(|| GemmaConfig {
                 swa_window: f.meta_u32(&key("attention.sliding_window")).unwrap_or(0),
@@ -395,5 +405,75 @@ mod capability_tests {
             assert!(crate::requirements::ModelRequirements::for_architecture(arch).is_some());
         }
         assert!(crate::requirements::ModelRequirements::for_architecture("phi3").is_none());
+    }
+
+    #[test]
+    fn hybrid_trailing_qkv_layer_short_rope_sections_and_nonzero_bias_are_detected() {
+        fn w_str(buf: &mut Vec<u8>, s: &str) {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+        fn kv_str(buf: &mut Vec<u8>, k: &str, v: &str) {
+            w_str(buf, k);
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            w_str(buf, v);
+        }
+        fn kv_u32(buf: &mut Vec<u8>, k: &str, v: u32) {
+            w_str(buf, k);
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"GGUF");
+        raw.extend_from_slice(&3u32.to_le_bytes());
+        let tensor_names = [
+            "token_embd.weight",
+            "blk.0.attn_qkv.weight",
+            "blk.1.attn_q.weight",
+            "blk.1.attn_q.bias",
+        ];
+        raw.extend_from_slice(&(tensor_names.len() as u64).to_le_bytes());
+        raw.extend_from_slice(&7u64.to_le_bytes());
+        kv_str(&mut raw, "general.architecture", "qwen35moe");
+        kv_u32(&mut raw, "qwen35moe.block_count", 2);
+        kv_u32(&mut raw, "qwen35moe.embedding_length", 8);
+        kv_u32(&mut raw, "qwen35moe.attention.head_count", 2);
+        kv_u32(&mut raw, "qwen35moe.attention.key_length", 4);
+        kv_u32(&mut raw, "qwen35moe.rope.dimension_count", 4);
+        w_str(&mut raw, "qwen35moe.rope.dimension_sections");
+        raw.extend_from_slice(&9u32.to_le_bytes());
+        raw.extend_from_slice(&4u32.to_le_bytes());
+        raw.extend_from_slice(&2u64.to_le_bytes()); // < 4 elements
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&3u32.to_le_bytes());
+
+        let mut data_off = 0u64;
+        for (i, name) in tensor_names.iter().enumerate() {
+            w_str(&mut raw, name);
+            if *name == "blk.1.attn_q.bias" {
+                raw.extend_from_slice(&1u32.to_le_bytes());
+                raw.extend_from_slice(&8u64.to_le_bytes());
+            } else {
+                raw.extend_from_slice(&2u32.to_le_bytes());
+                raw.extend_from_slice(&8u64.to_le_bytes());
+                raw.extend_from_slice(&8u64.to_le_bytes());
+            }
+            raw.extend_from_slice(&0u32.to_le_bytes()); // F32
+            raw.extend_from_slice(&data_off.to_le_bytes());
+            data_off += if i == 3 { 32 } else { 256 };
+        }
+        let aligned = raw.len().div_ceil(32) * 32;
+        raw.resize(aligned + data_off as usize, 0);
+
+        let path =
+            std::env::temp_dir().join(format!("allpaka-config-d46-{}.gguf", std::process::id()));
+        std::fs::write(&path, &raw).unwrap();
+        let f = GgufFile::open(&path).unwrap();
+        let cfg = Config::from_gguf(&f).unwrap();
+        std::fs::remove_file(path).ok();
+
+        assert_eq!(cfg.n_layers, 2);
+        assert_eq!(cfg.rope_sections, [1, 3, 0, 0]);
+        assert!(cfg.has_attn_bias);
     }
 }

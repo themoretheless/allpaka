@@ -903,18 +903,18 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
         std::ptr::write_bytes(yp.add(flag_at), 0, 1);
         std::ptr::write_bytes(yp.add(ctr_at), 0, 1);
         // The shared expert's combine weight is a constant 1 in the slot past
-        // the router-written ones - unless the layer carries qwen35moe's
+        // the router-written ones - unless every layer carries qwen35moe's
         // gate projection, whose matvec overwrites it during the token.
-        for l in &*layers {
-            if let FfnRefs::Moe {
+        if let Some(n_used) = layers.iter().find_map(|l| match &l.ffn {
+            FfnRefs::Moe {
                 n_used,
                 shared: Some(_),
                 shared_gate: None,
                 ..
-            } = &l.ffn
-            {
-                *yp.add(wts_at + *n_used) = 1.0;
-            }
+            } => Some(*n_used),
+            _ => None,
+        }) {
+            *yp.add(wts_at + n_used) = 1.0;
         }
     }
 
@@ -2518,16 +2518,16 @@ pub fn decode_greedy_continue(req: &TokenReq, n_more: usize) -> Option<Vec<u32>>
     unsafe {
         *(hist_buf.contents() as *mut u32) = seed_token;
         let yp = gpu.y_arena.contents() as *mut f32;
-        for l in &*layers {
-            if let FfnRefs::Moe {
+        if let Some(n_used) = layers.iter().find_map(|l| match &l.ffn {
+            FfnRefs::Moe {
                 n_used,
                 shared: Some(_),
                 shared_gate: None,
                 ..
-            } = &l.ffn
-            {
-                *yp.add(wts_at + *n_used) = 1.0;
-            }
+            } => Some(*n_used),
+            _ => None,
+        }) {
+            *yp.add(wts_at + n_used) = 1.0;
         }
     }
 

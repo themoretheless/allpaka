@@ -247,8 +247,7 @@ impl Ffn<'_> {
         let used: Vec<usize> = (0..n_expert).filter(|&e| !groups[e].is_empty()).collect();
         drop(router_span);
 
-        let slice_span = profile::span(profile::Phase::ExpertSlice);
-        drop(slice_span);
+        let _slice_span = profile::span(profile::Phase::ExpertSlice);
         let ffn_span = profile::span(profile::Phase::Ffn);
 
         // The grouped path: every hit expert's whole FFN as ONE dispatch per
