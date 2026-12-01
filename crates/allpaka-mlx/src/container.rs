@@ -61,11 +61,7 @@ where
             std::fs::read_to_string(&index_path).map_err(|e| MlxError::io_at(&index_path, e))?;
         let index = ShardedIndex::parse(&idx_txt)?;
         if index.files.is_empty() {
-            let pattern = root
-                .join("model-*.safetensors")
-                .to_string_lossy()
-                .to_string();
-            glob_pattern_to_filenames(&pattern)
+            sharded_filenames(root)
         } else {
             // Index entries are joined to `root`: reject anything that is not
             // a bare file name (absolute paths, `..`, separators).
@@ -254,13 +250,20 @@ where
     unsafe { memmap2::Mmap::map(&f) }.map_err(|e| MlxError::io_at(path, e))
 }
 
-fn glob_pattern_to_filenames(pattern: &str) -> Vec<String> {
-    use glob::glob;
-    glob(pattern)
-        .expect("invalid pattern")
+fn sharded_filenames(root: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
         .filter_map(|r| r.ok())
-        .filter_map(|p| p.file_name().map(|f| f.to_string_lossy().to_string()))
-        .collect()
+        .filter(|entry| entry.path().is_file())
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            (name.starts_with("model-") && name.ends_with(".safetensors")).then_some(name)
+        })
+        .collect();
+    names.sort_unstable();
+    names
 }
 
 struct FileInfo {

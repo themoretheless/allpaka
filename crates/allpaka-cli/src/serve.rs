@@ -5,9 +5,9 @@
 //! an agent framework pointed at this URL cannot tell it is not llama-server -
 //! same route, same response shape.
 
-mod access;
+pub(crate) mod access;
 mod handlers;
-mod http;
+pub(crate) mod http;
 mod inference;
 mod ingress;
 mod interleave;
@@ -30,11 +30,10 @@ mod tool_grammar;
 mod tool_schema;
 
 pub(crate) use http::{
-    read_request, respond, respond_html, respond_with_headers, write_sse_event, write_sse_headers,
+    respond, respond_html, respond_with_headers, write_sse_event, write_sse_headers,
 };
 pub(crate) use messages::{
-    append_valid_utf8, image_part_count, parse_tool_calls, parse_tool_calls_checked,
-    render_messages, stream_safe_len,
+    append_valid_utf8, image_part_count, parse_tool_calls_checked, render_messages, stream_safe_len,
 };
 pub(crate) use predict::{
     extract_prediction_text, parse_prompt_lookup_k, predict_followup_prompts,

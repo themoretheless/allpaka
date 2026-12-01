@@ -118,10 +118,6 @@ fn load_webhooks(app: &App) -> Result<Vec<WebhookEntry>> {
     state_file::load_list(app.data.as_path(), "webhooks", "webhook", validate_webhook)
 }
 
-fn save_webhooks(app: &App, list: &[WebhookEntry]) -> Result<()> {
-    state_file::save_list(app.data.as_path(), "webhooks", list)
-}
-
 fn redacted(w: &WebhookEntry) -> Value {
     json!({
         "id": w.id,
@@ -150,12 +146,6 @@ pub(crate) async fn create_api(
     State(app): State<App>,
     Json(body): Json<Value>,
 ) -> ApiResult<Value> {
-    let mut list = load_webhooks(&app).map_err(crate::internal)?;
-    if list.len() >= MAX_WEBHOOKS {
-        return Err(bad_request(format!(
-            "Maximum {MAX_WEBHOOKS} webhooks allowed"
-        )));
-    }
     let name = body["name"]
         .as_str()
         .map(str::trim)
@@ -182,8 +172,22 @@ pub(crate) async fn create_api(
         trigger_count: 0,
     };
     validate_webhook(&entry).map_err(bad_request)?;
-    list.push(entry.clone());
-    save_webhooks(&app, &list).map_err(crate::internal)?;
+    state_file::modify_list::<WebhookEntry, _, crate::ApiError>(
+        app.data.as_path(),
+        "webhooks",
+        "webhook",
+        validate_webhook,
+        |list| {
+            if list.len() >= MAX_WEBHOOKS {
+                return Err(bad_request(format!(
+                    "Maximum {MAX_WEBHOOKS} webhooks allowed"
+                )));
+            }
+            list.push(entry.clone());
+            Ok(())
+        },
+    )
+    .map_err(crate::internal)??;
     Ok(Json(json!({
         "webhook": redacted(&entry),
         "secret": secret,
@@ -194,13 +198,21 @@ pub(crate) async fn delete_api(
     State(app): State<App>,
     AxumPath(wid): AxumPath<String>,
 ) -> ApiResult<Value> {
-    let mut list = load_webhooks(&app).map_err(crate::internal)?;
-    let before = list.len();
-    list.retain(|w| w.id != wid);
-    if list.len() == before {
-        return Err(not_found("Webhook not found"));
-    }
-    save_webhooks(&app, &list).map_err(crate::internal)?;
+    state_file::modify_list::<WebhookEntry, _, crate::ApiError>(
+        app.data.as_path(),
+        "webhooks",
+        "webhook",
+        validate_webhook,
+        |list| {
+            let before = list.len();
+            list.retain(|w| w.id != wid);
+            if list.len() == before {
+                return Err(not_found("Webhook not found"));
+            }
+            Ok(())
+        },
+    )
+    .map_err(crate::internal)??;
     Ok(Json(json!({ "deleted": wid })))
 }
 
@@ -218,47 +230,54 @@ pub(crate) async fn trigger_api(
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| unauthorized("Missing X-Allpaka-Signature-256 header"))?;
 
-    let mut list = load_webhooks(&app).map_err(crate::internal)?;
-    let pos = list
+    let list = load_webhooks(&app).map_err(crate::internal)?;
+    let webhook = list
         .iter()
-        .position(|w| w.id == wid)
+        .find(|w| w.id == wid)
         .ok_or_else(|| not_found("Webhook not found"))?;
-    if !list[pos].enabled {
+    if !webhook.enabled {
         return Err(unauthorized("Webhook is disabled"));
     }
-    if !verify_signature(&list[pos].secret, &body, sig) {
+    if !verify_signature(&webhook.secret, &body, sig) {
         return Err(unauthorized("Invalid X-Allpaka-Signature-256 signature"));
     }
 
     let payload_str = String::from_utf8_lossy(&body).into_owned();
-    let prompt = if list[pos].prompt_template.contains("{{payload}}") {
-        list[pos]
-            .prompt_template
-            .replace("{{payload}}", &payload_str)
+    let prompt = if webhook.prompt_template.contains("{{payload}}") {
+        webhook.prompt_template.replace("{{payload}}", &payload_str)
     } else {
-        format!("{}\n\nPayload:\n{}", list[pos].prompt_template, payload_str)
+        format!("{}\n\nPayload:\n{}", webhook.prompt_template, payload_str)
     };
 
-    let mut settings = default_settings(&app, &list[pos].project_id);
+    let mut settings = default_settings(&app, &webhook.project_id);
     let mut profiled = false;
-    if let Some(pid) = &list[pos].profile {
+    if let Some(pid) = &webhook.profile {
         if let Ok(prof) = crate::bundles::resolve_profile(&app, pid) {
             crate::bundles::apply_profile(&prof, &mut settings);
             profiled = true;
         }
     }
     crate::ext::harden_unattended(&mut settings, profiled);
-    let session_id = spawn_scheduled_session(
-        &app,
-        format!("Webhook: {}", list[pos].name),
-        settings,
-        prompt,
-    )
-    .map_err(crate::internal)?;
+    let session_id =
+        spawn_scheduled_session(&app, format!("Webhook: {}", webhook.name), settings, prompt)
+            .map_err(crate::internal)?;
 
-    list[pos].last_triggered_ms = Some(storage::now_ms());
-    list[pos].trigger_count += 1;
-    save_webhooks(&app, &list).map_err(crate::internal)?;
+    let now = storage::now_ms();
+    state_file::modify_list::<WebhookEntry, _, anyhow::Error>(
+        app.data.as_path(),
+        "webhooks",
+        "webhook",
+        validate_webhook,
+        |entries| {
+            if let Some(entry) = entries.iter_mut().find(|w| w.id == wid) {
+                entry.last_triggered_ms = Some(now);
+                entry.trigger_count += 1;
+            }
+            Ok(())
+        },
+    )
+    .map_err(crate::internal)?
+    .map_err(crate::internal)?;
 
     Ok(Json(json!({
         "accepted": true,

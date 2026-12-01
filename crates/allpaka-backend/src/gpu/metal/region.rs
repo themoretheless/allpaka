@@ -67,7 +67,13 @@ impl Drop for SharedRegion {
 /// Wrap a page-aligned allocation for the GPU. `region` must start on a page
 /// boundary and span whole pages; anything else is declined rather than
 /// silently mapped short.
-pub fn wrap_region(region: &[u8]) -> Option<SharedRegion> {
+///
+/// # Safety
+///
+/// The allocation backed by `region` must remain alive, at the same address,
+/// and unfreed until the returned [`SharedRegion`] is dropped and any GPU work
+/// referencing it has completed.
+pub unsafe fn wrap_region(region: &[u8]) -> Option<SharedRegion> {
     const PAGE: usize = 16384;
     if region.is_empty() || region.as_ptr() as usize % PAGE != 0 || region.len() % PAGE != 0 {
         return None;
@@ -100,13 +106,11 @@ pub fn upload_region_range(region: &mut SharedRegion, offset: usize, data: &[u8]
     // no-copy in `wrap_region`, `len` bytes long and alive while the region is
     // (the caller owns it and must outlive the wrapper). The check above keeps
     // `offset + data.len() <= len`, so both `add` and the copy stay in bounds;
-    // u8 needs no alignment. `data` is either a different allocation or, as
-    // every caller in kv.rs does on UMA, this exact range of the region itself,
-    // which the `ptr::eq` test skips, so the copy never sees partial overlap.
+    // u8 needs no alignment, and `ptr::copy` handles any overlap safely.
     unsafe {
         let dst = (region.buf.contents() as *mut u8).add(offset);
         if !std::ptr::eq(dst, data.as_ptr()) {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+            std::ptr::copy(data.as_ptr(), dst, data.len());
         }
     }
     true
@@ -120,12 +124,12 @@ pub fn download_region_range(region: &SharedRegion, offset: usize, dst: &mut [u8
         return true;
     }
     // SAFETY: as in `upload_region_range`: `offset + dst.len() <= len` keeps
-    // the read inside the wrapped allocation, and `dst` is either disjoint
-    // from it or exactly the same range (UMA callers), which is skipped.
+    // the read inside the wrapped allocation, and `ptr::copy` handles any
+    // overlap safely.
     unsafe {
         let src = (region.buf.contents() as *const u8).add(offset);
         if !std::ptr::eq(src, dst.as_ptr()) {
-            std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len());
+            std::ptr::copy(src, dst.as_mut_ptr(), dst.len());
         }
     }
     true
@@ -137,4 +141,35 @@ pub fn decode_attention_capacity_safe(_capacity: usize) -> bool {
 
 pub fn minimum_kv_capacity() -> usize {
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_and_download_region_range_handle_overlapping_slices() {
+        const PAGE: usize = 16384;
+        let layout = std::alloc::Layout::from_size_align(PAGE, PAGE).unwrap();
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!ptr.is_null());
+        let slice = unsafe { std::slice::from_raw_parts_mut(ptr, PAGE) };
+        slice[0..16].copy_from_slice(b"0123456789abcdef");
+
+        let maybe_region = unsafe { wrap_region(slice) };
+        if let Some(mut region) = maybe_region {
+            // Shifted overlapping slice inside the wrapped backing allocation:
+            // read from [0..8] while writing to offset 4 ([4..12]).
+            let src_overlap = unsafe { std::slice::from_raw_parts(ptr, 8) };
+            assert!(upload_region_range(&mut region, 4, src_overlap));
+            assert_eq!(&slice[4..12], b"01234567");
+
+            let dst_overlap = unsafe { std::slice::from_raw_parts_mut(ptr.add(2), 8) };
+            assert!(download_region_range(&region, 4, dst_overlap));
+            assert_eq!(&slice[2..10], b"01234567");
+
+            drop(region);
+        }
+        unsafe { std::alloc::dealloc(ptr, layout) };
+    }
 }

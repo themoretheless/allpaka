@@ -101,7 +101,7 @@ impl Turn<'_> {
                         }
                     }
                     if last_save.elapsed().as_secs() >= 2 {
-                        persist(&save_app, &copy);
+                        persist_streaming(&save_app, &copy);
                         last_save = std::time::Instant::now();
                     }
                 },

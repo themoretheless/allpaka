@@ -2696,7 +2696,8 @@ fn multi_layer_router_bias_restaging_does_not_clobber_earlier_layers() {
     let kv_ptr = unsafe { std::alloc::alloc_zeroed(kv_layout) };
     assert!(!kv_ptr.is_null());
     let kv_slice = unsafe { std::slice::from_raw_parts_mut(kv_ptr, kv_bytes) };
-    let gpu_kv = gpu::wrap_region(kv_slice).expect("page-aligned KV must wrap");
+    // SAFETY: `kv_ptr` stays alive until `dealloc` after `drop(gpu_kv)`.
+    let gpu_kv = unsafe { gpu::wrap_region(kv_slice) }.expect("page-aligned KV must wrap");
 
     let xs: Vec<f32> = (0..m * hidden)
         .map(|i| ((i * 19 + 3) % 53) as f32 * 0.03 - 0.75)

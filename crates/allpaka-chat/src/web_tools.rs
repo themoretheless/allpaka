@@ -173,9 +173,9 @@ pub(crate) fn validate_public_url_syntax(raw_url: &str) -> Result<Url> {
     Ok(url)
 }
 
-pub(crate) async fn validate_and_resolve_public_url(
+pub(crate) async fn validate_and_resolve_public_url_addrs(
     raw_url: &str,
-) -> Result<(Url, Option<(String, SocketAddr)>)> {
+) -> Result<(Url, Option<(String, Vec<SocketAddr>)>)> {
     let url = validate_public_url_syntax(raw_url)?;
     let clean_host = unbracket_host(url.host_str().context("URL has no host")?).to_owned();
     let port = url
@@ -204,8 +204,17 @@ pub(crate) async fn validate_and_resolve_public_url(
             );
         }
     }
-    let pinned = addrs[0];
-    Ok((url, Some((clean_host, pinned))))
+    Ok((url, Some((clean_host, addrs))))
+}
+
+pub(crate) async fn validate_and_resolve_public_url(
+    raw_url: &str,
+) -> Result<(Url, Option<(String, SocketAddr)>)> {
+    let (url, resolved) = validate_and_resolve_public_url_addrs(raw_url).await?;
+    Ok((
+        url,
+        resolved.and_then(|(host, addrs)| addrs.into_iter().next().map(|addr| (host, addr))),
+    ))
 }
 
 fn build_pinned_client(

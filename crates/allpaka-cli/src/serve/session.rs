@@ -179,6 +179,14 @@ pub(crate) fn release_named(id: &str) {
         .retain(|used| used != id);
 }
 
+#[cfg(test)]
+pub(crate) fn mark_named_in_use_for_test(id: &str) {
+    IN_USE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(id.to_owned());
+}
+
 /// Put a checked-out session back (`succeeded` or it existed before).
 pub(crate) fn check_in_named(sessions: &NamedSessions, id: String, chat: ChatState, keep: bool) {
     let mut parked = sessions

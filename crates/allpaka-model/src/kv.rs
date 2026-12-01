@@ -112,21 +112,22 @@ impl Drop for Region {
 /// cache): CPU prefill and GPU decode share the memory, no copies at the
 /// boundary.
 pub struct SsmCache {
+    // Drop GPU wrappers before freeing their backing `Region`s.
+    /// The same memory, wrapped for the GDN kernels; None without a GPU.
+    shared: Option<allpaka_backend::gpu::SharedRegion>,
     store: Region,
     /// Maps model layer index -> compact SSM slot index (`usize::MAX` for non-GDN layers).
     slot_map: Vec<usize>,
     /// The conv half's element count; the state half follows.
     conv_elems: usize,
     state_elems: usize,
-    /// The same memory, wrapped for the GDN kernels; None without a GPU.
-    shared: Option<allpaka_backend::gpu::SharedRegion>,
     /// Per-row rollback slots for MTP verification: `n_slots` copies of the
     /// whole [conv | state] region, written per chunk row by the GPU batch
     /// kernels (and by the CPU fallback) while armed. Restoring slot i rolls
     /// the recurrence back to "after row i" - the speculative round's
     /// accepted prefix - without a replay.
-    slot_store: Option<Region>,
     slot_shared: Option<allpaka_backend::gpu::SharedRegion>,
+    slot_store: Option<Region>,
     slots_armed: bool,
     pub conv_channels: usize,
     pub d_conv: usize,
@@ -167,7 +168,9 @@ impl SsmCache {
         let conv_elems = n_slots * (d_conv - 1) * conv_channels;
         let state_elems = n_slots * dt_rank * d_state * d_state;
         let store = Region::zeroed((conv_elems + state_elems) * 2);
-        let shared = allpaka_backend::gpu::wrap_region(store.as_bytes());
+        // SAFETY: `shared` is declared before `store` in `SsmCache`, so
+        // `shared` is dropped before `store` frees the allocation.
+        let shared = unsafe { allpaka_backend::gpu::wrap_region(store.as_bytes()) };
         Self {
             store,
             slot_map,
@@ -206,8 +209,11 @@ impl SsmCache {
             .as_ref()
             .is_none_or(|store| store.as_slice().len() < needed_elems);
         if needs_alloc {
+            self.slot_shared = None;
             let store = Region::zeroed(needed_elems);
-            self.slot_shared = allpaka_backend::gpu::wrap_region(store.as_bytes());
+            // SAFETY: old `slot_shared` was dropped above before replacing
+            // `slot_store`, and `slot_shared` precedes `slot_store` on `Self`.
+            self.slot_shared = unsafe { allpaka_backend::gpu::wrap_region(store.as_bytes()) };
             self.slot_store = Some(store);
         }
         self.slots_armed = true;
@@ -227,7 +233,9 @@ impl SsmCache {
         Option<(&allpaka_backend::gpu::SharedRegion, usize)>,
     ) {
         if self.shared.is_none() {
-            self.shared = allpaka_backend::gpu::wrap_region(self.store.as_bytes());
+            // SAFETY: `shared` precedes `store` on `SsmCache`, so `store`
+            // outlives `shared`.
+            self.shared = unsafe { allpaka_backend::gpu::wrap_region(self.store.as_bytes()) };
         }
         let slots = self.slots_region();
         (self.shared.as_ref(), slots)
@@ -445,7 +453,9 @@ impl SsmCache {
     /// deltanet state at `conv_elems + slot * dt_rank * d_state * d_state`.
     pub fn gpu_view(&mut self) -> Option<&allpaka_backend::gpu::SharedRegion> {
         if self.shared.is_none() {
-            self.shared = allpaka_backend::gpu::wrap_region(self.store.as_bytes());
+            // SAFETY: `shared` precedes `store` on `SsmCache`, so `store`
+            // outlives `shared`.
+            self.shared = unsafe { allpaka_backend::gpu::wrap_region(self.store.as_bytes()) };
         }
         self.shared.as_ref()
     }
@@ -469,6 +479,10 @@ impl SsmCache {
 /// and halves the one tensor that is both written and fully re-read every
 /// single step.
 pub struct KvCache {
+    /// The same memory, wrapped for the attention kernel. None without a GPU,
+    /// which leaves attention on its CPU path.
+    // Declared before `store` so `SharedRegion` drops before `Region` frees.
+    shared: Option<allpaka_backend::gpu::SharedRegion>,
     store: Region,
     /// Maps model layer index -> compact KV slot index (`usize::MAX` for non-attention layers).
     slot_map: Vec<usize>,
@@ -478,9 +492,6 @@ pub struct KvCache {
     kv_dim: usize,
     len: usize,
     capacity: usize,
-    /// The same memory, wrapped for the attention kernel. None without a GPU,
-    /// which leaves attention on its CPU path.
-    shared: Option<allpaka_backend::gpu::SharedRegion>,
 }
 
 /// The largest floor a decode attention slot may be given
@@ -524,7 +535,9 @@ impl KvCache {
         let layer_stride = kv_dim * capacity;
         let half = n_slots * layer_stride;
         let store = Region::zeroed(half * 2 + slot_tail_rows(capacity) * kv_dim);
-        let shared = allpaka_backend::gpu::wrap_region(store.as_bytes());
+        // SAFETY: `shared` is declared before `store` on `KvCache`, so
+        // `store` stays live until after `shared` is dropped.
+        let shared = unsafe { allpaka_backend::gpu::wrap_region(store.as_bytes()) };
         Self {
             store,
             slot_map,
@@ -573,7 +586,9 @@ impl KvCache {
         layer: usize,
     ) -> Result<(&allpaka_backend::gpu::SharedRegion, usize, usize), GpuViewError> {
         if self.shared.is_none() {
-            self.shared = allpaka_backend::gpu::wrap_region(self.store.as_bytes());
+            // SAFETY: `shared` precedes `store` on `SsmCache`, so `store`
+            // outlives `shared`.
+            self.shared = unsafe { allpaka_backend::gpu::wrap_region(self.store.as_bytes()) };
         }
         let shared = self.shared.as_ref().ok_or_else(|| {
             let reason = match allpaka_backend::gpu::memory_architecture() {

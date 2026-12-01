@@ -12,6 +12,29 @@ use crate::profile;
 use allpaka_backend::{activation::Activation, ops, quantmat::QuantMat};
 use anyhow::{bail, Result};
 
+/// Aborts any in-flight GPU prefill/capture on early exit or panic unless disarmed.
+pub(super) struct PrefillGuard {
+    active: bool,
+}
+
+impl PrefillGuard {
+    pub(super) fn new() -> Self {
+        Self { active: true }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for PrefillGuard {
+    fn drop(&mut self) {
+        if self.active {
+            allpaka_backend::gpu::prefill_abort();
+        }
+    }
+}
+
 impl<'a> Model<'a> {
     /// Consume a chunk of tokens at consecutive positions, return logits for
     /// the last one.
@@ -351,17 +374,17 @@ impl<'a> Model<'a> {
             return Some(done.into());
         }
         allpaka_backend::gpu::prefill_begin(xs)?;
+        let mut guard = PrefillGuard::new();
         // Deferred buffers of earlier layers may still be in flight when a
         // layer declines; wait them out before the CPU fallback runs.
         let done = self.forward_batch_fused_layers(xs, m, base, s);
         if self.config.gemma.is_some() {
             allpaka_backend::gpu::set_attn_window(None);
         }
-        if done.is_none() {
-            allpaka_backend::gpu::prefill_abort();
-            return None;
-        }
-        allpaka_backend::gpu::prefill_end_output(m * hidden)
+        done?;
+        let out = allpaka_backend::gpu::prefill_end_output(m * hidden)?;
+        guard.disarm();
+        Some(out)
     }
 
     /// Identity of a fused prefill chunk for CUDA graph replay: everything a

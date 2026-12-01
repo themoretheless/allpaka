@@ -45,7 +45,14 @@ pub fn serve(
     );
     // One active session bounds cache allocations; each connection owns state.
     for stream in listener.incoming() {
-        if let Err(error) = pipeline::serve_connection(stream?, &model, info.clone(), &key, context)
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(error) => {
+                eprintln!("Stage accept failed: {error}");
+                continue;
+            }
+        };
+        if let Err(error) = pipeline::serve_connection(stream, &model, info.clone(), &key, context)
         {
             eprintln!("Stage connection ended: {error}");
         }
@@ -111,14 +118,26 @@ pub fn serve_chat(
     }
     let stop = template.stop_tokens(&tokenizer);
     let listener = TcpListener::bind(bind)?;
+    let policy =
+        serve::access::Policy::new(&bind.to_string(), std::env::var("ALLPAKA_API_KEY").ok());
     println!("Distributed model {model_id} API at http://{bind}/v1");
     for stream in listener.incoming() {
-        let mut stream = stream?;
+        let mut stream = match stream {
+            Ok(stream) => stream,
+            Err(error) => {
+                eprintln!("Gateway accept failed: {error}");
+                continue;
+            }
+        };
         stream.set_read_timeout(Some(Duration::from_secs(30)))?;
         stream.set_write_timeout(Some(Duration::from_secs(30)))?;
         let mut stream_started = false;
         let result: Result<()> = (|| {
-            let (line, body) = serve::read_request(&mut stream)?;
+            let http_request = serve::http::read_request_full(&mut stream)?;
+            if let Err((status, message)) = policy.check(&http_request) {
+                return serve::respond(&mut stream, status, &json!({ "error": message }));
+            }
+            let serve::http::Request { line, body, .. } = http_request;
             if line.starts_with("GET /v1/models ") {
                 return serve::respond(
                     &mut stream,
@@ -224,10 +243,10 @@ pub fn serve_chat(
                 }
             }
             let text = format!("{think_prefix}{}", String::from_utf8_lossy(&raw_bytes));
-            let (content, calls) = if tool_schemas.is_some() {
-                serve::parse_tool_calls(&text)
+            let (content, calls, tool_rejections) = if tool_schemas.is_some() {
+                serve::parse_tool_calls_checked(&text, tool_schemas.map(Vec::as_slice))
             } else {
-                (text, Vec::new())
+                (text, Vec::new(), Vec::new())
             };
             if !calls.is_empty() {
                 finish = "tool_calls";
@@ -253,6 +272,12 @@ pub fn serve_chat(
                     &mut stream,
                     &json!({"id":"allpaka-pipeline","object":"chat.completion.chunk","model":model_id,"choices":[{"index":0,"delta":delta,"finish_reason":null}]}),
                 )?;
+                if !tool_rejections.is_empty() {
+                    serve::write_sse_event(
+                        &mut stream,
+                        &json!({"id":"allpaka-pipeline","object":"chat.completion.chunk","model":model_id,"choices":[{"index":0,"delta":{},"tool_call_rejections":tool_rejections}]}),
+                    )?;
+                }
                 serve::write_sse_event(
                     &mut stream,
                     &json!({"id":"allpaka-pipeline","object":"chat.completion.chunk","model":model_id,"choices":[{"index":0,"delta":{},"finish_reason":finish}],"usage":usage}),
@@ -264,10 +289,14 @@ pub fn serve_chat(
                 if !calls.is_empty() {
                     message["tool_calls"] = json!(calls);
                 }
+                let mut choice = json!({"index":0,"message":message,"finish_reason":finish});
+                if !tool_rejections.is_empty() {
+                    choice["tool_call_rejections"] = json!(tool_rejections);
+                }
                 serve::respond(
                     &mut stream,
                     200,
-                    &json!({"id":"allpaka-pipeline","object":"chat.completion","model":model_id,"choices":[{"index":0,"message":message,"finish_reason":finish}],"usage":usage}),
+                    &json!({"id":"allpaka-pipeline","object":"chat.completion","model":model_id,"choices":[choice],"usage":usage}),
                 )
             }
         })();

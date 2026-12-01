@@ -106,7 +106,13 @@ pub fn ffn_batch_grouped(_req: &GroupedFfnReq) -> Option<Vec<f32>> {
     None
 }
 
-pub fn wrap_region(_region: &[u8]) -> Option<SharedRegion> {
+/// Wrap a page-aligned allocation for the GPU.
+///
+/// # Safety
+///
+/// Matches the GPU backend contract: callers must keep `region` alive until the
+/// returned [`SharedRegion`] is dropped.
+pub unsafe fn wrap_region(_region: &[u8]) -> Option<SharedRegion> {
     None
 }
 

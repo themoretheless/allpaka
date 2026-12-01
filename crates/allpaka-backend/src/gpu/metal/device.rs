@@ -12,6 +12,8 @@ pub(super) struct WeightChunk {
     /// a weight slice find its window no matter which model it belongs to.
     pub(super) start: usize,
     pub(super) len: usize,
+    /// Exact `(ptr, len)` of the attached slice that created this chunk window.
+    pub(super) owner: (usize, usize),
 }
 
 pub struct Gpu {
@@ -26,6 +28,8 @@ pub struct Gpu {
     pub(super) pipelines: HashMap<(&'static str, usize, usize), ComputePipelineState>,
     pub(super) library: metal::Library,
     pub(super) chunks: Vec<WeightChunk>,
+    /// Mappings registered by `attach_mapping`: `(host base, length, refcount)`.
+    pub(super) attached: Vec<(usize, usize, usize)>,
     /// The queue's MTLResidencySet, retained as a raw pointer (usize keeps
     /// the struct Send; access is serialised by the surrounding Mutex).
     pub(super) residency: Option<usize>,
@@ -185,10 +189,7 @@ pub fn attach(mapping: &[u8]) -> bool {
         return false;
     };
     let mut gpu = lock_cell(cell);
-    if gpu.covers(mapping.as_ptr() as usize, mapping.len()) {
-        return true; // already attached (tests attach the same region twice)
-    }
-    gpu.add_mapping(mapping)
+    gpu.attach_mapping(mapping)
 }
 
 pub fn is_attached() -> bool {
@@ -439,6 +440,7 @@ pub(super) fn init_device() -> Option<Gpu> {
         pipelines,
         library,
         chunks: Vec::new(),
+        attached: Vec::new(),
         residency: None,
         x_arena,
         x_cap: 1 << 22,
@@ -473,6 +475,52 @@ impl Gpu {
         self.chunk_for(addr, len).is_some()
     }
 
+    pub(super) fn attach_mapping(&mut self, mapping: &[u8]) -> bool {
+        if mapping.is_empty() {
+            return true;
+        }
+        let key = (mapping.as_ptr() as usize, mapping.len());
+        if let Some(entry) = self.attached.iter_mut().find(|e| (e.0, e.1) == key) {
+            entry.2 += 1;
+            return true;
+        }
+        if self.covers(key.0, key.1) {
+            return true;
+        }
+        if !self.add_mapping(mapping) {
+            return false;
+        }
+        self.attached.push((key.0, key.1, 1));
+        true
+    }
+
+    pub(super) fn detach_mapping(&mut self, mapping: &[u8]) {
+        let key = (mapping.as_ptr() as usize, mapping.len());
+        let Some(at) = self.attached.iter().position(|e| (e.0, e.1) == key) else {
+            return;
+        };
+        self.attached[at].2 -= 1;
+        if self.attached[at].2 > 0 {
+            return;
+        }
+        self.attached.swap_remove(at);
+        self.prefill_drain();
+        let fence = self.queue.new_command_buffer();
+        fence.commit();
+        fence.wait_until_completed();
+        let removed: Vec<Buffer> = self
+            .chunks
+            .iter()
+            .filter(|c| c.owner == key)
+            .map(|c| c.buf.clone())
+            .collect();
+        self.chunks.retain(|c| c.owner != key);
+        for buf in &removed {
+            self.unpin_buffer_in_residency(buf);
+        }
+        self.decode_cache = None;
+    }
+
     /// Cover one model's mmap with overlapping `bytesNoCopy` windows.
     ///
     /// The mmap base is page-aligned by definition; lengths must be whole
@@ -490,6 +538,7 @@ impl Gpu {
         }
         let page = 16384usize;
         let base = mapping.as_ptr() as usize;
+        let owner = (base, mapping.len());
         if base % page != 0 {
             let buf = self.device.new_buffer_with_data(
                 mapping.as_ptr() as *const _,
@@ -503,6 +552,7 @@ impl Gpu {
                 buf,
                 start: base,
                 len: mapping.len(),
+                owner,
             }];
             self.ensure_residency(&added);
             self.chunks.extend(added);
@@ -559,6 +609,7 @@ impl Gpu {
                 buf,
                 start: base + start,
                 len,
+                owner,
             });
             if start + len >= aligned_len {
                 break;
@@ -1228,10 +1279,14 @@ pub fn set_attn_window(window: Option<usize>) -> bool {
     window.is_none()
 }
 
-/// Release a mapping handed to [`attach`]. Metal windows are no-copy views of
-/// host memory, so a later mapping at the same address is read live and
-/// nothing can go stale; the windows stay until the process exits.
-pub fn detach(_mapping: &[u8]) {}
+/// Release one [`attach`] of `mapping`. On the last owner, wait out any
+/// queued work, unpin the windows from the residency set, and drop them so
+/// reused addresses (including non-page-aligned copies) never read stale data.
+pub fn detach(mapping: &[u8]) {
+    if let Some(mut gpu) = lock_gpu() {
+        gpu.detach_mapping(mapping);
+    }
+}
 
 /// Prefill graph replay is CUDA-only.
 pub fn prefill_graph_key(_key: u64) {}
@@ -1239,4 +1294,38 @@ pub fn prefill_graph_key(_key: u64) {}
 /// Batched decode staging; CUDA only (`MultiRow` declines elsewhere).
 pub fn multi_stage(_key: u64, _positions: &[u32], _ropes: &[f32]) -> Option<()> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detach_unpins_chunks_and_allows_reattach_with_updated_data() {
+        let mut heap_weights = vec![0x11u8; 4096];
+        let ptr = heap_weights.as_ptr() as usize;
+        let len = heap_weights.len();
+        if !attach(&heap_weights) {
+            return;
+        }
+        assert!(attach(&heap_weights));
+        assert!(lock_gpu().unwrap().covers(ptr, len));
+
+        // First detach decrements refcount; second removes chunks.
+        detach(&heap_weights);
+        assert!(lock_gpu().unwrap().covers(ptr, len));
+        detach(&heap_weights);
+        assert!(!lock_gpu().unwrap().covers(ptr, len));
+
+        heap_weights.fill(0x22u8);
+        assert!(attach(&heap_weights));
+        {
+            let gpu = lock_gpu().unwrap();
+            let idx = gpu.chunk_for(ptr, len).expect("re-attached chunk");
+            let first_byte = unsafe { *(gpu.chunks[idx].buf.contents() as *const u8) };
+            assert_eq!(first_byte, 0x22u8);
+        }
+        detach(&heap_weights);
+        assert!(!lock_gpu().unwrap().covers(ptr, len));
+    }
 }

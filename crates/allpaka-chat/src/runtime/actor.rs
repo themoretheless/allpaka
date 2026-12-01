@@ -3,18 +3,94 @@
 
 use crate::*;
 
+struct SaveGate {
+    latest_seq: std::sync::atomic::AtomicU64,
+    io: std::sync::Mutex<()>,
+}
+
+fn save_gate(path: &std::path::Path) -> Arc<SaveGate> {
+    static GATES: std::sync::OnceLock<Mutex<HashMap<std::path::PathBuf, Arc<SaveGate>>>> =
+        std::sync::OnceLock::new();
+    let key = path
+        .parent()
+        .and_then(|p| p.canonicalize().ok())
+        .map(|p| p.join(path.file_name().unwrap_or_default()))
+        .unwrap_or_else(|| path.to_path_buf());
+    let mut map = GATES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(map.entry(key).or_insert_with(|| {
+        Arc::new(SaveGate {
+            latest_seq: std::sync::atomic::AtomicU64::new(0),
+            io: std::sync::Mutex::new(()),
+        })
+    }))
+}
+
 pub(crate) fn save(app: &App, s: &Session) -> Result<()> {
     if s.ephemeral.is_some() {
         return Ok(());
     }
     let file = app.data.join(format!("{}.json", s.id));
-    crate::storage::atomic_write_bytes_with_sync(&file, &serde_json::to_vec(s)?, true)?;
+    let gate = save_gate(&file);
+    gate.latest_seq
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let bytes = serde_json::to_vec(s)?;
+    let _io = gate
+        .io
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::storage::atomic_write_bytes_with_sync(&file, &bytes, true)?;
     Ok(())
 }
 pub(crate) fn persist(app: &App, s: &SharedSession) {
     let mut s = s.lock().unwrap();
     if let Err(e) = save(app, &s) {
         s.error = Some(format!("History could not be saved: {e}"));
+    }
+}
+/// Persist a periodic streaming checkpoint on Tokio's blocking pool so
+/// synchronous `sync_all` calls never stall async worker threads, while
+/// `SaveGate` drops stale checkpoints if a newer snapshot has been queued.
+pub(crate) fn persist_streaming(app: &App, s: &SharedSession) {
+    let payload = {
+        let mut guard = s.lock().unwrap();
+        if guard.ephemeral.is_some() {
+            return;
+        }
+        let file = app.data.join(format!("{}.json", guard.id));
+        let gate = save_gate(&file);
+        let seq = gate
+            .latest_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        match serde_json::to_vec(&*guard) {
+            Ok(bytes) => (file, gate, seq, bytes),
+            Err(e) => {
+                guard.error = Some(format!("History could not be saved: {e}"));
+                return;
+            }
+        }
+    };
+    let (file, gate, seq, bytes) = payload;
+    let shared = s.clone();
+    let write = move || {
+        let _io = gate
+            .io
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if gate.latest_seq.load(std::sync::atomic::Ordering::SeqCst) != seq {
+            return;
+        }
+        if let Err(e) = crate::storage::atomic_write_bytes_with_sync(&file, &bytes, true) {
+            shared.lock().unwrap().error = Some(format!("History could not be saved: {e}"));
+        }
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(write);
+    } else {
+        write();
     }
 }
 #[derive(Debug)]

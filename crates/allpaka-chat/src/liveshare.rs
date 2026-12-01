@@ -38,6 +38,7 @@ fn load_shares(app: &App) -> Result<Vec<ShareEntry>> {
     state_file::load_list(app.data.as_path(), "shares", "share", validate_share)
 }
 
+#[cfg(test)]
 fn save_shares(app: &App, list: &[ShareEntry]) -> Result<()> {
     state_file::save_list(app.data.as_path(), "shares", list)
 }
@@ -132,10 +133,6 @@ pub(crate) async fn create_session_share_api(
 ) -> ApiResult<Value> {
     let _ = get_session(&app, &id)?;
     let payload = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
-    let mut list = load_shares(&app).map_err(crate::internal)?;
-    if list.len() >= MAX_SHARES_TOTAL {
-        return Err(bad_request("Maximum share links reached"));
-    }
     let label = payload["label"]
         .as_str()
         .map(str::trim)
@@ -157,8 +154,20 @@ pub(crate) async fn create_session_share_api(
         expires_at_ms,
         revoked: false,
     };
-    list.push(entry.clone());
-    save_shares(&app, &list).map_err(crate::internal)?;
+    state_file::modify_list::<ShareEntry, _, crate::ApiError>(
+        app.data.as_path(),
+        "shares",
+        "share",
+        validate_share,
+        |list| {
+            if list.len() >= MAX_SHARES_TOTAL {
+                return Err(bad_request("Maximum share links reached"));
+            }
+            list.push(entry.clone());
+            Ok(())
+        },
+    )
+    .map_err(crate::internal)??;
     Ok(Json(json!({
         "share": entry,
         "token": token,
@@ -172,12 +181,20 @@ pub(crate) async fn revoke_session_share_api(
     AxumPath((id, sid)): AxumPath<(String, String)>,
 ) -> ApiResult<Value> {
     let _ = get_session(&app, &id)?;
-    let mut list = load_shares(&app).map_err(crate::internal)?;
-    let Some(item) = list.iter_mut().find(|s| s.id == sid && s.session_id == id) else {
-        return Err(not_found("Share not found"));
-    };
-    item.revoked = true;
-    save_shares(&app, &list).map_err(crate::internal)?;
+    state_file::modify_list::<ShareEntry, _, crate::ApiError>(
+        app.data.as_path(),
+        "shares",
+        "share",
+        validate_share,
+        |list| {
+            let Some(item) = list.iter_mut().find(|s| s.id == sid && s.session_id == id) else {
+                return Err(not_found("Share not found"));
+            };
+            item.revoked = true;
+            Ok(())
+        },
+    )
+    .map_err(crate::internal)??;
     Ok(Json(json!({ "revoked": sid })))
 }
 

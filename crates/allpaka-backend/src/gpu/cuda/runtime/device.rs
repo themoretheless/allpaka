@@ -962,6 +962,23 @@ pub fn try_init() -> Option<()> {
 
 pub fn with_gpu<R>(f: impl FnOnce(&mut CudaGpu) -> Option<R>) -> Option<R> {
     let cell = GPU.get()?.as_ref()?;
-    let mut gpu = cell.lock().ok()?;
+    let mut gpu = match cell.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            let mut guard = poisoned.into_inner();
+            if guard.pf_capturing {
+                let flags =
+                    cudarc::driver::sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH;
+                let _ = guard.stream.end_capture(flags);
+                guard.drop_pf_graph();
+                guard.pf_graph_failed = true;
+            }
+            guard.pf_active = false;
+            guard.pf_capturing = false;
+            guard.pf_ffn_done = false;
+            guard.pf_pending_add = None;
+            guard
+        }
+    };
     f(&mut gpu)
 }

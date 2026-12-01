@@ -79,6 +79,7 @@ pub(super) fn serve(
             return;
         }
     };
+    let _in_use = named.as_ref().map(|(_, id)| router::InUseGuard(id.clone()));
     let mut no_prefixes = PrefixCache::new(0);
     let outcome = handle(
         stream,
@@ -102,11 +103,18 @@ pub(super) fn serve(
         },
     );
     let succeeded = outcome.is_ok();
-    if !succeeded {
-        let _ = chat.sanitize_after_failure(model);
-    }
+    let repaired = if !succeeded {
+        chat.sanitize_after_failure(model)
+    } else {
+        Ok(())
+    };
     if let Some((sessions, id)) = named {
-        check_in_named(sessions, id, chat, succeeded || existed);
+        check_in_named(
+            sessions,
+            id,
+            chat,
+            keep_named_session(succeeded, existed, &repaired),
+        );
     }
     if let Err(error) = outcome {
         let status = if error.downcast_ref::<Interrupted>().is_some() {
@@ -125,4 +133,36 @@ pub(super) fn serve(
         }
     }
     router::close_politely(error_stream);
+}
+
+fn keep_named_session(succeeded: bool, existed: bool, repaired: &Result<()>) -> bool {
+    repaired.is_ok() && (succeeded || existed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_sanitization_drops_named_session_and_guard_releases_in_use_on_panic() {
+        assert!(keep_named_session(true, false, &Ok(())));
+        assert!(keep_named_session(false, true, &Ok(())));
+        assert!(!keep_named_session(false, false, &Ok(())));
+        assert!(!keep_named_session(
+            false,
+            true,
+            &Err(anyhow::anyhow!("sanitize failed"))
+        ));
+
+        let id = "preemptible-panic-cleanup-test";
+        release_named(id);
+        let outcome = std::panic::catch_unwind(|| {
+            session::mark_named_in_use_for_test(id);
+            let _guard = router::InUseGuard(id.to_string());
+            assert!(named_in_use(id));
+            panic!("simulated preemptible failure");
+        });
+        assert!(outcome.is_err());
+        assert!(!named_in_use(id));
+    }
 }

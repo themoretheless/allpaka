@@ -103,6 +103,20 @@ pub(crate) async fn get_otlp_api(
     Ok(Json(trace_to_otlp(&record)))
 }
 
+async fn resolve_otlp_target(
+    endpoint: &str,
+    allow_local: bool,
+) -> Result<(reqwest::Url, Option<(String, Vec<std::net::SocketAddr>)>), crate::ApiError> {
+    if allow_local {
+        let parsed = reqwest::Url::parse(endpoint.trim()).map_err(bad_request)?;
+        Ok((parsed, None))
+    } else {
+        web_tools::validate_and_resolve_public_url_addrs(endpoint)
+            .await
+            .map_err(bad_request)
+    }
+}
+
 pub(crate) async fn export_otlp_api(
     State(app): State<App>,
     AxumPath(id): AxumPath<String>,
@@ -131,17 +145,20 @@ pub(crate) async fn export_otlp_api(
     let allow_local = std::env::var("ALLPAKA_OTEL_ALLOW_LOCAL")
         .ok()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    if !allow_local {
-        web_tools::validate_public_url_syntax(&req_endpoint).map_err(bad_request)?;
-    }
+    let (target_url, pin) = resolve_otlp_target(&req_endpoint, allow_local).await?;
 
-    let client = reqwest::Client::builder()
+    let mut client_builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(crate::internal)?;
+        .redirect(reqwest::redirect::Policy::none());
+    if !allow_local {
+        client_builder = client_builder.no_proxy();
+    }
+    if let Some((host, addrs)) = pin.as_ref() {
+        client_builder = client_builder.resolve_to_addrs(host, addrs);
+    }
+    let client = client_builder.build().map_err(crate::internal)?;
     let resp = client
-        .post(&req_endpoint)
+        .post(target_url)
         .header("content-type", "application/json")
         .json(&payload)
         .send()
@@ -187,5 +204,23 @@ mod tests {
         assert_eq!(spans[1]["startTimeUnixNano"], "1700000000010000000");
         assert_eq!(spans[1]["endTimeUnixNano"], "1700000000025000000");
         assert_eq!(spans[1]["status"]["code"], 1);
+    }
+
+    #[tokio::test]
+    async fn otlp_export_rejects_private_and_local_targets_unless_allowed() {
+        for blocked in [
+            "http://127.0.0.1:4318/v1/traces",
+            "http://localhost:4318/v1/traces",
+            "http://10.0.0.5:4318/v1/traces",
+            "http://169.254.169.254/latest/meta-data",
+        ] {
+            assert!(
+                resolve_otlp_target(blocked, false).await.is_err(),
+                "expected {blocked} to be rejected"
+            );
+        }
+        assert!(resolve_otlp_target("http://127.0.0.1:4318/v1/traces", true)
+            .await
+            .is_ok());
     }
 }

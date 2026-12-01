@@ -58,7 +58,13 @@ unsafe impl Send for SharedRegion {}
 // SAFETY: see the `Send` impl above; shared access never mutates any field.
 unsafe impl Sync for SharedRegion {}
 
-pub fn wrap_region(region: &[u8]) -> Option<SharedRegion> {
+/// Wrap a page-aligned allocation for the GPU.
+///
+/// # Safety
+///
+/// The allocation backed by `region` must remain valid for reads and outlive
+/// the returned [`SharedRegion`] across any backend parity contract.
+pub unsafe fn wrap_region(region: &[u8]) -> Option<SharedRegion> {
     const PAGE: usize = 16384;
     if region.is_empty() || region.as_ptr() as usize % PAGE != 0 || region.len() % PAGE != 0 {
         return None;

@@ -19,7 +19,7 @@ use std::{
 
 const MAX_STATE_BYTES: usize = 65536;
 
-struct StateGuard {
+pub(crate) struct StateGuard {
     _thread: MutexGuard<'static, ()>,
     file: File,
 }
@@ -30,7 +30,7 @@ impl Drop for StateGuard {
     }
 }
 
-fn lock_state_path(state_path: &Path) -> Result<StateGuard> {
+pub(crate) fn lock_state_path(state_path: &Path) -> Result<StateGuard> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>> = OnceLock::new();
     if let Some(parent) = state_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -108,6 +108,31 @@ pub fn save_list<T: Serialize + ?Sized>(data: &Path, file: &str, list: &T) -> Re
 }
 
 /// Atomically load, mutate, and persist `<file>.state` under an exclusive lock
+/// so concurrent writers cannot overwrite each other's changes, preserving
+/// typed validation/domain errors from `mutate` without writing on `Err`.
+pub fn modify_list<T, R, E>(
+    data: &Path,
+    file: &str,
+    label: &str,
+    validate: impl Fn(&T) -> Result<()>,
+    mutate: impl FnOnce(&mut Vec<T>) -> std::result::Result<R, E>,
+) -> Result<std::result::Result<R, E>>
+where
+    T: DeserializeOwned + Serialize,
+{
+    let path = data.join(format!("{file}.state"));
+    let _guard = lock_state_path(&path)?;
+    let mut list = load_unlocked(&path, label, validate)?;
+    let out = match mutate(&mut list) {
+        Ok(out) => out,
+        Err(err) => return Ok(Err(err)),
+    };
+    let bytes = serde_json::to_vec(&list)?;
+    crate::storage::atomic_write_bytes(&path, &bytes)?;
+    Ok(Ok(out))
+}
+
+/// Atomically load, mutate, and persist `<file>.state` under an exclusive lock
 /// so concurrent writers cannot overwrite each other's changes.
 pub fn update_list<T, R>(
     data: &Path,
@@ -119,13 +144,7 @@ pub fn update_list<T, R>(
 where
     T: DeserializeOwned + Serialize,
 {
-    let path = data.join(format!("{file}.state"));
-    let _guard = lock_state_path(&path)?;
-    let mut list = load_unlocked(&path, label, validate)?;
-    let out = mutate(&mut list)?;
-    let bytes = serde_json::to_vec(&list)?;
-    crate::storage::atomic_write_bytes(&path, &bytes)?;
-    Ok(out)
+    modify_list(data, file, label, validate, mutate)?
 }
 
 #[cfg(test)]

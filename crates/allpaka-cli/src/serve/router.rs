@@ -328,7 +328,7 @@ pub(super) fn dispatch_connection(
 
 /// Drops the in-use mark of a named session on unwind; a normal check-in
 /// releases it first, which makes this a no-op.
-struct InUseGuard(String);
+pub(super) struct InUseGuard(pub(super) String);
 
 impl Drop for InUseGuard {
     fn drop(&mut self) {

@@ -205,6 +205,7 @@ impl Model<'_> {
         if allpaka_backend::gpu::prefill_begin(&xs).is_none() {
             return Ok(None);
         }
+        let mut guard = super::prefill::PrefillGuard::new();
         let ok = (|| -> Option<()> {
             for (li, layer) in self.layers.iter().enumerate() {
                 let aw = layer.mixer.attn()?;
@@ -296,12 +297,12 @@ impl Model<'_> {
             Some(())
         })();
         if ok.is_none() {
-            allpaka_backend::gpu::prefill_abort();
             return Ok(None);
         }
         let Some(out) = allpaka_backend::gpu::prefill_end_output(n * hidden) else {
             return Ok(None);
         };
+        guard.disarm();
         self.finish_multi(out.into_vec(), sessions).map(Some)
     }
 

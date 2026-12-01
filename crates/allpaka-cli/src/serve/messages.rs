@@ -131,6 +131,7 @@ pub(crate) fn render_messages(raw: &[Value], tools: Option<&[Value]>) -> Vec<(St
 /// returned in the OpenAI `tool_calls` shape (arguments re-encoded as a JSON
 /// string). Malformed blocks stay in the content untouched - the client sees
 /// what the model actually wrote instead of a silent drop.
+#[cfg(test)]
 pub(crate) fn parse_tool_calls(text: &str) -> (String, Vec<Value>) {
     let (content, calls, _) = parse_tool_calls_checked(text, None);
     (content, calls)

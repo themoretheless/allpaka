@@ -48,11 +48,6 @@ impl Request {
     }
 }
 
-pub(crate) fn read_request(stream: &mut TcpStream) -> Result<(String, String)> {
-    let request = read_request_full(stream)?;
-    Ok((request.line, request.body))
-}
-
 /// Read into `chunk` with whatever is left of the request deadline.
 fn read_before(
     stream: &mut TcpStream,
@@ -115,7 +110,7 @@ pub(crate) fn read_request_full(stream: &mut TcpStream) -> Result<Request> {
     );
 
     let already = buf.len() - (header_end + 4);
-    let mut body = Vec::with_capacity(content_length.max(already));
+    let mut body = Vec::with_capacity(content_length.min(64 * 1024).max(already));
     body.extend_from_slice(&buf[header_end + 4..]);
     while body.len() < content_length {
         let n = read_before(stream, &mut chunk, deadline)?;

@@ -79,6 +79,7 @@ impl Store {
         vault.get(&self.service, id)
     }
     pub fn update(&self, vault: &dyn Vault, id: &str, key: &str, persist: bool) -> Result<()> {
+        let _guard = crate::state_file::lock_state_path(&self.path)?;
         let mut ids = self.saved()?;
         if persist && !key.is_empty() {
             // Register first: a failed vault operation may leave a harmless marker,
@@ -239,6 +240,39 @@ mod tests {
         store.update(&SystemVault, "test-only", "", false).unwrap();
         assert!(store.load(&SystemVault, "test-only").unwrap().is_none());
         drop(cleanup);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn concurrent_updates_preserve_every_credential_id() {
+        let path = temporary();
+        let vault = FakeVault::default();
+        let workers = 12usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(workers));
+        std::thread::scope(|s| {
+            for i in 0..workers {
+                let path = path.as_path();
+                let vault = &vault;
+                let barrier = std::sync::Arc::clone(&barrier);
+                s.spawn(move || {
+                    barrier.wait();
+                    Store::new(path)
+                        .update(vault, &format!("prov-{i}"), &format!("key-{i}"), true)
+                        .unwrap();
+                });
+            }
+        });
+        let saved = Store::new(&path).saved().unwrap();
+        assert_eq!(saved.len(), workers);
+        for i in 0..workers {
+            assert_eq!(
+                Store::new(&path)
+                    .load(&vault, &format!("prov-{i}"))
+                    .unwrap()
+                    .as_deref(),
+                Some(format!("key-{i}").as_str())
+            );
+        }
         std::fs::remove_dir_all(path).unwrap();
     }
 }

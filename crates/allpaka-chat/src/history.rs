@@ -35,8 +35,15 @@ pub async fn list(State(app): State<App>, Query(search): Query<Search>) -> ApiRe
             ));
         }
         let query = search.q.to_lowercase();
+        let sessions: Vec<_> = app
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(session, _)| session.clone())
+            .collect();
         let mut rows = Vec::new();
-        for (session, _) in app.sessions.lock().unwrap().values() {
+        for session in sessions {
             let s = session.lock().unwrap();
             if (search.bookmarked && s.bookmarks.is_empty())
                 || s.folder != search.folder

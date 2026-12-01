@@ -10,7 +10,6 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
 
 const MAX_AUDIO_BYTES: usize = 6 * 1024 * 1024;
 const DRIVER_TIMEOUT: Duration = Duration::from_secs(45);
@@ -70,27 +69,14 @@ async fn invoke_json_driver(
     cwd: Option<&Path>,
 ) -> Result<Value> {
     let mut command = tokio::process::Command::new("sh");
-    command
-        .arg("-c")
-        .arg(cmd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    command.arg("-c").arg(cmd);
     if let Some(dir) = cwd {
         command.current_dir(dir);
     }
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("Failed to spawn driver `{cmd}`"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let bytes = serde_json::to_vec(payload)?;
-        stdin.write_all(&bytes).await?;
-        let _ = stdin.shutdown().await;
-    }
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
+    let bytes = serde_json::to_vec(payload)?;
+    let output = crate::run_bounded(command, Some(bytes), timeout)
         .await
-        .context("Automation driver timed out")??;
+        .map_err(|err| anyhow::anyhow!("Automation driver failed or timed out: {err}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
     if !output.status.success() {
@@ -426,5 +412,48 @@ mod tests {
         .unwrap();
         assert_eq!(ok["available"], true);
         assert_eq!(ok["text"], "transcribed audio/wav");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timed_out_json_driver_kills_grandchild_process_group() {
+        let dir =
+            std::env::temp_dir().join(format!("allpaka-driver-pg-{}", crate::evaluation::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("grandchild.pid");
+        let cmd = format!("sleep 30 & echo $! > \"{}\"; wait", pid_file.display());
+        let res = invoke_json_driver(&cmd, &json!({}), Duration::from_millis(250), None).await;
+        assert!(res.is_err());
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let pid_text = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    break trimmed.to_owned();
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                break String::new();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        if let Ok(pid) = pid_text.parse::<i32>() {
+            for _ in 0..20 {
+                let alive = unsafe { libc::kill(pid, 0) } == 0;
+                if !alive {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            let still_alive = unsafe { libc::kill(pid, 0) } == 0;
+            if still_alive {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+            assert!(!still_alive, "grandchild process {pid} survived timeout");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::sync::{Condvar, Mutex as StdMutex};
 
 /// What one decode step produced for a session.
+#[derive(Debug)]
 pub(super) enum Next {
     /// The greedy token (the caller asked for greedy decoding).
     Token(u32),
@@ -113,13 +114,25 @@ impl Gate {
         session: &mut Session,
         greedy: bool,
     ) -> Result<Next> {
+        self.decode_with(token, session as *mut Session as usize, greedy, |batch| {
+            run_batch(model, batch)
+        })
+    }
+
+    fn decode_with(
+        &self,
+        token: u32,
+        session: usize,
+        greedy: bool,
+        run: impl FnOnce(&[Pending]) -> Vec<std::result::Result<Next, String>>,
+    ) -> Result<Next> {
         let mut state = self.state.lock().unwrap();
         let id = state.next_id;
         state.next_id += 1;
         state.pending.push(Pending {
             id,
             token,
-            session: session as *mut Session as usize,
+            session,
             greedy,
         });
         state.serving += 1;
@@ -131,17 +144,21 @@ impl Gate {
             return done.map_err(|e| anyhow!(e));
         }
         // Unserved at our turn: run every waiting step, ours first.
-        let at = state
-            .pending
-            .iter()
-            .position(|p| p.id == id)
-            .expect("own step pending");
+        let Some(at) = state.pending.iter().position(|p| p.id == id) else {
+            return Err(anyhow!("decode step missing from pending batch"));
+        };
         let mut batch = vec![state.pending.remove(at)];
         while batch.len() < MULTI_MAX && !state.pending.is_empty() {
             batch.push(state.pending.remove(0));
         }
         drop(state);
-        let results = run_batch(model, &batch);
+        let results = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&batch))) {
+            Ok(results) => results,
+            Err(_) => batch
+                .iter()
+                .map(|_| Err("batched decode panicked".to_string()))
+                .collect(),
+        };
         let mut state = self.state.lock().unwrap();
         let mut own = None;
         for (step, result) in batch.iter().zip(results) {
@@ -151,8 +168,10 @@ impl Gate {
                 state.done.insert(step.id, result);
             }
         }
+        self.turn.notify_all();
         drop(state);
-        own.expect("own step in batch").map_err(|e| anyhow!(e))
+        own.unwrap_or_else(|| Err("decode step missing from batch".to_string()))
+            .map_err(|e| anyhow!(e))
     }
 }
 
@@ -404,5 +423,35 @@ mod tests {
             .flat_map(|i| [format!("m{i}"), format!("w{i}")])
             .collect();
         assert_eq!(log, expected, "{log:?}");
+    }
+
+    #[test]
+    fn panicking_batch_fails_all_waiters_without_poisoning_gate() {
+        let gate = Arc::new(Gate::held());
+        let g = Arc::clone(&gate);
+        let worker = std::thread::spawn(move || {
+            g.enter();
+            let result = g.decode_with(1, 0, true, |_| panic!("boom"));
+            g.leave();
+            result
+        });
+        // Wait until worker queues for ticket 1, then hand it the turn so it
+        // submits a pending step and returns control to us.
+        while gate.state.lock().unwrap().next < 2 {
+            std::thread::yield_now();
+        }
+        gate.pass();
+        let own = gate.decode_with(2, 0, true, |_| panic!("boom"));
+        assert!(own
+            .unwrap_err()
+            .to_string()
+            .contains("batched decode panicked"));
+        gate.leave();
+        let peer = worker.join().unwrap();
+        assert!(peer
+            .unwrap_err()
+            .to_string()
+            .contains("batched decode panicked"));
+        assert!(!gate.state.is_poisoned());
     }
 }

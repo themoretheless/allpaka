@@ -41,7 +41,7 @@ extern "C" {
         src: *const f32,
         dst: *mut std::ffi::c_void, // points to an allocated BlockBuffer
         n_elements: usize,
-        ty: GgmlType,
+        ty: mlx_dtype_t,
     ) -> *mut std::ffi::c_void; // returns same pointer on success, null on error
 
     /// Load a safetensors tensor directly into memory without full dequantize.
@@ -65,7 +65,7 @@ mod ffi_stubs {
         _src: *const f32,
         _dst: *mut std::ffi::c_void,
         _n_elements: usize,
-        _ty: GgmlType,
+        _ty: mlx_dtype_t,
     ) -> *mut std::ffi::c_void {
         std::ptr::null_mut()
     }

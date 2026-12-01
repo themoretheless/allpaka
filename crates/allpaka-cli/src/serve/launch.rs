@@ -153,7 +153,7 @@ fn check_model_path(path: &str) -> Result<PathBuf> {
     if path.is_empty()
         || path
             .chars()
-            .any(|c| c == '"' || c == '\n' || c == '\r' || "&|<>'`;$".contains(c))
+            .any(|c| c == '"' || c == '\n' || c == '\r' || "&|<>'`;$\\%".contains(c))
     {
         bail!("model path is empty or not safe to relaunch");
     }
@@ -258,5 +258,7 @@ mod tests {
         assert!(check_model_path("model.bin").is_err());
         assert!(check_model_path("a&b.gguf").is_err());
         assert!(check_model_path("a;b.gguf").is_err());
+        assert!(check_model_path(r"a\b.gguf").is_err());
+        assert!(check_model_path("a%PATH%.gguf").is_err());
     }
 }

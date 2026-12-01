@@ -676,7 +676,8 @@ fn rope_norm_end_to_end_gpu_paths_match_cpu() {
     let kv_ptr = unsafe { std::alloc::alloc_zeroed(kv_layout) };
     assert!(!kv_ptr.is_null());
     let kv_slice = unsafe { std::slice::from_raw_parts_mut(kv_ptr, kv_bytes) };
-    let gpu_kv = gpu::wrap_region(kv_slice).expect("page-aligned KV must wrap");
+    // SAFETY: `kv_ptr` stays alive until `dealloc` after `drop(gpu_kv)`.
+    let gpu_kv = unsafe { gpu::wrap_region(kv_slice) }.expect("page-aligned KV must wrap");
     let mut cpu_kv = vec![0u16; kv_elems];
     let k_off = 0usize;
     let v_off = cap * kv_dim;
@@ -852,7 +853,9 @@ fn rope_norm_end_to_end_gpu_paths_match_cpu() {
     let mha_kv_ptr = unsafe { std::alloc::alloc_zeroed(kv_layout) };
     assert!(!mha_kv_ptr.is_null());
     let mha_kv_slice = unsafe { std::slice::from_raw_parts_mut(mha_kv_ptr, kv_bytes) };
-    let gpu_kv_mha = gpu::wrap_region(mha_kv_slice).expect("page-aligned MHA KV must wrap");
+    // SAFETY: `mha_kv_ptr` stays alive until `dealloc` after `drop(gpu_kv_mha)`.
+    let gpu_kv_mha =
+        unsafe { gpu::wrap_region(mha_kv_slice) }.expect("page-aligned MHA KV must wrap");
     let got_mha = QuantMat::prefill_attn_block(
         &wq_mha_g,
         &wk_g,
@@ -1153,7 +1156,8 @@ fn gpu_embed_decode_token_matches_cpu_for_all_ten_formats() {
         init_embed_fixtures(None);
     let out_bytes = vocab * hidden / 256 * 144;
 
-    let cache = gpu::wrap_region(&region[0..PAGE]).expect("wrap_region");
+    // SAFETY: `region` outlives `cache` in this function.
+    let cache = unsafe { gpu::wrap_region(&region[0..PAGE]) }.expect("wrap_region");
     let rope = vec![[0.0f32, 1.0f32]; 64];
 
     for (idx, ty) in formats.into_iter().enumerate() {
@@ -1274,7 +1278,8 @@ fn verify_debug_dense_small_hidden_is_sound() {
     let kv_ptr = unsafe { std::alloc::alloc_zeroed(kv_layout) };
     assert!(!kv_ptr.is_null());
     let kv_slice = unsafe { std::slice::from_raw_parts_mut(kv_ptr, kv_bytes) };
-    let gpu_kv = gpu::wrap_region(kv_slice).expect("page-aligned KV must wrap");
+    // SAFETY: `kv_ptr` stays alive until `dealloc` after `drop(gpu_kv)`.
+    let gpu_kv = unsafe { gpu::wrap_region(kv_slice) }.expect("page-aligned KV must wrap");
 
     let layer = |k_off: usize, v_off: usize| gpu::TokenLayer {
         attn_norm: &region[an_off..an_off + an_len],

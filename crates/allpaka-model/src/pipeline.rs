@@ -365,6 +365,13 @@ fn configure(stream: &TcpStream) -> Result<()> {
     Ok(())
 }
 
+fn validate_hidden_size(values: &[f32], hidden: usize) -> Result<()> {
+    if values.len() != hidden {
+        bail!("invalid hidden size {}", values.len());
+    }
+    Ok(())
+}
+
 /// Serve a single connection; the caller limits concurrent connections.
 pub fn serve_connection(
     mut stream: TcpStream,
@@ -421,6 +428,7 @@ pub fn serve_connection(
                 if position != session.pos() || position >= context {
                     bail!("invalid pipeline position {position}");
                 }
+                validate_hidden_size(&values, info.hidden)?;
                 let hidden = model.forward_layers(&values, &mut session, info.first, info.end)?;
                 if info.end == info.layers {
                     model.finish_hidden(&hidden)
@@ -898,5 +906,18 @@ mod protocol_tests {
             .to_string()
             .contains("frame length"));
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn hidden_request_validation_rejects_mismatched_lengths() {
+        assert!(validate_hidden_size(&[0.0; 4], 4).is_ok());
+        assert!(validate_hidden_size(&[0.0; 3], 4)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid hidden size 3"));
+        assert!(validate_hidden_size(&[0.0; 5], 4)
+            .unwrap_err()
+            .to_string()
+            .contains("invalid hidden size 5"));
     }
 }
