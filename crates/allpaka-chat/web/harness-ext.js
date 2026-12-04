@@ -153,21 +153,193 @@ const StudioHarnessExt = (() => {
     }));
   }
 
+  function recallPromptHistory(messages, state, direction, currentDraft) {
+    const prompts = Array.isArray(messages)
+      ? messages
+          .filter((m) => m && m.role === 'user' && typeof m.content === 'string' && m.content.trim())
+          .map((m) => m.content)
+      : [];
+    const curState = state && typeof state === 'object' ? { ...state } : { index: -1, draft: '' };
+    const idx = Number.isInteger(curState.index) ? curState.index : -1;
+    if (!prompts.length) return null;
+    if (direction === 'up') {
+      const nextIdx = idx === -1 ? prompts.length - 1 : Math.max(0, idx - 1);
+      const draft = idx === -1 ? String(currentDraft ?? '') : String(curState.draft ?? '');
+      return { text: prompts[nextIdx], state: { index: nextIdx, draft } };
+    }
+    if (direction === 'down') {
+      if (idx === -1) return null;
+      if (idx >= prompts.length - 1) {
+        return { text: String(curState.draft ?? ''), state: { index: -1, draft: '' } };
+      }
+      const nextIdx = idx + 1;
+      return { text: prompts[nextIdx], state: { index: nextIdx, draft: String(curState.draft ?? '') } };
+    }
+    return null;
+  }
+
+  function formatSessionUnread(session) {
+    return !!(session && session.unread === true);
+  }
+
+  function formatActivePtcSubcall(session) {
+    const sub = session && session.active_ptc_subcall;
+    if (!sub || !sub.tool) return '';
+    const idx = Number.isFinite(Number(sub.call_index)) ? ` (#${Number(sub.call_index)})` : '';
+    return `PTC субвызов: ${sub.tool}${idx}`;
+  }
+
+  function buildTimelineModel(session, agentsData, teamData) {
+    const planSteps = Array.isArray(session?.plan)
+      ? session.plan.map((s) => ({
+          id: s.id ? String(s.id) : '',
+          title: String(s.title || ''),
+          status: String(s.status || 'pending'),
+        }))
+      : [];
+    const teamTasks = formatTeamBoard(teamData?.tasks);
+    const completedIds = new Set(teamTasks.filter((t) => t.status === 'completed').map((t) => t.id));
+    const teamWithBlockers = teamTasks.map((t) => ({
+      ...t,
+      blockedBy: t.dependencies.filter((dep) => !completedIds.has(dep)),
+    }));
+    const agents = Array.isArray(agentsData?.agents) ? agentsData.agents : [];
+    const agentSummary = {
+      occupied_slots: Number(agentsData?.occupied_slots || 0),
+      concurrency_limit: Number(agentsData?.concurrency_limit || 0),
+      total_count: Number(agentsData?.total_count || agents.length),
+      max_total: Number(agentsData?.max_total || 0),
+    };
+    return {
+      planSteps,
+      teamTasks: teamWithBlockers,
+      agents,
+      agentSummary,
+      pending: parsePendingInteraction(session),
+      activePtc: formatActivePtcSubcall(session),
+      worktreeReturn: session?.worktree_return || null,
+      branchSource: session?.parent?.source || null,
+    };
+  }
+
+  function speakAssistantReply(text, synth) {
+    const clean = typeof text === 'string' ? text.trim().slice(0, 4000) : '';
+    if (!clean) return { ok: false, reason: 'empty' };
+    const engine = synth || (typeof window !== 'undefined' ? window.speechSynthesis : null);
+    if (!engine || typeof engine.speak !== 'function') {
+      return { ok: false, reason: 'unavailable' };
+    }
+    if (engine.speaking && typeof engine.cancel === 'function') {
+      engine.cancel();
+    }
+    const Utterance =
+      typeof SpeechSynthesisUtterance === 'function'
+        ? SpeechSynthesisUtterance
+        : (typeof globalThis !== 'undefined' && globalThis.SpeechSynthesisUtterance) ||
+          function FallbackUtterance(t) { this.text = t; };
+    const u = new Utterance(clean);
+    engine.speak(u);
+    return { ok: true, speaking: true, length: clean.length };
+  }
+
+  function formatVerificationSummary(report) {
+    if (!report || typeof report !== 'object') {
+      return { ok: false, header: 'Нет данных проверки', diagnostics: [] };
+    }
+    const cmds = Array.isArray(report.commands) ? report.commands : [];
+    const diags = [];
+    for (const c of cmds) {
+      for (const d of c.diagnostics || []) {
+        const loc = d.file ? `${d.file}${d.line ? `:${d.line}` : ''}` : 'project';
+        diags.push({
+          severity: d.severity || 'error',
+          location: loc,
+          message: d.message || '',
+        });
+      }
+    }
+    return {
+      ok: !!report.ok,
+      stack: String(report.stack || 'unknown'),
+      profile: String(report.profile || 'fast'),
+      diagnosticsCount: Number(report.diagnostics_count || diags.length),
+      header: `${report.ok ? 'PASS' : 'FAIL'} · стек ${report.stack || 'unknown'} (${report.profile || 'fast'}) · ${report.duration_ms || 0} мс`,
+      diagnostics: diags,
+    };
+  }
+
+  function formatScorecardSummary(card) {
+    if (!card || typeof card !== 'object') {
+      return { healthScore: 0, summaryLine: 'Scorecard недоступен', models: [] };
+    }
+    const score = Number(card.health_score ?? 0);
+    const rate = Math.round(Number(card.tool_success_rate ?? 1) * 100);
+    const saved = Number(card.micro_compacted_saved_tokens || 0);
+    const models = Array.isArray(card.model_breakdown) ? card.model_breakdown : [];
+    return {
+      healthScore: score,
+      successRatePct: rate,
+      editedFiles: Number(card.edited_files_count || 0),
+      microSavedTokens: saved,
+      summaryLine: `Индекс здоровья: ${score}/100 · инструменты: ${rate}% (${card.tool_calls_total || 0} вызовов, ошибок: ${card.tool_calls_failed || 0})`,
+      models,
+    };
+  }
+
+  function formatSessionDiffSummary(diff) {
+    if (!diff || typeof diff !== 'object') {
+      return { totalFiles: 0, totalAdded: 0, totalRemoved: 0, summaryLine: 'Изменений нет', preview: '' };
+    }
+    const files = Array.isArray(diff.files) ? diff.files : [];
+    const lines = files.map((f) => `=== ${f.path} [${f.status}] (+${f.added} -${f.removed}) ===\n${f.diff || ''}`);
+    return {
+      totalFiles: Number(diff.total_files || files.length),
+      totalAdded: Number(diff.total_added || 0),
+      totalRemoved: Number(diff.total_removed || 0),
+      summaryLine: `Файлов: ${diff.total_files || files.length} · +${diff.total_added || 0} / -${diff.total_removed || 0}`,
+      preview: lines.join('\n'),
+    };
+  }
+
   function renderCwdBadge(session) {
     const badge = $('session-cwd-badge');
     if (!badge) return;
     const wd = session && typeof session.working_dir === 'string' ? session.working_dir.trim() : '';
-    if (!wd || wd === '.') {
+    const inWorktree = !!(session && session.worktree_return);
+    if ((!wd || wd === '.') && !inWorktree) {
       badge.hidden = true;
       badge.textContent = '';
     } else {
-      badge.textContent = `cwd: ${wd}`;
+      badge.textContent = inWorktree ? `cwd: ${wd || '.'} · worktree` : `cwd: ${wd}`;
       badge.hidden = false;
     }
   }
 
   function syncSession(session) {
     renderCwdBadge(session);
+    const ptcBanner = $('ptc-subcall-banner');
+    if (ptcBanner) {
+      const ptcLabel = session?.status === 'running' ? formatActivePtcSubcall(session) : '';
+      ptcBanner.textContent = ptcLabel;
+      ptcBanner.hidden = !ptcLabel;
+    }
+    const sidBtn = $('session-id-btn');
+    if (sidBtn) {
+      sidBtn.hidden = !(session && session.id);
+      if (session && session.id) {
+        sidBtn.textContent = `ID: ${String(session.id).slice(0, 8)}`;
+        sidBtn.title = `Копировать ID сессии: ${session.id}`;
+      }
+    }
+    const readBtn = $('session-read-btn');
+    if (readBtn) {
+      readBtn.hidden = !(session && session.id);
+      if (session && session.id) {
+        const unread = formatSessionUnread(session);
+        readBtn.textContent = unread ? '● Непрочитано' : 'Прочитано';
+        readBtn.classList?.toggle?.('active', unread);
+      }
+    }
     const banner = $('interaction-banner');
     if (!banner) return;
 
@@ -333,6 +505,15 @@ const StudioHarnessExt = (() => {
       badge.hidden = true;
       badge.textContent = '';
     }
+    const ptcBanner = $('ptc-subcall-banner');
+    if (ptcBanner) {
+      ptcBanner.hidden = true;
+      ptcBanner.textContent = '';
+    }
+    const sidBtn = $('session-id-btn');
+    if (sidBtn) sidBtn.hidden = true;
+    const readBtn = $('session-read-btn');
+    if (readBtn) readBtn.hidden = true;
   }
 
   function requireSessionId() {
@@ -449,10 +630,20 @@ const StudioHarnessExt = (() => {
 
   async function refreshWorktreesAndPr() {
     const sid = requireSessionId();
+    const s = ctx.getCurrent ? ctx.getCurrent() : null;
     const wtData = await ctx.api(`sessions/${sid}/worktrees`);
     const wtBox = $('ops-worktrees-list');
     if (wtBox) {
       wtBox.replaceChildren();
+      if (s?.worktree_return) {
+        wtBox.append(
+          el(
+            'p',
+            `Активный worktree (можно выйти в ${s.worktree_return.previous_project_id}, cwd: ${s.worktree_return.previous_working_dir || '.'})`,
+            'muted',
+          ),
+        );
+      }
       const wts = wtData.worktrees || [];
       if (!wts.length) wtBox.append(el('p', wtData.raw || 'Worktrees не найдены.', 'muted'));
       for (const wt of wts) {
@@ -473,6 +664,15 @@ const StudioHarnessExt = (() => {
     const agBox = $('ops-agents-list');
     if (agBox) {
       agBox.replaceChildren();
+      if (Number.isFinite(Number(agData.concurrency_limit)) && Number(agData.concurrency_limit) > 0) {
+        agBox.append(
+          el(
+            'p',
+            `Слоты субагентов: ${agData.occupied_slots || 0}/${agData.concurrency_limit} · всего ${agData.total_count || 0}/${agData.max_total || 0}`,
+            'muted',
+          ),
+        );
+      }
       const list = agData.agents || [];
       if (!list.length) agBox.append(el('p', 'Активных субагентов нет.', 'muted'));
       for (const a of list) {
@@ -660,12 +860,142 @@ const StudioHarnessExt = (() => {
     }
   }
 
+  async function refreshTimeline() {
+    const box = $('ops-timeline-body');
+    if (!box) return;
+    const sid = requireSessionId();
+    const s = ctx.getCurrent ? ctx.getCurrent() : null;
+    const [agData, teamData] = await Promise.all([
+      ctx.api(`sessions/${sid}/agents`).catch(() => ({ agents: [] })),
+      ctx.api(`sessions/${sid}/team`).catch(() => ({ tasks: [] })),
+    ]);
+    const model = buildTimelineModel(s, agData, teamData);
+    box.replaceChildren();
+
+    const metaCard = el('div', undefined, 'ops-card');
+    metaCard.append(el('strong', 'Состояние выполнения'));
+    metaCard.append(
+      el(
+        'div',
+        `Субагенты: ${model.agentSummary.occupied_slots}/${model.agentSummary.concurrency_limit} активн. · ${model.agentSummary.total_count}/${model.agentSummary.max_total} всего`,
+        'muted',
+      ),
+    );
+    if (model.activePtc) metaCard.append(el('div', model.activePtc));
+    if (model.pending.kind) {
+      metaCard.append(el('div', `Ожидает пользователя: ${model.pending.kind}`));
+    }
+    if (model.worktreeReturn) {
+      metaCard.append(el('div', `Временный worktree (возврат в ${model.worktreeReturn.previous_project_id})`, 'muted'));
+    }
+    if (model.branchSource) {
+      metaCard.append(el('div', `Источник ветки: ${model.branchSource}`, 'muted'));
+    }
+    box.append(metaCard);
+
+    if (model.planSteps.length) {
+      const planCard = el('div', undefined, 'ops-card');
+      planCard.append(el('strong', `Этапы плана (${model.planSteps.length})`));
+      for (const st of model.planSteps) {
+        planCard.append(el('div', `${st.status} · ${st.title}`, 'muted'));
+      }
+      box.append(planCard);
+    }
+
+    if (model.teamTasks.length) {
+      const teamCard = el('div', undefined, 'ops-card');
+      teamCard.append(el('strong', `Team DAG (${model.teamTasks.length})`));
+      for (const t of model.teamTasks) {
+        const blocker = t.blockedBy.length ? ` (ожидает: ${t.blockedBy.join(', ')})` : '';
+        teamCard.append(el('div', `${t.label}${blocker}`, 'muted'));
+      }
+      box.append(teamCard);
+    }
+
+    if (model.agents.length) {
+      const agCard = el('div', undefined, 'ops-card');
+      agCard.append(el('strong', `Субагенты (${model.agents.length})`));
+      for (const a of model.agents) {
+        agCard.append(el('div', `${a.name} (${a.role || 'agent'}) · ${a.status}`, 'muted'));
+      }
+      box.append(agCard);
+    }
+  }
+
+  function renderVerifyReport(report) {
+    const box = $('ops-verify-out');
+    if (!box) return;
+    box.replaceChildren();
+    const vm = formatVerificationSummary(report);
+    const card = el('div', undefined, 'ops-card');
+    card.append(el('strong', vm.header));
+    for (const c of report?.commands || []) {
+      card.append(el('div', `${c.ok ? '✓' : '✕'} ${c.command} (${c.duration_ms || 0} мс)`, 'muted'));
+    }
+    for (const d of vm.diagnostics.slice(0, 20)) {
+      card.append(el('div', `[${d.severity}] ${d.location}: ${d.message}`, 'muted'));
+    }
+    box.append(card);
+  }
+
+  function renderScorecard(card) {
+    const box = $('ops-scorecard-out');
+    if (!box) return;
+    box.replaceChildren();
+    const vm = formatScorecardSummary(card);
+    const elCard = el('div', undefined, 'ops-card');
+    elCard.append(el('strong', vm.summaryLine));
+    elCard.append(
+      el(
+        'div',
+        `Файлов затронуто: ${vm.editedFiles} · микро-компакт экономия: ~${vm.microSavedTokens} токенов`,
+        'muted',
+      ),
+    );
+    for (const m of vm.models) {
+      elCard.append(
+        el(
+          'div',
+          `Модель ${m.provider_id || '-'}/${m.model}: вызовов ${m.calls}, сбоев ${m.failed}`,
+          'muted',
+        ),
+      );
+    }
+    box.append(elCard);
+  }
+
+  async function refreshIntel() {
+    const sid = ctx && ctx.getSessionId ? ctx.getSessionId() : '';
+    const pid = ctx && ctx.getProjectId ? ctx.getProjectId() : 'default';
+    const q = $('ops-repomap-query')?.value.trim();
+    const qs = q ? `?query=${encodeURIComponent(q)}` : '';
+    const mapUrl = sid ? `sessions/${sid}/repo-map${qs}` : `projects/${encodeURIComponent(pid)}/repo-map${qs}`;
+    const mapData = await ctx.api(mapUrl);
+    setStatusOut('ops-repomap-out', mapData.map || 'Исходные файлы не найдены.');
+    if (sid) {
+      const s = ctx.getCurrent ? ctx.getCurrent() : null;
+      if (s?.last_verification) renderVerifyReport(s.last_verification);
+      const diffData = await ctx.api(`sessions/${sid}/diff`).catch(() => null);
+      if (diffData) {
+        const vm = formatSessionDiffSummary(diffData);
+        setStatusOut('ops-diff-out', vm.preview || vm.summaryLine);
+      }
+      const sc = await ctx.api(`sessions/${sid}/scorecard`).catch(() => null);
+      if (sc) renderScorecard(sc);
+    } else {
+      const sc = await ctx.api(`projects/${encodeURIComponent(pid)}/scorecard`).catch(() => null);
+      if (sc) renderScorecard(sc);
+    }
+  }
+
   async function refreshActiveTab() {
     try {
       if (activeTab === 'terminals') await refreshTerminals();
       else if (activeTab === 'checkpoints') await refreshCheckpoints();
       else if (activeTab === 'worktrees') await refreshWorktreesAndPr();
       else if (activeTab === 'team') await refreshTeamAndAgents();
+      else if (activeTab === 'timeline') await refreshTimeline();
+      else if (activeTab === 'intel') await refreshIntel();
       else if (activeTab === 'workflows') await refreshWorkflows();
       else if (activeTab === 'automation') await refreshAutomation();
     } catch (err) {
@@ -903,6 +1233,89 @@ const StudioHarnessExt = (() => {
       const res = await ctx.api(`observability/traces/${encodeURIComponent(tid)}/export`, { endpoint });
       setStatusOut('ops-automation-output', res);
     });
+    bind('ops-wt-enter', async () => {
+      const sid = requireSessionId();
+      const slug = $('ops-wt-slug')?.value.trim();
+      const branch = $('ops-wt-branch')?.value.trim();
+      await ctx.api(`sessions/${sid}/worktree`, {
+        action: 'enter',
+        slug: slug || undefined,
+        branch: branch || undefined,
+      });
+      if (ctx.reloadSession) await ctx.reloadSession();
+      await refreshWorktreesAndPr();
+    });
+    bind('ops-wt-exit', async () => {
+      const sid = requireSessionId();
+      await ctx.api(`sessions/${sid}/worktree`, { action: 'exit' });
+      if (ctx.reloadSession) await ctx.reloadSession();
+      await refreshWorktreesAndPr();
+    });
+    bind('ops-pr-list', async () => {
+      const sid = requireSessionId();
+      const res = await ctx.api(`sessions/${sid}/forge-pr`, { action: 'list' });
+      setStatusOut('ops-forge-status', res);
+    });
+    bind('ops-pr-diff', async () => {
+      const sid = requireSessionId();
+      const prNum = Number($('ops-pr-num')?.value);
+      const res = await ctx.api(`sessions/${sid}/forge-pr`, {
+        action: 'diff',
+        ...(Number.isFinite(prNum) && prNum > 0 ? { pr_number: prNum } : {}),
+      });
+      setStatusOut('ops-forge-status', res);
+    });
+    bind('ops-timeline-refresh', async () => {
+      await refreshTimeline();
+    });
+    bind('ops-plugin-test', async () => {
+      const kind = $('plugin-kind')?.value || 'mcp';
+      const name = $('plugin-name')?.value.trim() || 'probe';
+      const url = $('plugin-url')?.value.trim() || undefined;
+      const res = await ctx.api('plugins/test', { kind, name, url });
+      setStatusOut('plugin-test-output', res);
+      return res;
+    });
+    bind('session-id-btn', async () => {
+      const sid = requireSessionId();
+      if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(sid);
+      }
+      ctx.notify && ctx.notify(`Скопирован ID сессии: ${sid}`);
+    });
+    bind('session-read-btn', async () => {
+      const sid = requireSessionId();
+      const s = ctx.getCurrent ? ctx.getCurrent() : null;
+      const nextUnread = !formatSessionUnread(s);
+      await ctx.api(`sessions/${sid}/read`, { unread: nextUnread });
+      if (ctx.reloadSession) await ctx.reloadSession();
+      if (ctx.refreshChats) await ctx.refreshChats();
+    });
+    bind('ops-repomap-load', async () => {
+      await refreshIntel();
+    });
+    const runVerifyProfile = async (profile) => {
+      const sid = requireSessionId();
+      const res = await ctx.api(`sessions/${sid}/verify`, { profile });
+      renderVerifyReport(res);
+      if (ctx.reloadSession) await ctx.reloadSession();
+    };
+    bind('ops-verify-fast', () => runVerifyProfile('fast'));
+    bind('ops-verify-full', () => runVerifyProfile('full'));
+    bind('ops-diff-load', async () => {
+      const sid = requireSessionId();
+      const diffData = await ctx.api(`sessions/${sid}/diff`);
+      const vm = formatSessionDiffSummary(diffData);
+      setStatusOut('ops-diff-out', vm.preview || vm.summaryLine);
+    });
+    bind('ops-scorecard-load', async () => {
+      const sid = ctx && ctx.getSessionId ? ctx.getSessionId() : '';
+      const pid = ctx && ctx.getProjectId ? ctx.getProjectId() : 'default';
+      const sc = sid
+        ? await ctx.api(`sessions/${sid}/scorecard`)
+        : await ctx.api(`projects/${encodeURIComponent(pid)}/scorecard`);
+      renderScorecard(sc);
+    });
   }
 
   function init(deps) {
@@ -921,5 +1334,13 @@ const StudioHarnessExt = (() => {
     buildQuestionPayload,
     formatTeamBoard,
     formatTerminalList,
+    recallPromptHistory,
+    formatSessionUnread,
+    formatActivePtcSubcall,
+    buildTimelineModel,
+    speakAssistantReply,
+    formatVerificationSummary,
+    formatScorecardSummary,
+    formatSessionDiffSummary,
   };
 })();

@@ -115,6 +115,7 @@ pub(crate) async fn cancel(
     app.interactions.cancel_waiters(&id);
     let mut s = s.lock().unwrap();
     interaction::clear_pending_fields(&mut s);
+    s.active_ptc_subcall = None;
     s.background_continuation_epoch = s.background_continuation_epoch.wrapping_add(1);
     s.close_pending_tools();
     // A stopped swarm wave leaves reports that will never finish; say so instead
@@ -253,17 +254,17 @@ pub(crate) async fn actor(app: App, s: SharedSession, mut rx: mpsc::Receiver<Act
                 { let mut s=s.lock().unwrap(); match result {
                     Ok(Ok(TurnOutcome::Compacted))=>{s.status=if s.queue.is_empty(){SessionStatus::Idle}else{SessionStatus::Paused};paused=true;},
                     Ok(Ok(TurnOutcome::TokenLimit))=>{
-                        s.status=SessionStatus::Paused;paused=true;
+                        s.status=SessionStatus::Paused;paused=true;s.unread=true;
                         s.notice=Some(format!("Достигнут лимит {} токенов. Частичный ответ сохранён; незавершённые инструменты не выполнялись. Можно увеличить лимит ответа и нажать «Продолжить».",s.settings.max_output_tokens));
                     },
-                    Ok(Ok(TurnOutcome::NoProgress))=>{s.status=SessionStatus::Paused;paused=true;s.notice=Some("Три одинаковых вызова инструмента подряд завершились одной и той же ошибкой. История сохранена. Уточните задачу или нажмите «Продолжить», чтобы повторить попытку.".into());},
-                    Ok(Ok(TurnOutcome::GoalIncomplete))=>{s.status=SessionStatus::Paused;paused=true;s.notice=Some("Цель не завершена: в плане остались незакрытые этапы или отсутствуют критерии и заявленные подтверждения. Прогресс сохранён. Уточните задачу или нажмите «Продолжить».".into());},
+                    Ok(Ok(TurnOutcome::NoProgress))=>{s.status=SessionStatus::Paused;paused=true;s.unread=true;s.notice=Some("Три одинаковых вызова инструмента подряд завершились одной и той же ошибкой. История сохранена. Уточните задачу или нажмите «Продолжить», чтобы повторить попытку.".into());},
+                    Ok(Ok(TurnOutcome::GoalIncomplete))=>{s.status=SessionStatus::Paused;paused=true;s.unread=true;s.notice=Some("Цель не завершена: в плане остались незакрытые этапы или отсутствуют критерии и заявленные подтверждения. Прогресс сохранён. Уточните задачу или нажмите «Продолжить».".into());},
                     Ok(Ok(TurnOutcome::Complete))=>{
-                        s.status=SessionStatus::Idle;
+                        s.status=SessionStatus::Idle;s.unread=true;
                         if !s.steering.is_empty(){let settings=s.settings.clone();s.queue.insert(0,Pending{citations:vec![],context_budget:None,continuation:true,images:vec![],text:"Apply the pending user steering to the current task.".into(),settings});}
                     },
-                    Ok(Err(e))=>{s.notice=None;s.status=SessionStatus::Error;s.error=Some(format!("{e:#}"));s.close_pending_tools();paused=true;},
-                    Err(e)=>{s.notice=None;s.status=SessionStatus::Error;s.error=Some(format!("Task failed: {e}"));s.close_pending_tools();paused=true;},
+                    Ok(Err(e))=>{s.notice=None;s.status=SessionStatus::Error;s.error=Some(format!("{e:#}"));s.close_pending_tools();s.unread=true;paused=true;},
+                    Err(e)=>{s.notice=None;s.status=SessionStatus::Error;s.error=Some(format!("Task failed: {e}"));s.close_pending_tools();s.unread=true;paused=true;},
                 } }
                 persist(&app,&s);
             }

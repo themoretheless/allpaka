@@ -83,9 +83,20 @@ fn is_bridge_allowed(tool: &str) -> bool {
     )
 }
 
+struct PtcSubcallGuard {
+    session: SharedSession,
+}
+
+impl Drop for PtcSubcallGuard {
+    fn drop(&mut self) {
+        self.session.lock().unwrap().active_ptc_subcall = None;
+    }
+}
+
 async fn bridge_dispatch(
     state: &BridgeState,
     name: &str,
+    call_index: usize,
     args: Value,
 ) -> std::result::Result<Value, String> {
     if !is_bridge_allowed(name) {
@@ -93,6 +104,17 @@ async fn bridge_dispatch(
             "Tool `{name}` cannot be called recursively from `run_code`"
         ));
     }
+    {
+        let mut s = state.session.lock().unwrap();
+        s.active_ptc_subcall = Some(crate::types::ActivePtcSubcall {
+            tool: name.to_owned(),
+            call_index,
+            started_ms: storage::now_ms(),
+        });
+    }
+    let _subcall_guard = PtcSubcallGuard {
+        session: state.session.clone(),
+    };
     if state.policy == ExecutionPolicy::files_only() {
         return Err("Tool calls are disabled under files-only policy".into());
     }
@@ -232,7 +254,7 @@ async fn handle_bridge_call(
         );
     };
     let args = req.get("args").cloned().unwrap_or_else(|| json!({}));
-    match bridge_dispatch(&state, tool, args).await {
+    match bridge_dispatch(&state, tool, count, args).await {
         Ok(result) => (
             StatusCode::OK,
             Json(json!({ "ok": true, "result": result })),

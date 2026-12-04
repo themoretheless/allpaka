@@ -150,6 +150,32 @@ impl Turn<'_> {
                 app, session_id, s, project, allow, args,
             )));
         }
+        if name == "enter_worktree" || name == "exit_worktree" {
+            if restricted
+                || ctx.ephemeral.is_some()
+                || !matches!(settings.mode, Mode::Auto | Mode::Goal)
+                || !cmd_enabled
+            {
+                return Ok(Some(Err(anyhow::anyhow!(
+                    "{name} requires a non-ephemeral Auto/Goal turn with command execution enabled"
+                ))));
+            }
+            let allow = settings.allow_writes && project.roots.iter().any(|r| r.writable);
+            let mut wt_args = args.clone();
+            if let Some(obj) = wt_args.as_object_mut() {
+                obj.insert(
+                    "action".into(),
+                    json!(if name == "enter_worktree" {
+                        "enter"
+                    } else {
+                        "exit"
+                    }),
+                );
+            }
+            return Ok(Some(crate::worktree::execute(
+                app, session_id, s, project, allow, &wt_args,
+            )));
+        }
         if name == "forge_pr" {
             if restricted
                 || ctx.ephemeral.is_some()
@@ -196,12 +222,21 @@ impl Turn<'_> {
                         .spawn(app.clone(), session_id, s, parent, args)
                         .await
                 }
-                "list_agents" => Ok(json!({ "agents": app.ext.agents.list(session_id) })),
+                "list_agents" => Ok(app.ext.agents.list_summary(session_id)),
                 "send_agent_message" => (|| {
                     let aid = args["agent_id"].as_str().context("agent_id is required")?;
                     let msg = args["message"].as_str().context("message is required")?;
                     let wake = args.get("wake").and_then(Value::as_bool).unwrap_or(true);
-                    app.ext.agents.send_message(app, session_id, aid, msg, wake)
+                    app.ext.agents.send_message(
+                        app,
+                        session_id,
+                        aid,
+                        msg,
+                        crate::runtime::subagent::SubagentMessageOptions {
+                            wake,
+                            ..Default::default()
+                        },
+                    )
                 })(),
                 "wait_agent" => match args["agent_id"].as_str().context("agent_id is required") {
                     Ok(aid) => {
@@ -389,6 +424,33 @@ impl Turn<'_> {
                 crate::mcp::execute_resource_tool(app, name, args).await,
             ));
         }
+        if matches!(name, "list_mcp_tools" | "call_mcp_tool") {
+            if restricted {
+                return Ok(Some(Err(anyhow::anyhow!(
+                    "{name} is unavailable in restricted sessions"
+                ))));
+            }
+            let read_only = matches!(settings.mode, Mode::Chat | Mode::Plan | Mode::Swarm);
+            return Ok(Some(
+                crate::mcp::execute_on_demand_tool(app, read_only, name, args).await,
+            ));
+        }
+        if matches!(
+            name,
+            "list_workspaces" | "list_sessions" | "send_session_message"
+        ) {
+            if restricted || ctx.ephemeral.is_some() {
+                return Ok(Some(Err(anyhow::anyhow!(
+                    "{name} requires a non-ephemeral session"
+                ))));
+            }
+            let allow_send = settings.allow_cross_session_messaging
+                && matches!(settings.mode, Mode::Auto | Mode::Goal);
+            return Ok(Some(
+                crate::ext::execute_workspace_session_tool(app, session_id, allow_send, name, args)
+                    .await,
+            ));
+        }
         if name == "plugin_manager" {
             if restricted
                 || ctx.ephemeral.is_some()
@@ -422,6 +484,103 @@ impl Turn<'_> {
                 name,
                 args,
             )));
+        }
+        if name == "repo_map" {
+            if restricted {
+                return Ok(Some(Err(anyhow::anyhow!(
+                    "repo_map is unavailable in restricted sessions"
+                ))));
+            }
+            let opts = crate::repo_map::RepoMapOptions {
+                path: args.get("path").and_then(Value::as_str).map(str::to_owned),
+                query: args.get("query").and_then(Value::as_str).map(str::to_owned),
+                focus_files: args
+                    .get("focus_files")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_else(|| {
+                        s.lock()
+                            .unwrap()
+                            .file_checkpoints
+                            .iter()
+                            .rev()
+                            .take(6)
+                            .map(|cp| cp.path.clone())
+                            .collect()
+                    }),
+                max_tokens: args
+                    .get("max_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(2000) as usize,
+                include_private: args
+                    .get("include_private")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            };
+            let wd = s.lock().unwrap().working_dir.clone();
+            let proj = project.clone();
+            let data = app.data.clone();
+            return Ok(Some(
+                crate::blocking(move || {
+                    crate::repo_map::build(&proj, wd.as_deref(), Some(data.as_ref()), opts)
+                })
+                .await,
+            ));
+        }
+        if name == "session_diff" {
+            if ctx.ephemeral.is_some() {
+                return Ok(Some(Err(anyhow::anyhow!(
+                    "session_diff requires a non-headless session"
+                ))));
+            }
+            let proj = project.clone();
+            let data = app.data.clone();
+            let sid = session_id.to_owned();
+            let cp = app.ext.checkpoints.clone();
+            return Ok(Some(
+                crate::blocking(move || cp.session_diff(data.as_ref(), &proj, &sid)).await,
+            ));
+        }
+        if name == "verify_project" {
+            if restricted
+                || ctx.ephemeral.is_some()
+                || !matches!(settings.mode, Mode::Auto | Mode::Goal)
+                || !cmd_enabled
+            {
+                return Ok(Some(Err(anyhow::anyhow!(
+                    "verify_project requires a non-ephemeral Auto/Goal turn with command execution enabled"
+                ))));
+            }
+            let profile = args
+                .get("profile")
+                .and_then(Value::as_str)
+                .unwrap_or("fast");
+            let cmds: Option<Vec<String>> =
+                args.get("commands").and_then(Value::as_array).map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                });
+            let wd = s.lock().unwrap().working_dir.clone();
+            let res = crate::verify::run_verification(
+                app,
+                Some(session_id),
+                project,
+                settings,
+                wd.as_deref(),
+                profile,
+                cmds.as_deref(),
+            )
+            .await;
+            if let Ok(ref report) = res {
+                s.lock().unwrap().last_verification = Some(report.clone());
+                crate::persist(app, s);
+            }
+            return Ok(Some(res.and_then(|r| Ok(serde_json::to_value(r)?))));
         }
         Ok(None)
     }

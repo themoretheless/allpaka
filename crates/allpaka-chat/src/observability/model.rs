@@ -12,6 +12,8 @@ pub(super) struct Record {
     pub(super) status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) recovered_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) turn_context: Option<Value>,
     pub(super) spans: Vec<Span>,
 }
 #[derive(Clone, Serialize, Deserialize)]

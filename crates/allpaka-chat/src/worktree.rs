@@ -29,6 +29,42 @@ pub(crate) fn schema() -> Value {
     })
 }
 
+pub(crate) fn enter_schema() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "enter_worktree",
+            "description": "Create an isolated git worktree, attach it as the active session workspace, and save the original project so `exit_worktree` can return cleanly.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "slug": { "type": "string", "description": "Optional alphanumeric/dash/underscore worktree identifier" },
+                    "branch": { "type": "string", "description": "Optional new branch name to create" },
+                    "base_ref": { "type": "string", "description": "Optional base commit or ref (defaults to HEAD)" }
+                },
+                "additionalProperties": false
+            }
+        }
+    })
+}
+
+pub(crate) fn exit_schema() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "exit_worktree",
+            "description": "Return the session to the project and working directory saved by `enter_worktree`, optionally removing the temporary worktree.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "remove": { "type": "boolean", "description": "When true, remove the git worktree created on enter" }
+                },
+                "additionalProperties": false
+            }
+        }
+    })
+}
+
 fn valid_slug(slug: &str) -> bool {
     !slug.is_empty()
         && slug.len() <= 64
@@ -256,6 +292,92 @@ pub(crate) fn execute(
             }
             Ok(json!({ "removed": slug, "worktree_path": wt_path }))
         }
+        "enter" => {
+            if !allow_writes {
+                bail!("Worktree entry requires a write-enabled Auto/Goal session");
+            }
+            let (prev_project, prev_wd, already_in) = {
+                let st = shared.lock().unwrap();
+                (
+                    st.settings.project_id.clone(),
+                    st.working_dir.clone(),
+                    st.worktree_return.is_some(),
+                )
+            };
+            if already_in {
+                bail!("Session is already inside a temporary worktree; call exit_worktree first");
+            }
+            let mut enter_args = args.clone();
+            if let Some(obj) = enter_args.as_object_mut() {
+                obj.insert("action".into(), json!("create"));
+                obj.insert("attach_project".into(), json!(true));
+            }
+            let created = execute(app, session_id, shared, project, allow_writes, &enter_args)?;
+            let slug = created["slug"].as_str().unwrap_or_default().to_owned();
+            let wt_path = created["worktree_path"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let wt_project_id = created["project_id"].as_str().map(str::to_owned);
+            {
+                let mut st = shared.lock().unwrap();
+                st.worktree_return = Some(crate::types::WorktreeReturn {
+                    previous_project_id: prev_project.clone(),
+                    previous_working_dir: prev_wd,
+                    worktree_project_id: wt_project_id.clone(),
+                    worktree_path: wt_path.clone(),
+                    slug: slug.clone(),
+                });
+                crate::save(app, &st)?;
+            }
+            Ok(json!({
+                "entered": true,
+                "slug": slug,
+                "worktree_path": wt_path,
+                "branch": created.get("branch").cloned().unwrap_or(Value::Null),
+                "project_id": wt_project_id,
+                "previous_project_id": prev_project,
+            }))
+        }
+        "exit" => {
+            let ret = {
+                let st = shared.lock().unwrap();
+                st.worktree_return
+                    .clone()
+                    .context("Session is not currently inside an entered worktree")?
+            };
+            let remove_wt = args.get("remove").and_then(Value::as_bool).unwrap_or(false);
+            if remove_wt {
+                if !allow_writes {
+                    bail!("Worktree removal requires a write-enabled session");
+                }
+                let out = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&toplevel)
+                    .args(["worktree", "remove", "--force"])
+                    .arg(&ret.worktree_path)
+                    .output()?;
+                if !out.status.success() {
+                    bail!(
+                        "git worktree remove failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                }
+            }
+            {
+                let mut st = shared.lock().unwrap();
+                st.settings.project_id = ret.previous_project_id.clone();
+                st.working_dir = ret.previous_working_dir.clone();
+                st.worktree_return = None;
+                crate::save(app, &st)?;
+            }
+            Ok(json!({
+                "exited": true,
+                "restored_project_id": ret.previous_project_id,
+                "removed": remove_wt,
+                "slug": ret.slug,
+            }))
+        }
         other => bail!("Unsupported create_worktree action `{other}`"),
     }
 }
@@ -359,6 +481,94 @@ mod tests {
             String::from_utf8_lossy(&ok.stderr)
         );
         assert!(target.exists());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn enter_and_exit_worktree_restore_previous_project_and_cwd() {
+        let base = std::env::temp_dir().join(format!("allpaka-wt-enter-{}", storage::now_ms()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "-c",
+                "user.email=t@t.local",
+                "-c",
+                "user.name=T",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+                "-q",
+            ])
+            .status()
+            .unwrap()
+            .success());
+
+        let project = Project {
+            id: "default".into(),
+            name: "Repo".into(),
+            roots: vec![Root {
+                alias: "workspace".into(),
+                path: repo.canonicalize().unwrap(),
+                writable: true,
+                repository: true,
+                ssh: None,
+            }],
+            instructions: String::new(),
+        };
+        let app = crate::ext::test_app(&base.join("data"), &repo, vec![project.clone()]);
+        let mut s = crate::Session::new("s1".into(), crate::ext::default_settings(&app, "default"));
+        s.settings.allow_writes = true;
+        s.working_dir = Some("sub".into());
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(s));
+
+        let entered = execute(
+            &app,
+            "s1",
+            &shared,
+            &project,
+            true,
+            &json!({"action": "enter", "slug": "wt-iso", "branch": "feat-wt-iso"}),
+        )
+        .unwrap();
+        assert_eq!(entered["entered"], true);
+        assert_eq!(entered["project_id"], "wt-wt-iso");
+        {
+            let guard = shared.lock().unwrap();
+            assert_eq!(guard.settings.project_id, "wt-wt-iso");
+            assert!(guard.working_dir.is_none());
+            assert!(guard.worktree_return.is_some());
+        }
+
+        let exited = execute(
+            &app,
+            "s1",
+            &shared,
+            &project,
+            true,
+            &json!({"action": "exit", "remove": true}),
+        )
+        .unwrap();
+        assert_eq!(exited["exited"], true);
+        assert_eq!(exited["restored_project_id"], "default");
+        assert_eq!(exited["removed"], true);
+        {
+            let guard = shared.lock().unwrap();
+            assert_eq!(guard.settings.project_id, "default");
+            assert_eq!(guard.working_dir.as_deref(), Some("sub"));
+            assert!(guard.worktree_return.is_none());
+        }
         let _ = std::fs::remove_dir_all(base);
     }
 }

@@ -2124,6 +2124,21 @@ class ClientTests(unittest.TestCase):
         client.get_public_share('shr_' + 'a' * 64)
         client.get_trace_otlp('tr_1')
         client.export_trace_otlp('tr_1', endpoint='http://collector/v1/traces')
+        client.mark_session_read('ses_1', unread=False)
+        client.test_plugin('mcp', 'probe', url='http://127.0.0.1:7432/mcp')
+        client.enter_worktree('ses_1', slug='wt-enter')
+        client.exit_worktree('ses_1')
+        client.list_forge_prs('ses_1')
+        client.diff_forge_pr('ses_1', pr_number=42)
+        client.merge_forge_pr('ses_1', pr_number=42, method='squash')
+        client.message_agent('ses_1', 'ag_1', 'override', wake=True, provider='openai', model='gpt-4.1-mini')
+        client.get_repo_map('proj_1', query='Engine', max_tokens=1500)
+        client.get_session_repo_map('ses_1', path='src', include_private=True)
+        client.verify_session('ses_1', profile='full', commands=['cargo test'])
+        client.get_session_diff('ses_1')
+        client.rollback_to_checkpoint('ses_1', 'cp_1')
+        client.get_session_scorecard('ses_1')
+        client.get_project_scorecard('proj_1')
 
         expected_prefixes = [
             ('GET', 'permission-presets'),
@@ -2174,8 +2189,25 @@ class ClientTests(unittest.TestCase):
             ('GET', 'shares/shr_' + 'a' * 64),
             ('GET', 'observability/traces/tr_1/otlp'),
             ('POST', 'observability/traces/tr_1/export'),
+            ('POST', 'sessions/ses_1/read'),
+            ('POST', 'plugins/test'),
+            ('POST', 'sessions/ses_1/worktree'),
+            ('POST', 'sessions/ses_1/worktree'),
+            ('POST', 'sessions/ses_1/forge-pr'),
+            ('POST', 'sessions/ses_1/forge-pr'),
+            ('POST', 'sessions/ses_1/forge-pr'),
+            ('POST', 'sessions/ses_1/agents/ag_1/message'),
+            ('GET', 'projects/proj_1/repo-map?query=Engine&max_tokens=1500'),
+            ('GET', 'sessions/ses_1/repo-map?path=src&include_private=true'),
+            ('POST', 'sessions/ses_1/verify'),
+            ('GET', 'sessions/ses_1/diff'),
+            ('POST', 'sessions/ses_1/checkpoints/cp_1/rollback'),
+            ('GET', 'sessions/ses_1/scorecard'),
+            ('GET', 'projects/proj_1/scorecard'),
         ]
         self.assertEqual([(m, p) for m, p, _ in client.calls], expected_prefixes)
+        self.assertEqual(client.calls[-8][2]['provider'], 'openai')
+        self.assertEqual(client.calls[-8][2]['model'], 'gpt-4.1-mini')
 
         for bad in ('', '../escape', 'a/b'):
             with self.assertRaises(ValueError):
@@ -2184,6 +2216,10 @@ class ClientTests(unittest.TestCase):
                 client.close_terminal('ses_1', bad)
             with self.assertRaises(ValueError):
                 client.revoke_share('ses_1', bad)
+            with self.assertRaises(ValueError):
+                client.mark_session_read(bad)
+            with self.assertRaises(ValueError):
+                client.get_session_scorecard(bad)
         with self.assertRaises(ValueError):
             client.respond_interaction('ses_1', 'req_1', 'bogus')
 

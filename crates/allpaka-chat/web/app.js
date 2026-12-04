@@ -284,12 +284,13 @@ function swarmState(report){
   if(status==='running')return {label:report.step>1?`работает · шаг ${report.step}`:'работает',className:'swarm-run'};
   return {label:'в очереди',className:'muted'};
 }
-function settings() {return {guardrails:$('chat-guardrails-enabled').checked?{input_policy_sha256:$('chat-guardrails-input').value.trim(),output_policy_sha256:$('chat-guardrails-output').value.trim(),action:$('chat-guardrails-action').value}:null,verbosity:$('verbosity').value,project_id:$('project').value,provider:$('provider').value,model:$('model').value.trim(),mode:$('mode').value,max_steps:Number($('steps').value),max_output_tokens:Number($('output-tokens').value),auto_compact:$('auto-compact').checked,compact_threshold:$('compact-threshold').value?Number($('compact-threshold').value):24000,allow_writes:$('writes').checked,json_mode:$('json-mode').checked,reasoning_effort:$('effort').value||null,sandbox_mode:$('sandbox-mode')?.value||'unsandboxed',approval_policy:$('approval-policy')?.value||'never',permission_preset:$('permission-preset')?.value||null,team_mode:!!$('team-mode')?.checked,swarm:collectSwarm(),budget:Object.fromEntries([['max_tokens','budget-tokens'],['max_cost','budget-cost']].map(([key,id])=>[key,$(id)?.value.trim()||'']).filter(([,value])=>value).map(([key,value])=>[key,Number(value)])),...(($('fallback-provider')?.value.trim()&&$('fallback-model')?.value.trim())?{fallbacks:[{provider:$('fallback-provider').value.trim(),model:$('fallback-model').value.trim()},...((typeof current!=='undefined'&&current?.settings?.fallbacks?.[0]?.provider===$('fallback-provider').value.trim()&&current?.settings?.fallbacks?.[0]?.model===$('fallback-model').value.trim())?current.settings.fallbacks.slice(1):[])]}:{})};}
+function settings() {return {guardrails:$('chat-guardrails-enabled').checked?{input_policy_sha256:$('chat-guardrails-input').value.trim(),output_policy_sha256:$('chat-guardrails-output').value.trim(),action:$('chat-guardrails-action').value}:null,verbosity:$('verbosity').value,project_id:$('project').value,provider:$('provider').value,model:$('model').value.trim(),mode:$('mode').value,max_steps:Number($('steps').value),max_output_tokens:Number($('output-tokens').value),auto_compact:$('auto-compact').checked,compact_threshold:$('compact-threshold').value?Number($('compact-threshold').value):24000,allow_writes:$('writes').checked,json_mode:$('json-mode').checked,reasoning_effort:$('effort').value||null,sandbox_mode:$('sandbox-mode')?.value||'unsandboxed',approval_policy:$('approval-policy')?.value||'never',permission_preset:$('permission-preset')?.value||null,team_mode:!!$('team-mode')?.checked,...($('mcp-on-demand')?.checked?{mcp_on_demand:true}:{}),...($('allow-cross-session')?.checked?{allow_cross_session_messaging:true}:{}),...(Number($('todo-reminder-interval')?.value)>0?{todo_reminder_interval:Number($('todo-reminder-interval').value)}:{}),...($('subagent-model')?.value.trim()?{subagent_model:$('subagent-model').value.trim()}:{}),...($('auto-repo-map')?.checked?{auto_repo_map:true}:{}),...($('auto-verify')?.checked?{auto_verify:true}:{}),...($('micro-compact')?.checked?{micro_compact:true}:{}),...(($('verify-commands')?.value.trim())?{verify_commands:$('verify-commands').value.split(';').map(s=>s.trim()).filter(Boolean)}:{}),...(($('editor-provider')?.value.trim()&&$('editor-model')?.value.trim())?{editor_provider:$('editor-provider').value.trim(),editor_model:$('editor-model').value.trim()}:{}),swarm:collectSwarm(),budget:Object.fromEntries([['max_tokens','budget-tokens'],['max_cost','budget-cost']].map(([key,id])=>[key,$(id)?.value.trim()||'']).filter(([,value])=>value).map(([key,value])=>[key,Number(value)])),...(($('fallback-provider')?.value.trim()&&$('fallback-model')?.value.trim())?{fallbacks:[{provider:$('fallback-provider').value.trim(),model:$('fallback-model').value.trim()},...((typeof current!=='undefined'&&current?.settings?.fallbacks?.[0]?.provider===$('fallback-provider').value.trim()&&current?.settings?.fallbacks?.[0]?.model===$('fallback-model').value.trim())?current.settings.fallbacks.slice(1):[])]}:{})};}
 async function loadConfig() {
   config=await api('config');
   $('project').replaceChildren(...config.projects.map(p=>{const o=node('option',p.name);o.value=p.id;return o;}));
   $('provider').replaceChildren(...config.providers.map(p=>{const o=node('option',p.name+(p.configured?'':' · ключ не задан'));o.value=p.id;return o;}));
   if($('fallback-provider'))$('fallback-provider').replaceChildren(...[{id:'',name:'Нет'}].concat(config.providers.map(p=>({id:p.id,name:p.name+(p.configured?'':' · ключ не задан')}))).map(p=>{const o=node('option',p.name);o.value=p.id;return o;}));
+  if($('editor-provider'))$('editor-provider').replaceChildren(...[{id:'',name:'Как основной'}].concat(config.providers.map(p=>({id:p.id,name:p.name+(p.configured?'':' · ключ не задан')}))).map(p=>{const o=node('option',p.name);o.value=p.id;return o;}));
   applyPrefs();
   renderContext();
 }
@@ -369,6 +370,7 @@ function chatRow(r){
   const row=node('div',undefined,'chat-row'+(r.id===active?' active':''));
   const b=node('button',undefined,'chat-open');
   b.append(node('span',r.title),node('small',`${r.provider} · ${stateNames[r.status]||r.status}`));
+  if(r.unread)b.append(node('span','●','badge unread-dot'));
   if(r.folder&&r.folder!=='active')b.append(node('span',r.folder==='archived'?'Архив':'Корзина','badge'));
   if(r.match_preview)b.append(highlightMatch(r.match_preview,$('search').value));
   b.onclick=()=>openChat(r.id).catch(fail);
@@ -412,7 +414,7 @@ function renderStatus(status) {
 }
 async function openChat(id) {
   active=id;lastMessages='';messageCache=[];pendingSend=null;pendingRev++;const s=await api('sessions/'+id);if(active!==id)return;
-  $('verbosity').value=s.settings.verbosity||'normal';$('auto-compact').checked=s.settings.auto_compact??true;$('compact-threshold').value=s.settings.compact_threshold??24000;$('budget-tokens').value=s.settings.budget?.max_tokens??'';$('budget-cost').value=s.settings.budget?.max_cost??'';current=s;$('history-folder').value=s.folder||'active';$('project').value=s.settings.project_id;$('provider').value=s.settings.provider;$('model').value=s.settings.model;if($('fallback-provider'))$('fallback-provider').value=s.settings.fallbacks?.[0]?.provider||'';if($('fallback-model'))$('fallback-model').value=s.settings.fallbacks?.[0]?.model||'';$('mode').value=s.settings.mode;$('steps').value=s.settings.max_steps;$('output-tokens').value=s.settings.max_output_tokens??8192;$('writes').checked=s.settings.allow_writes;$('json-mode').checked=!!s.settings.json_mode;$('effort').value=s.settings.reasoning_effort||'';if($('sandbox-mode'))$('sandbox-mode').value=s.settings.sandbox_mode||'unsandboxed';if($('approval-policy'))$('approval-policy').value=s.settings.approval_policy||'never';if($('permission-preset'))$('permission-preset').value=s.settings.permission_preset||'';if($('team-mode'))$('team-mode').checked=!!s.settings.team_mode;$('chat-guardrails-enabled').checked=!!s.settings.guardrails;$('chat-guardrails-input').value=s.settings.guardrails?.input_policy_sha256||'';$('chat-guardrails-output').value=s.settings.guardrails?.output_policy_sha256||'';$('chat-guardrails-action').value=s.settings.guardrails?.action||'block';applySwarm(s.settings.swarm);
+  $('verbosity').value=s.settings.verbosity||'normal';$('auto-compact').checked=s.settings.auto_compact??true;$('compact-threshold').value=s.settings.compact_threshold??24000;$('budget-tokens').value=s.settings.budget?.max_tokens??'';$('budget-cost').value=s.settings.budget?.max_cost??'';current=s;$('history-folder').value=s.folder||'active';$('project').value=s.settings.project_id;$('provider').value=s.settings.provider;$('model').value=s.settings.model;if($('fallback-provider'))$('fallback-provider').value=s.settings.fallbacks?.[0]?.provider||'';if($('fallback-model'))$('fallback-model').value=s.settings.fallbacks?.[0]?.model||'';$('mode').value=s.settings.mode;$('steps').value=s.settings.max_steps;$('output-tokens').value=s.settings.max_output_tokens??8192;$('writes').checked=s.settings.allow_writes;$('json-mode').checked=!!s.settings.json_mode;$('effort').value=s.settings.reasoning_effort||'';if($('sandbox-mode'))$('sandbox-mode').value=s.settings.sandbox_mode||'unsandboxed';if($('approval-policy'))$('approval-policy').value=s.settings.approval_policy||'never';if($('permission-preset'))$('permission-preset').value=s.settings.permission_preset||'';if($('team-mode'))$('team-mode').checked=!!s.settings.team_mode;if($('mcp-on-demand'))$('mcp-on-demand').checked=!!s.settings.mcp_on_demand;if($('allow-cross-session'))$('allow-cross-session').checked=!!s.settings.allow_cross_session_messaging;if($('todo-reminder-interval'))$('todo-reminder-interval').value=s.settings.todo_reminder_interval??'';if($('subagent-model'))$('subagent-model').value=s.settings.subagent_model||'';if($('auto-repo-map'))$('auto-repo-map').checked=!!s.settings.auto_repo_map;if($('auto-verify'))$('auto-verify').checked=!!s.settings.auto_verify;if($('micro-compact'))$('micro-compact').checked=!!s.settings.micro_compact;if($('verify-commands'))$('verify-commands').value=(s.settings.verify_commands||[]).join('; ');if($('editor-provider'))$('editor-provider').value=s.settings.editor_provider||'';if($('editor-model'))$('editor-model').value=s.settings.editor_model||'';$('chat-guardrails-enabled').checked=!!s.settings.guardrails;$('chat-guardrails-input').value=s.settings.guardrails?.input_policy_sha256||'';$('chat-guardrails-output').value=s.settings.guardrails?.output_policy_sha256||'';$('chat-guardrails-action').value=s.settings.guardrails?.action||'block';applySwarm(s.settings.swarm);
   savePrefs();
   renderModelInfo();renderContext();modeHelp();render(s);await listChats();
 }
@@ -610,6 +612,9 @@ function renderSingleMessage(s,m,index,openKey,detailState){
     }
     if(m.role==='assistant'&&!m.truncated&&!(m.tool_calls||[]).length) {
       const branch=node('button','Продолжить в новой ветке');branch.onclick=()=>branchAt(index+1).catch(fail);actions.append(branch);
+    }
+    if(m.role==='assistant'&&typeof m.content==='string'&&m.content.trim()&&typeof StudioHarnessExt!=='undefined'&&StudioHarnessExt.speakAssistantReply){
+      const speakBtn=node('button','Озвучить');speakBtn.onclick=()=>{const r=StudioHarnessExt.speakAssistantReply(m.content);if(!r.ok)notify('Синтез речи недоступен в этом браузере');};actions.append(speakBtn);
     }
     if(m.role==='user'&&(index===0||(s.messages[index-1].role==='assistant'&&!s.messages[index-1].truncated&&!(s.messages[index-1].tool_calls||[]).length))) {
       const edit=node('button','Изменить в новой ветке');edit.onclick=()=>branchAt(index,m).catch(fail);actions.append(edit);
@@ -2642,7 +2647,7 @@ function render(s) {
   $('compact').disabled=s.status==='running'||s.folder&&s.folder!=='active';{const last=(s.file_checkpoints||[]).at(-1);$('undo-file').disabled=!last||s.status==='running';$('undo-file').title=last?`Вернуть ${last.path} к состоянию до правки (${last.tool}); откажет, если файл меняли после`:'Правок агента для отмены нет';}$('compact-summary').textContent=s.compaction?.summary||'Контекст ещё не сжат.';
   current=s;$('title').textContent=s.title;renderStatus(s.status);
   $('branch-origin').hidden=!s.parent;
-  if(s.parent){const origin=node('button','← Исходный разговор');origin.onclick=()=>openChat(s.parent.session_id).catch(fail);$('branch-origin').replaceChildren(origin,node('span','Независимая ветка · файлы проекта общие'));}
+  if(s.parent){const origin=node('button','← Исходный разговор');origin.onclick=()=>openChat(s.parent.session_id).catch(fail);const srcTag=s.parent.source?` (${s.parent.source})`:'';$('branch-origin').replaceChildren(origin,node('span',`Независимая ветка${srcTag} · файлы проекта общие`));}
   if(s.error){$('error').textContent=s.error;$('error').hidden=false;}else{$('error').hidden=true;}
   const notice=s.folder&&s.folder!=='active'?'Разговор в архиве или корзине. Откройте «Разговор» → «Восстановить», чтобы продолжить.':s.notice;
   $('notice').textContent=notice||'';$('notice').hidden=!notice;
@@ -3116,6 +3121,7 @@ $('new-chat').onclick=resetChat;$('search').oninput=()=>listChats().catch(fail);
 $('compact').onclick=()=>control('compact').catch(fail);
 $('undo-file').onclick=async()=>{try{const r=await api(`sessions/${active}/actions`,{kind:'undo',text:''});notify(`${r.path}: ${r.restored==='removed'?'файл удалён':'восстановлено прежнее содержимое'}`);await poll();}catch(e){fail(e);}};
 $('send').onclick=()=>control('send').catch(fail);$('send-now').onclick=()=>control('send_now').catch(fail);$('steer').onclick=()=>control('steer').catch(fail);$('stop').onclick=()=>control('stop').catch(fail);$('resume').onclick=()=>control('resume').catch(fail);
+let promptHistoryState={index:-1,draft:''};
 $('prompt').onkeydown=e=>{
   if(!$('command-menu').hidden){
     if(e.key==='ArrowDown'){e.preventDefault();commandIndex=(commandIndex+1)%commandMatches.length;highlightCommand();return;}
@@ -3124,7 +3130,16 @@ $('prompt').onkeydown=e=>{
     if(e.key==='Tab'){e.preventDefault();if(commandMatches[commandIndex])selectCommand(commandMatches[commandIndex].cmd);return;}
     if(e.key==='Escape'){$('command-menu').hidden=true;return;}
   }
-  if(e.key==='Enter'&&(e.metaKey||e.ctrlKey)){e.preventDefault();control('send').catch(fail);}
+  if(e.key==='Enter'&&(e.metaKey||e.ctrlKey)){e.preventDefault();promptHistoryState={index:-1,draft:''};control('send').catch(fail);return;}
+  if((e.key==='ArrowUp'||e.key==='ArrowDown')&&!e.metaKey&&!e.ctrlKey&&!e.altKey&&typeof StudioHarnessExt!=='undefined'&&StudioHarnessExt.recallPromptHistory){
+    const ta=$('prompt');
+    const atStart=ta.selectionStart===0&&ta.selectionEnd===0;
+    const atEnd=ta.selectionStart===ta.value.length&&ta.selectionEnd===ta.value.length;
+    if((e.key==='ArrowUp'&&(atStart||!ta.value||promptHistoryState.index!==-1))||(e.key==='ArrowDown'&&promptHistoryState.index!==-1&&atEnd)){
+      const next=StudioHarnessExt.recallPromptHistory(current?.messages,promptHistoryState,e.key==='ArrowUp'?'up':'down',ta.value);
+      if(next){e.preventDefault();promptHistoryState=next.state;ta.value=next.text;updatePromptGhost();return;}
+    }
+  }
   // Предикшн по Tab: призрачный хвост принимается, когда курсор в конце.
   if(promptGhostText){
     if(e.key==='Tab'&&!e.shiftKey&&$('prompt').selectionStart===$('prompt').value.length){
@@ -3480,6 +3495,7 @@ if (typeof StudioHarnessExt !== 'undefined') {
     getCurrent: () => current,
     getProjectId: () => $('project')?.value || 'default',
     reloadSession: () => (active ? openChat(active) : Promise.resolve()),
+    refreshChats: () => listChats().catch(fail),
   });
 }
 

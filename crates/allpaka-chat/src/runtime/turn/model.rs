@@ -25,7 +25,7 @@ impl Turn<'_> {
             ));
         }
         s.step = step;
-        let history = compact::history(&s);
+        let (history, _) = compact::history_for_model(&s);
         let index = s.messages.len();
         s.messages.push(Message::text("assistant", ""));
         (history, index)
@@ -49,11 +49,24 @@ impl Turn<'_> {
         } else {
             system.clone()
         };
-        let routes = std::iter::once((&self.ctx.provider, settings))
-            .chain(self.ctx.fallbacks.iter().map(|(p, s)| (p, s)));
+        let use_editor = self.ctx.editor_route.is_some()
+            && settings.mode != Mode::Plan
+            && history.last().is_some_and(|m| m.role == "tool");
+        let routes: Vec<(&provider::Provider, &Settings)> =
+            if let Some((ep, es)) = self.ctx.editor_route.as_ref().filter(|_| use_editor) {
+                std::iter::once((ep, es))
+                    .chain(std::iter::once((&self.ctx.provider, settings)))
+                    .chain(self.ctx.fallbacks.iter().map(|(p, s)| (p, s)))
+                    .collect()
+            } else {
+                std::iter::once((&self.ctx.provider, settings))
+                    .chain(self.ctx.fallbacks.iter().map(|(p, s)| (p, s)))
+                    .collect()
+            };
+        let multi_route = routes.len() > 1;
         let mut errors = Vec::new();
-        for (attempt_idx, (route_provider, route_settings)) in routes.enumerate() {
-            if attempt_idx > 0 {
+        for (attempt_idx, (route_provider, route_settings)) in routes.into_iter().enumerate() {
+            if route_settings.provider != settings.provider {
                 if let Err(err) = history
                     .iter()
                     .try_for_each(|m| context::validate_images(&m.images, &route_settings.provider))
@@ -64,6 +77,8 @@ impl Turn<'_> {
                     ));
                     continue;
                 }
+            }
+            if attempt_idx > 0 {
                 // Drop any partial text/reasoning streamed by the failed primary
                 // before the fallback route starts streaming into the same slot.
                 let mut state = self.s.lock().unwrap();
@@ -130,7 +145,7 @@ impl Turn<'_> {
                     ));
                 }
                 Err(err) => {
-                    if self.ctx.fallbacks.is_empty() || !provider::is_failover_eligible(&err) {
+                    if !multi_route || !provider::is_failover_eligible(&err) {
                         return Err(err);
                     }
                     errors.push(format!(

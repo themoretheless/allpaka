@@ -84,6 +84,8 @@
         <span id="ctx-pct" hidden></span>
         <span class="hb-label">Контекст</span>
       </button>
+      <button id="session-id-btn" class="ghost header-btn" type="button" hidden title="Копировать ID сессии"></button>
+      <button id="session-read-btn" class="ghost header-btn" type="button" hidden title="Переключить статус прочтения"></button>
       <button id="ops-open" class="ghost header-btn" type="button" title="Терминалы, агенты, чекпоинты, workflows и автоматизация"><span class="hb-label">Операции</span></button>
       <span id="status" class="badge idle">Готов</span>
       <details class="menu" id="header-menu">
@@ -102,6 +104,7 @@
   <div id="model-info" class="muted" hidden></div>
   <div id="branch-origin" hidden></div>
   <span id="session-cwd-badge" class="badge muted" hidden></span>
+  <span id="ptc-subcall-banner" class="badge muted" hidden></span>
   <section id="interaction-banner" class="interaction-banner" hidden aria-live="polite"></section>
 
   <section id="messages" aria-label="Сообщения" aria-live="polite">
@@ -188,6 +191,16 @@
           <option value="always">Всегда</option>
         </select></label>
         <label title="Включить инструменты Agent Team DAG и субагентов"><input type="checkbox" id="team-mode"> Команда (Team)</label>
+        <label title="Загружать MCP-инструменты по требованию через list_mcp_tools и call_mcp_tool"><input type="checkbox" id="mcp-on-demand"> MCP on-demand</label>
+        <label title="Разрешить send_session_message между сессиями"><input type="checkbox" id="allow-cross-session"> Cross-session</label>
+        <label title="Напоминать о незавершённых этапах плана каждые N шагов (0 — выкл)">Напоминание плана <input id="todo-reminder-interval" type="number" min="0" max="50" step="1" placeholder="авто"></label>
+        <label title="Модель субагентов по умолчанию (если пусто — модель сессии)">Модель субагента <input id="subagent-model" maxlength="120" placeholder="как у сессии" autocomplete="off"></label>
+        <label title="Добавлять структурную карту символов проекта в системный промпт"><input type="checkbox" id="auto-repo-map"> Авто-карта кода</label>
+        <label title="Запускать проверку компиляции/тестов перед завершением хода после правок"><input type="checkbox" id="auto-verify"> Авто-проверка</label>
+        <label title="Сжимать старые крупные выводы инструментов в контексте без потери транскрипта"><input type="checkbox" id="micro-compact"> Микро-компакт</label>
+        <label title="Команды проверки через точку с запятой (пусто — автоопределение стека)">Проверки <input id="verify-commands" maxlength="512" placeholder="авто (cargo/npm/pytest/go)" autocomplete="off"></label>
+        <label title="Быстрый провайдер-редактор после вызова инструментов (Architect/Editor)">Редактор <select id="editor-provider"><option value="">Как основной</option></select></label>
+        <label class="model-field" title="Model ID модели-редактора">Редактор ID <input id="editor-model" maxlength="200" placeholder="опционально" autocomplete="off"></label>
         <button id="layout-convert" type="button" title="Преобразовать раскладку в поле (RU ↔ EN)" aria-label="Преобразовать раскладку"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 5.5h11m0 0L11 3m2.5 2.5L11 8M13.5 10.5h-11m0 0L5 8m-2.5 2.5L5 13"/></svg></button>
         <button id="layout-toggle" type="button" title="Авто-исправление раскладки при вводе">Авто-раскладка</button>
       </div>
@@ -625,7 +638,11 @@
     <label id="plugin-url-label">MCP URL<input id="plugin-url" placeholder="http://127.0.0.1:7432/mcp"></label>
     <label id="plugin-instructions-label" hidden>Инструкции<textarea id="plugin-instructions" rows="6" placeholder="Правила и инструкции для агента…"></textarea></label>
     <label id="plugin-unlocks-label" hidden>Открывает инструмент<input id="plugin-unlocks" placeholder="run_command"></label>
-    <button id="add-plugin">Добавить плагин</button>
+    <div class="ops-row">
+      <button id="add-plugin">Добавить плагин</button>
+      <button id="ops-plugin-test" type="button">Тест подключения</button>
+    </div>
+    <pre id="plugin-test-output" class="pty-screen"></pre>
   </details>
   <button id="save-keys" class="primary">Сохранить ключи</button>
 </dialog>
@@ -703,6 +720,8 @@
     <button type="button" data-ops-tab="checkpoints">Чекпоинты и Spills</button>
     <button type="button" data-ops-tab="worktrees">Worktrees и PR</button>
     <button type="button" data-ops-tab="team">Агенты и Team</button>
+    <button type="button" data-ops-tab="timeline">Таймлайн</button>
+    <button type="button" data-ops-tab="intel">Карта и Проверка</button>
     <button type="button" data-ops-tab="workflows">Workflows и Доки</button>
     <button type="button" data-ops-tab="automation">Автоматизация</button>
   </nav>
@@ -738,14 +757,19 @@
       <input id="ops-wt-branch" type="text" placeholder="Ветка (необязательно)">
       <label><input id="ops-wt-attach" type="checkbox"> Подключить как проект</label>
       <button id="ops-wt-create" type="button" class="primary">Создать worktree</button>
+      <button id="ops-wt-enter" type="button">Войти (enter)</button>
+      <button id="ops-wt-exit" type="button">Выйти (exit)</button>
       <button id="ops-wt-remove" type="button" class="danger">Удалить</button>
     </div>
     <div id="ops-worktrees-list"></div>
     <h3>Forge PR / MR</h3>
     <div class="ops-row">
+      <input id="ops-pr-num" type="number" min="1" placeholder="PR #">
       <input id="ops-pr-title" type="text" placeholder="Заголовок PR/MR">
       <input id="ops-pr-base" type="text" placeholder="Базовая ветка">
       <input id="ops-pr-body" type="text" placeholder="Описание">
+      <button id="ops-pr-list" type="button">Список PR</button>
+      <button id="ops-pr-diff" type="button">Diff PR</button>
       <button id="ops-pr-create" type="button">Создать PR</button>
       <button id="ops-pr-checks" type="button">Проверить CI</button>
     </div>
@@ -763,6 +787,36 @@
       <button id="ops-team-add" type="button" class="primary">Добавить задачу</button>
     </div>
     <div id="ops-team-list"></div>
+  </section>
+
+  <section data-ops-pane="timeline" class="ops-pane" hidden>
+    <div class="ops-row">
+      <h3>Таймлайн и слоты</h3>
+      <button id="ops-timeline-refresh" type="button">Обновить</button>
+    </div>
+    <div id="ops-timeline-body" class="ops-grid"></div>
+  </section>
+
+  <section data-ops-pane="intel" class="ops-pane" hidden>
+    <h3>Структурная карта кода (Repo Map)</h3>
+    <div class="ops-row">
+      <input id="ops-repomap-query" type="text" placeholder="Фильтр символов/пути (опционально)">
+      <button id="ops-repomap-load" type="button" class="primary">Построить карту</button>
+    </div>
+    <pre id="ops-repomap-out" class="pty-screen"></pre>
+    <h3>Верификация проекта</h3>
+    <div class="ops-row">
+      <button id="ops-verify-fast" type="button" class="primary">Проверка (Fast)</button>
+      <button id="ops-verify-full" type="button">Полная проверка (Full)</button>
+    </div>
+    <div id="ops-verify-out" class="ops-grid"></div>
+    <h3>Сводный Diff и Scorecard</h3>
+    <div class="ops-row">
+      <button id="ops-diff-load" type="button">Diff сессии</button>
+      <button id="ops-scorecard-load" type="button">Scorecard качества</button>
+    </div>
+    <pre id="ops-diff-out" class="pty-screen"></pre>
+    <div id="ops-scorecard-out" class="ops-grid"></div>
   </section>
 
   <section data-ops-pane="workflows" class="ops-pane" hidden>

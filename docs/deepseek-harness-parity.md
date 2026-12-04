@@ -1,6 +1,6 @@
 # Паритет Allpaka с `deepseek-ai/deepseek-harness`
 
-Этот документ фиксирует архитектуру, границы безопасности, HTTP API, CLI-режимы, Web UI и Python SDK, реализующие полный функциональный паритет Allpaka с [`deepseek-ai/deepseek-harness`](https://github.com/deepseek-ai/deepseek-harness).
+Этот документ фиксирует архитектуру, границы безопасности, HTTP API, CLI-режимы, Web UI и Python SDK, реализующие полный функциональный паритет Allpaka с [`deepseek-ai/deepseek-harness`](https://github.com/deepseek-ai/deepseek-harness). Расширения нового поколения (`H1`–`H7`: параллельные чтения, Repo Map, `auto_verify`, micro-compaction, stale-read guard, Architect/Editor, Scorecard) описаны в [allpaka-harness-architecture.md](./allpaka-harness-architecture.md).
 
 ## Матрица подсистем
 
@@ -59,6 +59,15 @@ wh = studio.create_webhook("ci-hook", "Проверь событие: {{payload}
 studio.trigger_webhook(wh["webhook"]["id"], wh["secret"], {"event": "push"})
 ```
 
-- Скрипт UI VM-тестов: [`scripts/studio-ui-tests/run.sh`](../scripts/studio-ui-tests/run.sh) (покрывает 63 проверки, включая пресеты, интеракции, терминалы, Team DAG и CSP).
-- Скрипт SDK-тестов: [`scripts/test-studio-sdk.py`](../scripts/test-studio-sdk.py) (116 тестов).
+| Инструменты и режимы | Модуль Rust / файл | Покрытие `v0.2.3-alpha.3` |
+|---|---|---|
+| On-demand MCP и тест коннекторов | [`crates/allpaka-chat/src/mcp.rs`](../crates/allpaka-chat/src/mcp.rs), [`plugins.rs`](../crates/allpaka-chat/src/plugins.rs) | `settings.mcp_on_demand` (`list_mcp_tools` + `call_mcp_tool`), `POST /api/plugins/test` без сохранения состояния |
+| Изоляция и метаданные сессий | [`crates/allpaka-chat/src/ext.rs`](../crates/allpaka-chat/src/ext.rs), [`history.rs`](../crates/allpaka-chat/src/history.rs) | `list_workspaces`, `list_sessions`, opt-in `send_session_message` (`allow_cross_session_messaging`), `BranchOrigin.source`, `unread` и `POST /api/sessions/:id/read` |
+| Слоты и модели субагентов | [`crates/allpaka-chat/src/runtime/subagent.rs`](../crates/allpaka-chat/src/runtime/subagent.rs) | Per-agent `provider`/`model` в `subagent_spawn` и `send_message`, `settings.subagent_provider`/`subagent_model`, слоты в `list_agents` и `GET /api/sessions/:id/agents` |
+| Анти-ложные повторы и Plan-напоминания | [`crates/allpaka-chat/src/progress.rs`](../crates/allpaka-chat/src/progress.rs), [`runtime/turn.rs`](../crates/allpaka-chat/src/runtime/turn.rs) | Исключение wait/poll вызовов из `FailureLoop`, периодический `<system-reminder>` при неполном плане (`todo_reminder_interval`) |
+| Worktrees, Sandbox per-call, PR Review | [`crates/allpaka-chat/src/worktree.rs`](../crates/allpaka-chat/src/worktree.rs), [`sandbox.rs`](../crates/allpaka-chat/src/sandbox.rs), [`forge.rs`](../crates/allpaka-chat/src/forge.rs) | `enter_worktree`/`exit_worktree` с возвратом `worktree_return`, per-call `sandbox_permissions` (only stricter/same, fail-closed), доступ к linked worktree `.git` dirs вне `data_dir`, `forge_pr` `list`/`diff`/`merge` |
+| Диагностика, PTC и UI/SDK | [`tool_loop.rs`](../crates/allpaka-chat/src/runtime/turn/tool_loop.rs), [`ptc.rs`](../crates/allpaka-chat/src/ptc.rs), [`observability/trace.rs`](../crates/allpaka-chat/src/observability/trace.rs), [`web/harness-ext.js`](../crates/allpaka-chat/web/harness-ext.js) | `error_name`/`error_code`, `active_ptc_subcall`, `trace.turn_context` на записи трассы, вкладка «Таймлайн», recall истории промптов (`ArrowUp`/`ArrowDown`), TTS «Озвучить» |
+
+- Скрипт UI VM-тестов: [`scripts/studio-ui-tests/run.sh`](../scripts/studio-ui-tests/run.sh) (включает `test-studio-v023-parity-ui.js`).
+- Скрипт SDK-тестов: [`scripts/test-studio-sdk.py`](../scripts/test-studio-sdk.py).
 - Сквозной E2E-прогон: [`scripts/test-studio.py`](../scripts/test-studio.py).

@@ -31,16 +31,17 @@ pub(crate) fn schema() -> Value {
         "type": "function",
         "function": {
             "name": "forge_pr",
-            "description": "Inspect, create, comment on, or check CI status for GitHub (`gh`) or GitLab (`glab`) pull/merge requests.",
+            "description": "Inspect, list, diff, create, comment on, check CI, or merge GitHub (`gh`) or GitLab (`glab`) pull/merge requests.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["status", "create", "comment", "checks"] },
+                    "action": { "type": "string", "enum": ["status", "list", "diff", "create", "comment", "checks", "merge"] },
                     "title": { "type": "string" },
                     "body": { "type": "string" },
                     "base": { "type": "string" },
                     "draft": { "type": "boolean" },
-                    "pr_number": { "type": "integer" }
+                    "pr_number": { "type": "integer" },
+                    "method": { "type": "string", "enum": ["merge", "squash", "rebase"] }
                 },
                 "required": ["action"]
             }
@@ -174,6 +175,103 @@ pub(crate) async fn execute(
                 vec!["pr".into(), "checks".into()]
             };
             run_forge(&bin, &root.path, &cli_args).await
+        }
+        "list" => {
+            let cli_args = if provider == "gitlab" {
+                vec![
+                    "mr".into(),
+                    "list".into(),
+                    "--output".into(),
+                    "json".into(),
+                    "--per-page".into(),
+                    "25".into(),
+                ]
+            } else {
+                vec![
+                    "pr".into(),
+                    "list".into(),
+                    "--json".into(),
+                    "number,title,state,url,headRefName,baseRefName,isDraft".into(),
+                    "--limit".into(),
+                    "25".into(),
+                ]
+            };
+            run_forge(&bin, &root.path, &cli_args).await
+        }
+        "diff" => {
+            let number = args
+                .get("pr_number")
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    shared
+                        .lock()
+                        .unwrap()
+                        .forge_pr
+                        .as_ref()
+                        .and_then(|p| p.number)
+                })
+                .map(|n| n.to_string());
+            let mut cli_args = if provider == "gitlab" {
+                vec!["mr".into(), "diff".into()]
+            } else {
+                vec!["pr".into(), "diff".into()]
+            };
+            if let Some(n) = number {
+                cli_args.push(n);
+            }
+            run_forge(&bin, &root.path, &cli_args).await
+        }
+        "merge" => {
+            if !allow_writes {
+                bail!("Merging a PR/MR requires a write-enabled session");
+            }
+            let number = args
+                .get("pr_number")
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    shared
+                        .lock()
+                        .unwrap()
+                        .forge_pr
+                        .as_ref()
+                        .and_then(|p| p.number)
+                })
+                .map(|n| n.to_string());
+            let method = args
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or("merge");
+            let mut cli_args = if provider == "gitlab" {
+                vec!["mr".into(), "merge".into()]
+            } else {
+                vec!["pr".into(), "merge".into()]
+            };
+            if let Some(n) = number {
+                cli_args.push(n);
+            }
+            if provider == "gitlab" {
+                if method == "squash" {
+                    cli_args.push("--squash".into());
+                } else if method == "rebase" {
+                    cli_args.push("--rebase".into());
+                }
+            } else {
+                match method {
+                    "squash" => cli_args.push("--squash".into()),
+                    "rebase" => cli_args.push("--rebase".into()),
+                    _ => cli_args.push("--merge".into()),
+                }
+            }
+            let res = run_forge(&bin, &root.path, &cli_args).await?;
+            if res.get("available") == Some(&json!(true)) {
+                let mut state = shared.lock().unwrap();
+                if let Some(pr) = state.forge_pr.as_mut() {
+                    pr.state = "merged".into();
+                    pr.updated_at_ms = storage::now_ms();
+                }
+                crate::save(app, &state)?;
+            }
+            Ok(res)
         }
         "create" => {
             if !allow_writes {
@@ -348,5 +446,56 @@ mod tests {
         assert!(valid_branch_token("feature/pr-1"));
         assert!(!valid_branch_token("--repo=evil"));
         assert!(!valid_branch_token("a..b"));
+    }
+
+    #[tokio::test]
+    async fn forge_merge_requires_writes_and_list_diff_run_read_only() {
+        let base = std::env::temp_dir().join(format!("allpaka-forge-test-{}", storage::now_ms()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let project = Project {
+            id: "default".into(),
+            name: "Repo".into(),
+            roots: vec![crate::context::Root {
+                alias: "workspace".into(),
+                path: repo.canonicalize().unwrap(),
+                writable: true,
+                repository: true,
+                ssh: None,
+            }],
+            instructions: String::new(),
+        };
+        let app = crate::ext::test_app(&base.join("data"), &repo, vec![project.clone()]);
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(crate::Session::new(
+            "s1".into(),
+            crate::ext::default_settings(&app, "default"),
+        )));
+        let denied = execute(&app, &shared, &project, false, &json!({"action": "merge"})).await;
+        assert!(denied.is_err());
+
+        let mock_gh = base.join("mock_gh.py");
+        std::fs::write(
+            &mock_gh,
+            "#!/usr/bin/env python3\nimport sys, json\nprint(json.dumps({'argv': sys.argv[1:]}))\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&mock_gh).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&mock_gh, perms).unwrap();
+        }
+        let res = run_forge(
+            &mock_gh.to_string_lossy(),
+            &repo,
+            &["pr".into(), "list".into()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["available"], true);
+        assert_eq!(res["output"]["argv"], json!(["pr", "list"]));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

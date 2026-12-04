@@ -211,14 +211,14 @@ fn next_request_id(prefix: &str) -> String {
     )
 }
 
-fn is_read_only_builtin(tool: &str, args: &Value) -> bool {
+pub(crate) fn is_read_only_builtin(tool: &str, args: &Value) -> bool {
     if tool == "working_directory" {
         return args.get("action").and_then(Value::as_str) != Some("set");
     }
     if tool == "forge_pr" {
         return matches!(
             args.get("action").and_then(Value::as_str),
-            Some("status" | "detect" | "checks")
+            Some("status" | "detect" | "checks" | "list" | "diff")
         );
     }
     if tool == "plugin_manager" {
@@ -250,6 +250,11 @@ fn is_read_only_builtin(tool: &str, args: &Value) -> bool {
             | "list_mcp_resources"
             | "list_mcp_resource_templates"
             | "read_mcp_resource"
+            | "list_mcp_tools"
+            | "list_workspaces"
+            | "list_sessions"
+            | "repo_map"
+            | "session_diff"
             | "web_fetch"
             | "web_search"
     )

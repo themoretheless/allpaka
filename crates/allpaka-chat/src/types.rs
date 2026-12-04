@@ -231,6 +231,40 @@ pub struct Settings {
     /// Ordered fallback provider/model routes tried when a provider call fails.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallbacks: Vec<FallbackRoute>,
+    /// When true, advertise only lightweight `list_mcp_tools` / `call_mcp_tool` instead
+    /// of dumping every connected MCP tool schema into the prompt context.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mcp_on_demand: bool,
+    /// Opt-in cross-session messaging (`send_session_message`) for Auto/Goal sessions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_cross_session_messaging: bool,
+    /// Remind the model to update `set_plan` every N steps when incomplete items remain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub todo_reminder_interval: Option<usize>,
+    /// Optional default provider override for spawned subagents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_provider: Option<String>,
+    /// Optional default model override for spawned subagents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_model: Option<String>,
+    /// Automatically inject a compact structural `<repo-map>` into the system prompt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_repo_map: bool,
+    /// Run deterministic verification after edits before completing Auto/Goal turns.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_verify: bool,
+    /// Optional explicit shell verification commands (overrides auto-detected stack checks).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verify_commands: Vec<String>,
+    /// Losslessly compact stale older tool outputs in model context without touching transcript.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub micro_compact: bool,
+    /// Optional fast Editor provider for post-tool edit turns (Architect/Editor routing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_provider: Option<String>,
+    /// Optional fast Editor model ID paired with `editor_provider`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_model: Option<String>,
 }
 
 /// What a conversation may spend in total. A turn stops before the model
@@ -545,10 +579,38 @@ pub struct Session {
     /// Everything the conversation's turns have spent; see [`UsageTotal`].
     #[serde(default, skip_serializing_if = "UsageTotal::is_empty")]
     pub usage_total: UsageTotal,
+    /// Marked true when a turn finishes while the user has not yet acknowledged it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
+    /// Previous project/working_dir saved when entering an isolated worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_return: Option<WorktreeReturn>,
+    /// Currently running bridged tool inside `run_code`, cleared once finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_ptc_subcall: Option<ActivePtcSubcall>,
+    /// Latest deterministic verification report (`verify_project` / `POST /verify`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verification: Option<crate::verify::VerificationReport>,
     /// Set for headless runs (subagents, harness probes): never written to
     /// disk and resolved against its own project and harness.
     #[serde(skip)]
     pub(crate) ephemeral: Option<std::sync::Arc<crate::Ephemeral>>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct WorktreeReturn {
+    pub previous_project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_working_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_project_id: Option<String>,
+    pub worktree_path: String,
+    pub slug: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ActivePtcSubcall {
+    pub tool: String,
+    pub call_index: usize,
+    pub started_ms: u64,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -568,6 +630,8 @@ pub struct Compaction {
 pub struct BranchOrigin {
     pub session_id: String,
     pub message_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 impl Session {
     pub fn new(id: String, settings: Settings) -> Self {
@@ -600,6 +664,10 @@ impl Session {
             forge_pr: None,
             team_tasks: Vec::new(),
             usage_total: UsageTotal::default(),
+            unread: false,
+            worktree_return: None,
+            active_ptc_subcall: None,
+            last_verification: None,
             ephemeral: None,
         }
     }
@@ -800,5 +868,26 @@ mod usage_tests {
             fb_json["fallbacks"],
             json!([{"provider": "anthropic", "model": "claude-sonnet-4-5"}])
         );
+    }
+
+    #[test]
+    fn v023_settings_and_session_defaults_omit_from_json() {
+        let bare: super::Settings =
+            serde_json::from_value(json!({"provider": "local", "model": "mock"})).unwrap();
+        let sj = serde_json::to_value(&bare).unwrap();
+        for key in [
+            "mcp_on_demand",
+            "allow_cross_session_messaging",
+            "todo_reminder_interval",
+            "subagent_provider",
+            "subagent_model",
+        ] {
+            assert!(sj.get(key).is_none(), "expected {key} omitted in {sj}");
+        }
+        let sess = super::Session::new("s1".into(), bare);
+        let sesj = serde_json::to_value(&sess).unwrap();
+        for key in ["unread", "worktree_return", "active_ptc_subcall"] {
+            assert!(sesj.get(key).is_none(), "expected {key} omitted in {sesj}");
+        }
     }
 }

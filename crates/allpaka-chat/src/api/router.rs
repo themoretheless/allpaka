@@ -341,6 +341,7 @@ pub(crate) fn routes(app: App) -> Router {
             "/api/plugins",
             get(plugins::list_plugins).post(plugins::save_plugin),
         )
+        .route("/api/plugins/test", post(plugins::test_plugin))
         .route("/api/plugins/:id/delete", post(plugins::delete_plugin))
         .route("/api/plugins/:id/reload", post(plugins::reload_plugin))
         .route("/api/projects", post(save_project))
@@ -385,6 +386,7 @@ pub(crate) fn routes(app: App) -> Router {
         .route("/api/sessions/import", post(history::import))
         .route("/api/sessions/:id", get(session).delete(delete_session))
         .route("/api/sessions/:id/branch", post(branch_session))
+        .route("/api/sessions/:id/read", post(set_session_read))
         .route(
             "/api/sessions/:id/memory-proposals",
             get(memory_extract::list).post(memory_extract::extract),
@@ -513,6 +515,22 @@ pub(crate) fn routes(app: App) -> Router {
         .route(
             "/api/observability/traces/:id/export",
             post(otel::export_otlp_api),
+        )
+        .route("/api/projects/:id/repo-map", get(repo_map::project_api))
+        .route("/api/sessions/:id/repo-map", get(repo_map::session_api))
+        .route("/api/sessions/:id/verify", post(verify::session_verify_api))
+        .route("/api/sessions/:id/diff", get(patch::session_diff_api))
+        .route(
+            "/api/sessions/:id/checkpoints/:cid/rollback",
+            post(patch::rollback_api),
+        )
+        .route(
+            "/api/sessions/:id/scorecard",
+            get(harness_scorecard::session_api),
+        )
+        .route(
+            "/api/projects/:id/scorecard",
+            get(harness_scorecard::project_api),
         )
         .route("/api/sessions/:id/plan", get(read_plan).post(save_plan))
         .layer(DefaultBodyLimit::max(10_000_000))

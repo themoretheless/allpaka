@@ -85,6 +85,37 @@ struct StepState {
     failure_loop: progress::FailureLoop,
     goal_continuation_revision: Option<u64>,
     stop_check_done: bool,
+    steps_since_plan_update: usize,
+    turn_edited_files: std::collections::BTreeSet<String>,
+    verify_retries: usize,
+}
+
+fn maybe_plan_reminder(
+    interval: Option<usize>,
+    steps_since_update: &mut usize,
+    plan_updated: bool,
+    plan: &[crate::types::PlanItem],
+) -> Option<String> {
+    if plan_updated {
+        *steps_since_update = 0;
+        return None;
+    }
+    *steps_since_update += 1;
+    let limit = interval.filter(|&n| n > 0)?;
+    if *steps_since_update < limit {
+        return None;
+    }
+    let incomplete = plan
+        .iter()
+        .filter(|p| p.status != crate::types::PlanStatus::Completed)
+        .count();
+    if incomplete == 0 {
+        return None;
+    }
+    *steps_since_update = 0;
+    Some(format!(
+        "<system-reminder>The task plan still has {incomplete} incomplete milestone(s) and has not been updated in the last {limit} tool steps. Review progress and call `set_plan` with current statuses and evidence.</system-reminder>"
+    ))
 }
 
 pub(crate) async fn turn_traced(
@@ -98,6 +129,18 @@ pub(crate) async fn turn_traced(
     validate_settings(&settings, &app)?;
     let mut guardrails = TurnGuardrails::prepare(&app, &s, &mut settings, trace, parent_span)?;
     let ctx = TurnContext::prepare(&app, &s, &settings).await?;
+    {
+        let mut tool_names: Vec<String> = ctx
+            .schemas
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str().map(str::to_owned))
+            .collect();
+        tool_names.sort_unstable();
+        trace.set_turn_context(json!({
+            "instruction_sources": ctx.instruction_sources,
+            "tools": tool_names,
+        }));
+    }
     // Swarm is a different executor: it runs its own wave, merge and optional
     // critic pass, and never touches the single-model step loop below.
     if settings.mode == Mode::Swarm {
@@ -163,9 +206,30 @@ pub(crate) async fn turn_traced(
                 None => continue,
             }
         }
-        let no_progress = turn.run_tools(calls, &mut state.failure_loop).await?;
-        if no_progress && s.lock().unwrap().steering.is_empty() {
+        let plan_updated = calls
+            .iter()
+            .any(|c| c["function"]["name"].as_str() == Some("set_plan"));
+        let batch = turn.run_tools(calls, &mut state.failure_loop).await?;
+        for edited in batch.edited_files {
+            state.turn_edited_files.insert(edited);
+        }
+        if let Some(warn) = batch.thrash_warning {
+            turn.push_message(Message::text("user", warn));
+        }
+        if batch.no_progress && s.lock().unwrap().steering.is_empty() {
             return Ok(TurnOutcome::NoProgress);
+        }
+        let reminder = {
+            let guard = s.lock().unwrap();
+            maybe_plan_reminder(
+                settings.todo_reminder_interval,
+                &mut state.steps_since_plan_update,
+                plan_updated,
+                &guard.plan,
+            )
+        };
+        if let Some(text) = reminder {
+            turn.push_message(Message::text("user", text));
         }
     }
     if settings.mode == Mode::Goal && !plan::reported_ready(&s.lock().unwrap()) {
@@ -197,6 +261,45 @@ impl Turn<'_> {
                 drop(session);
                 persist(app, s);
                 return None;
+            }
+        }
+        if self.settings.auto_verify
+            && ctx.ephemeral.is_none()
+            && ctx.cmd_enabled
+            && matches!(self.settings.mode, Mode::Auto | Mode::Goal)
+            && !state.turn_edited_files.is_empty()
+            && state.verify_retries < 2
+        {
+            let (sid, wd) = {
+                let st = s.lock().unwrap();
+                (st.id.clone(), st.working_dir.clone())
+            };
+            if let Ok(report) = crate::verify::run_verification(
+                app,
+                Some(&sid),
+                &ctx.project,
+                self.settings,
+                wd.as_deref(),
+                "fast",
+                None,
+            )
+            .await
+            {
+                s.lock().unwrap().last_verification = Some(report.clone());
+                persist(app, s);
+                if !report.ok {
+                    state.verify_retries += 1;
+                    let summary = serde_json::to_string_pretty(&report)
+                        .unwrap_or_else(|_| "Verification failed".into());
+                    self.push_message(Message::text(
+                        "user",
+                        format!(
+                            "<verification-failed attempt=\"{}\">\nAuto-verification failed after file edits in this turn. Fix the reported issues before finishing:\n{summary}\n</verification-failed>",
+                            state.verify_retries
+                        ),
+                    ));
+                    return None;
+                }
             }
         }
         if !state.stop_check_done && !ctx.harness_hooks.stop.is_empty() {
@@ -365,4 +468,37 @@ pub(crate) async fn hook_notes(
         }
     }
     notes.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::maybe_plan_reminder;
+    use crate::types::{PlanItem, PlanStatus};
+
+    #[test]
+    fn plan_reminder_fires_after_interval_when_incomplete_and_resets_on_update() {
+        let plan = vec![PlanItem {
+            id: "step-1".into(),
+            title: "Build".into(),
+            status: PlanStatus::InProgress,
+            acceptance: vec![],
+            evidence: vec![],
+        }];
+        let mut steps = 0usize;
+        assert!(maybe_plan_reminder(Some(2), &mut steps, false, &plan).is_none());
+        let msg = maybe_plan_reminder(Some(2), &mut steps, false, &plan);
+        assert!(msg.is_some());
+        assert_eq!(steps, 0);
+        assert!(maybe_plan_reminder(Some(2), &mut steps, false, &plan).is_none());
+        assert!(maybe_plan_reminder(Some(2), &mut steps, true, &plan).is_none());
+        assert_eq!(steps, 0);
+        let done = vec![PlanItem {
+            id: "step-1".into(),
+            title: "Build".into(),
+            status: PlanStatus::Completed,
+            acceptance: vec![],
+            evidence: vec![],
+        }];
+        assert!(maybe_plan_reminder(Some(1), &mut steps, false, &done).is_none());
+    }
 }

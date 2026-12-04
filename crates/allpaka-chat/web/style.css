@@ -2403,4 +2403,7 @@ button svg, summary svg, .attach svg { vertical-align: -2px; }
   border: 1px solid var(--line); border-radius: 8px; background: var(--bg); font-size: 12px;
 }
 .team-dag-row { justify-content: space-between; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; }
+#ptc-subcall-banner { margin: 4px max(24px, calc(50% - 408px)) 0; align-self: flex-start; font-size: 11px; border-color: var(--accent); }
+.unread-dot { color: var(--accent); font-weight: 700; }
+#session-read-btn.active { border-color: var(--accent); color: var(--accent); }
 

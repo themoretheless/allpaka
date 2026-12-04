@@ -303,6 +303,139 @@ impl CheckpointManager {
         Ok(())
     }
 
+    /// Compute the net unified diff across all non-reverted checkpoints of `session_id`
+    /// by comparing the earliest captured pre-edit state of each touched file against
+    /// its current bytes on disk.
+    pub(crate) fn session_diff(
+        &self,
+        data: &Path,
+        project: &Project,
+        session_id: &str,
+    ) -> Result<Value> {
+        let dir = session_dir(data, session_id)?;
+        let _guard = self.io_lock.lock().unwrap();
+        let summaries = self.read_index_locked(&dir.join("index.json"))?;
+        let mut earliest: BTreeMap<String, FileSnapshot> = BTreeMap::new();
+        for summary in summaries {
+            if summary.reverted {
+                continue;
+            }
+            let record_path = dir.join(format!("{}.json", summary.id));
+            let Ok(bytes) = storage::read_bounded_bytes(&record_path, 32 * 1024 * 1024) else {
+                continue;
+            };
+            let Ok(record) = serde_json::from_slice::<CheckpointRecord>(&bytes) else {
+                continue;
+            };
+            for snap in record.files {
+                earliest.entry(snap.path.clone()).or_insert(snap);
+            }
+        }
+        let mut files_out = Vec::new();
+        let mut total_added = 0usize;
+        let mut total_removed = 0usize;
+        for (display, baseline) in earliest {
+            let root = project
+                .roots
+                .iter()
+                .find(|r| r.alias == baseline.root_alias)
+                .or_else(|| (project.roots.len() == 1).then(|| &project.roots[0]));
+            let Some(root) = root else {
+                continue;
+            };
+            let Ok(target) = tools::resolve(&root.path, &baseline.rel_path, false) else {
+                continue;
+            };
+            let before_text = if baseline.existed {
+                baseline
+                    .content_b64
+                    .as_deref()
+                    .and_then(|b| storage::base64_decode(b).ok())
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let after_text = if target.is_file() {
+                tools::read_text(&target, MAX_SNAPSHOT_BYTES as usize).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let exists_now = target.exists();
+            if baseline.existed == exists_now && before_text == after_text {
+                continue;
+            }
+            let status = if !baseline.existed && exists_now {
+                "added"
+            } else if baseline.existed && !exists_now {
+                "deleted"
+            } else {
+                "modified"
+            };
+            let diff = tools::unified_diff(&display, &before_text, &after_text);
+            let mut added = 0usize;
+            let mut removed = 0usize;
+            for line in diff.lines() {
+                if line.starts_with('+') && !line.starts_with("+++") {
+                    added += 1;
+                } else if line.starts_with('-') && !line.starts_with("---") {
+                    removed += 1;
+                }
+            }
+            total_added += added;
+            total_removed += removed;
+            files_out.push(json!({
+                "path": display,
+                "status": status,
+                "added": added,
+                "removed": removed,
+                "diff": diff,
+            }));
+        }
+        Ok(json!({
+            "session_id": session_id,
+            "total_files": files_out.len(),
+            "total_added": total_added,
+            "total_removed": total_removed,
+            "files": files_out,
+        }))
+    }
+
+    /// Rewind all non-reverted checkpoints from the latest back through `checkpoint_id`
+    /// (inclusive) in reverse chronological order.
+    pub(crate) fn rollback_to(
+        &self,
+        data: &Path,
+        project: &Project,
+        session_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<Value> {
+        if !storage::valid_id(checkpoint_id) {
+            bail!("Invalid checkpoint ID");
+        }
+        let summaries = self.list(data, session_id)?;
+        let pos = summaries
+            .iter()
+            .position(|s| s.id == checkpoint_id)
+            .with_context(|| format!("Checkpoint `{checkpoint_id}` not found"))?;
+        let targets: Vec<String> = summaries[pos..]
+            .iter()
+            .rev()
+            .filter(|s| !s.reverted)
+            .map(|s| s.id.clone())
+            .collect();
+        let mut rolled_back = Vec::new();
+        for cid in targets {
+            let res = self.undo(data, project, session_id, &cid)?;
+            rolled_back.push(res);
+        }
+        Ok(json!({
+            "rolled_back_to": checkpoint_id,
+            "count": rolled_back.len(),
+            "steps": rolled_back,
+        }))
+    }
+
     fn read_index_locked(&self, index_path: &Path) -> Result<Vec<CheckpointSummary>> {
         if !index_path.is_file() {
             return Ok(Vec::new());
@@ -310,6 +443,21 @@ impl CheckpointManager {
         let bytes = storage::read_bounded_bytes(index_path, 4 * 1024 * 1024)?;
         Ok(serde_json::from_slice(&bytes)?)
     }
+}
+
+pub(crate) fn session_diff_schema() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "session_diff",
+            "description": "Compute the net unified diff across all files edited in this session relative to pre-session checkpoint baselines.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }
+    })
 }
 
 pub(crate) fn glob_files_schema() -> Value {
@@ -1411,6 +1559,52 @@ pub(crate) async fn undo_api(
     .await
 }
 
+pub(crate) async fn session_diff_api(
+    State(app): State<App>,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Value> {
+    let shared = get_session(&app, &id)?;
+    let (_, _, project) = project_for_session(&app, &shared)?;
+    crate::blocking(move || {
+        app.ext
+            .checkpoints
+            .session_diff(&app.data, &project, &id)
+            .map(Json)
+    })
+    .await
+    .map_err(bad_request)
+}
+
+pub(crate) async fn rollback_api(
+    State(app): State<App>,
+    AxumPath((id, cid)): AxumPath<(String, String)>,
+) -> ApiResult<Value> {
+    if !storage::valid_id(&cid) {
+        return Err(bad_request("Invalid checkpoint ID"));
+    }
+    let shared = get_session(&app, &id)?;
+    let (_, settings, project) = project_for_session(&app, &shared)?;
+    if !settings.allow_writes {
+        return Err(bad_request("Writes are disabled in this conversation"));
+    }
+    let res = crate::blocking(move || {
+        app.ext
+            .checkpoints
+            .rollback_to(&app.data, &project, &id, &cid)
+    })
+    .await;
+    match res {
+        Ok(val) => Ok(Json(val)),
+        Err(e) => {
+            if e.to_string().contains("not found") {
+                Err(not_found(e))
+            } else {
+                Err(bad_request(e))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1559,6 +1753,90 @@ mod tests {
             std::fs::read_to_string(repo.join("hello.txt")).unwrap(),
             "line1\nlineTwo\nline3\n"
         );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn session_diff_and_rollback_to_multi_checkpoint() {
+        let base = temp_dir("diff-rollback");
+        let repo = base.join("repo");
+        let data = base.join("data");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        std::fs::write(repo.join("b.txt"), "beta\n").unwrap();
+
+        let proj = project_at(&repo);
+        let mgr = CheckpointManager::default();
+        let c1 = mgr
+            .capture_before_edit(
+                &data,
+                "sess-rb",
+                "write_file",
+                "edit a",
+                &[(
+                    "a.txt".into(),
+                    "workspace".into(),
+                    "a.txt".into(),
+                    repo.join("a.txt"),
+                )],
+            )
+            .unwrap();
+        std::fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
+
+        let c2 = mgr
+            .capture_before_edit(
+                &data,
+                "sess-rb",
+                "edit_file",
+                "edit a2 + b",
+                &[
+                    (
+                        "a.txt".into(),
+                        "workspace".into(),
+                        "a.txt".into(),
+                        repo.join("a.txt"),
+                    ),
+                    (
+                        "b.txt".into(),
+                        "workspace".into(),
+                        "b.txt".into(),
+                        repo.join("b.txt"),
+                    ),
+                ],
+            )
+            .unwrap();
+        std::fs::write(repo.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(repo.join("b.txt"), "BETA\n").unwrap();
+
+        let diff = mgr.session_diff(&data, &proj, "sess-rb").unwrap();
+        assert_eq!(diff["total_files"], 2);
+        assert!(diff["total_added"].as_u64().unwrap() >= 2);
+
+        // Rollback to c2: reverts only c2 (restores a.txt -> one/two, b.txt -> beta)
+        let rb2 = mgr.rollback_to(&data, &proj, "sess-rb", &c2).unwrap();
+        assert_eq!(rb2["count"], 1);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+            "one\ntwo\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("b.txt")).unwrap(),
+            "beta\n"
+        );
+
+        // Rollback to c1: reverts c1 (restores a.txt -> one)
+        let rb1 = mgr.rollback_to(&data, &proj, "sess-rb", &c1).unwrap();
+        assert_eq!(rb1["count"], 1);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+            "one\n"
+        );
+        assert_eq!(
+            mgr.session_diff(&data, &proj, "sess-rb").unwrap()["total_files"],
+            0
+        );
+
         let _ = std::fs::remove_dir_all(base);
     }
 }

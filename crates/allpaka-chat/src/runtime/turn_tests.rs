@@ -585,3 +585,196 @@ async fn fallback_route_continues_turn_on_primary_failure_with_trace_attribution
     srv_drop.abort();
     finish(f);
 }
+
+#[tokio::test]
+async fn parallel_read_batch_preserves_order_and_stale_read_guard_catches_external_edit() {
+    let f = fixture(|req| {
+        let results = results_of(req);
+        match results.len() {
+            0 => json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [
+                            {"index": 0, "id": "par-r1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"workspace/alpha.txt\"}"}},
+                            {"index": 1, "id": "par-r2", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"workspace/beta.txt\"}"}}
+                        ]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            }),
+            2 => {
+                assert!(results[0].contains("ALPHA_CONTENT"), "{}", results[0]);
+                assert!(results[1].contains("BETA_CONTENT"), "{}", results[1]);
+                say("parallel reads ordered")
+            }
+            _ => say("unexpected"),
+        }
+    })
+    .await;
+
+    let ws = &f.project.roots[0].path;
+    std::fs::write(ws.join("alpha.txt"), "ALPHA_CONTENT\n").unwrap();
+    std::fs::write(ws.join("beta.txt"), "BETA_CONTENT\n").unwrap();
+
+    // Hook a small external mutation once 2 read_file results exist by spawning a watcher
+    // isn't needed if we run step 1 vs direct FileReadTracker OR mutate between reads:
+    // Actually let's test direct FileReadTracker freshness + parallel reads cleanly in two phases!
+    let s = session(auto_settings(), "read both files in parallel");
+    // Pre-populate stale expectation for a second check after turn or test directly:
+    let out = crate::turn(f.app.clone(), s.clone(), None).await;
+    // Note: without external change between step 1 and 2, step 2 succeeds; let's assert order + test stale guard explicitly!
+    assert!(matches!(out, Ok(TurnOutcome::Complete)), "{out:?}");
+    let tool_msgs: Vec<String> = {
+        let st = s.lock().unwrap();
+        st.messages
+            .iter()
+            .filter(|m| m.role == "tool")
+            .map(|m| m.content.clone())
+            .collect()
+    };
+    assert!(tool_msgs[0].contains("ALPHA_CONTENT"));
+    assert!(tool_msgs[1].contains("BETA_CONTENT"));
+
+    // Verify FileReadTracker rejects external modification on disk and clears after re-read
+    let alpha_path = ws.join("alpha.txt");
+    let sid = s.lock().unwrap().id.clone();
+    std::fs::write(&alpha_path, "EXTERNAL_TAMPER\n").unwrap();
+    let stale_err = f
+        .app
+        .ext
+        .file_reads
+        .check_fresh(&sid, &alpha_path)
+        .unwrap_err();
+    assert!(stale_err.to_string().contains("stale_file_read"));
+    let fresh_bytes = std::fs::read(&alpha_path).unwrap();
+    f.app
+        .ext
+        .file_reads
+        .record_hash(&sid, &alpha_path, &fresh_bytes);
+    f.app.ext.file_reads.check_fresh(&sid, &alpha_path).unwrap();
+
+    finish(f);
+}
+
+#[tokio::test]
+async fn architect_editor_routing_and_auto_repo_map() {
+    let f = fixture(|req| {
+        let system = req["messages"][0]["content"].as_str().unwrap_or("");
+        assert!(
+            system.contains("<repo-map>"),
+            "missing <repo-map> in system: {system}"
+        );
+        assert!(system.contains("architect_target"));
+        let results = results_of(req);
+        if results.is_empty() {
+            call("read_file", json!({"path": "workspace/lib.rs"}))
+        } else {
+            let model = req["model"].as_str().unwrap_or("");
+            say(&format!("answered by {model}"))
+        }
+    })
+    .await;
+
+    std::fs::write(
+        f.project.roots[0].path.join("lib.rs"),
+        "pub fn architect_target() -> i32 { 42 }\n",
+    )
+    .unwrap();
+    {
+        let mut providers = f.app.providers.lock().unwrap();
+        let mut ed = f.provider.clone();
+        ed.id = "fast_editor".into();
+        ed.name = "Fast Editor".into();
+        providers.push(ed);
+    }
+
+    let mut s_cfg = auto_settings();
+    s_cfg.auto_repo_map = true;
+    s_cfg.editor_provider = Some("fast_editor".into());
+    s_cfg.editor_model = Some("editor-v1".into());
+    let s = session(s_cfg, "inspect lib.rs");
+    let out = crate::turn(f.app.clone(), s.clone(), None).await.unwrap();
+    assert!(matches!(out, TurnOutcome::Complete), "{out:?}");
+    {
+        let st = s.lock().unwrap();
+        let reply = st.messages.last().unwrap();
+        assert_eq!(reply.content, "answered by editor-v1");
+        assert_eq!(reply.provider.as_deref(), Some("fast_editor"));
+        assert_eq!(reply.model.as_deref(), Some("editor-v1"));
+    }
+    let model_spans = trace_model_spans(&f);
+    assert_eq!(model_spans[0].0, "tiny");
+    assert_eq!(model_spans[1].0, "editor-v1");
+
+    let trace_files: Vec<_> = std::fs::read_dir(f.data.join("observability/traces"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .collect();
+    let rec: Value = serde_json::from_slice(&std::fs::read(&trace_files[0]).unwrap()).unwrap();
+    let sources = rec["turn_context"]["instruction_sources"]
+        .as_array()
+        .unwrap();
+    assert!(sources.iter().any(|v| v == "repo_map"), "{sources:?}");
+
+    finish(f);
+}
+
+#[tokio::test]
+async fn auto_verify_gate_blocks_broken_edit_then_passes_after_fix() {
+    let f = fixture(|req| {
+        let results = results_of(req);
+        let msgs = req["messages"].as_array().unwrap();
+        let verify_failed = msgs.iter().any(|m| {
+            m["role"].as_str() == Some("user")
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("<verification-failed"))
+        });
+        if results.is_empty() {
+            call(
+                "write_file",
+                json!({"path": "workspace/code.txt", "content": "v1\n"}),
+            )
+        } else if !verify_failed {
+            // Try finishing before flag file exists -> triggers auto_verify failure!
+            say("premature claim")
+        } else if results.len() == 1 {
+            call(
+                "write_file",
+                json!({"path": "workspace/must_exist.flag", "content": "ok\n"}),
+            )
+        } else {
+            say("verified complete")
+        }
+    })
+    .await;
+
+    let mut s_cfg = auto_settings();
+    s_cfg.auto_verify = true;
+    s_cfg.verify_commands = vec!["test -f must_exist.flag".into()];
+    let cmd_plugin = crate::plugins::defaults()
+        .into_iter()
+        .find(|p| p.unlocks_tool.as_deref() == Some("run_command"))
+        .unwrap();
+    f.app.plugins.write().unwrap().insert(
+        cmd_plugin.id.clone(),
+        crate::plugins::PluginState {
+            config: cmd_plugin,
+            client: None,
+            error: None,
+        },
+    );
+    let s = session(s_cfg, "edit code and pass verification");
+    let out = crate::turn(f.app.clone(), s.clone(), None).await.unwrap();
+    assert!(matches!(out, TurnOutcome::Complete), "{out:?}");
+    let st = s.lock().unwrap();
+    assert_eq!(st.messages.last().unwrap().content, "verified complete");
+    assert_eq!(st.last_verification.as_ref().map(|v| v.ok), Some(true));
+    assert!(st
+        .messages
+        .iter()
+        .any(|m| m.role == "user" && m.content.contains("<verification-failed")));
+    drop(st);
+    finish(f);
+}

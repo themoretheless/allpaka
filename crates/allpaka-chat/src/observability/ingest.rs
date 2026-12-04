@@ -266,6 +266,7 @@ impl Store {
             started_ms: request.started_ms,
             status: spans[0].status.clone(),
             recovered_ms: None,
+            turn_context: None,
             spans,
         };
         let path = self.root.join(format!("{id}.json"));

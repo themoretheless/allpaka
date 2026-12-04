@@ -70,6 +70,13 @@ impl Trace {
             finished: false,
         }
     }
+    pub(crate) fn set_turn_context(&self, turn_context: Value) {
+        {
+            let mut record = self.record.lock().unwrap();
+            record.turn_context = valid_turn_context(&turn_context);
+        }
+        self.flush();
+    }
     pub(super) fn persist(&self) -> Result<()> {
         let _writer = self.writer.lock().unwrap();
         let record = self.record.lock().unwrap().clone();

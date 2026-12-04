@@ -450,6 +450,92 @@ pub(crate) async fn reload_plugin(
     .await
 }
 
+pub(crate) async fn test_plugin(
+    State(app): State<App>,
+    Json(mut input): Json<PluginInput>,
+) -> ApiResult<Value> {
+    if input.id.trim().is_empty() {
+        input.id = "probe".into();
+    }
+    let kind = match input.kind.as_deref() {
+        Some("skill") => PluginKind::Skill,
+        Some("mcp_stdio") => PluginKind::McpStdio,
+        _ => PluginKind::Mcp,
+    };
+    let config = PluginConfig {
+        id: input.id.trim().to_string(),
+        name: input.name.trim().to_string(),
+        kind: kind.clone(),
+        url: input.url.trim().to_string(),
+        command: input.command.map(|c| c.trim().to_string()),
+        args: input.args,
+        env: input.env,
+        enabled: true,
+        instructions: input.instructions,
+        unlocks_tool: input.unlocks_tool,
+    };
+    validate(&config).map_err(crate::bad_request)?;
+    if kind == PluginKind::Skill {
+        return Ok(Json(json!({
+            "ok": true,
+            "kind": kind,
+            "tools": 0,
+            "resources": 0,
+            "resource_templates": 0,
+            "tool_names": [],
+            "error": null,
+        })));
+    }
+    let timeout = std::time::Duration::from_secs(10);
+    let res = tokio::time::timeout(timeout, async {
+        match kind {
+            PluginKind::Mcp => mcp::Client::connect(&app.client, &config.url).await,
+            PluginKind::McpStdio => {
+                let cmd = config.command.as_deref().unwrap_or("");
+                mcp::Client::connect_stdio(cmd, &config.args, &config.env, &app.workspace).await
+            }
+            PluginKind::Skill => unreachable!(),
+        }
+    })
+    .await;
+    match res {
+        Ok(Ok(client)) => {
+            let tool_names: Vec<String> = client
+                .tools
+                .iter()
+                .filter_map(|t| t["name"].as_str().map(str::to_owned))
+                .collect();
+            Ok(Json(json!({
+                "ok": true,
+                "kind": kind,
+                "tools": client.tools.len(),
+                "resources": client.resources.len(),
+                "resource_templates": client.resource_templates.len(),
+                "tool_names": tool_names,
+                "error": null,
+            })))
+        }
+        Ok(Err(err)) => Ok(Json(json!({
+            "ok": false,
+            "kind": kind,
+            "tools": 0,
+            "resources": 0,
+            "resource_templates": 0,
+            "tool_names": [],
+            "error": format!("{err:#}"),
+        }))),
+        Err(_) => Ok(Json(json!({
+            "ok": false,
+            "kind": kind,
+            "tools": 0,
+            "resources": 0,
+            "resource_templates": 0,
+            "tool_names": [],
+            "error": "Connection test timed out after 10s",
+        }))),
+    }
+}
+
 pub(crate) fn manager_schema() -> Value {
     json!({
         "type": "function",
@@ -543,5 +629,61 @@ pub(crate) fn execute_manager(app: &App, args: &Value) -> Result<Value> {
             }
         }
         other => bail!("Unsupported plugin_manager action `{other}`"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{Project, Root};
+
+    #[tokio::test]
+    async fn test_plugin_probes_stdio_mcp_without_persisting_state() {
+        let root =
+            std::env::temp_dir().join(format!("allpaka-plugin-test-{}", crate::storage::now_ms()));
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let app = crate::ext::test_app(
+            &root.join("data"),
+            &ws,
+            vec![Project {
+                id: "default".into(),
+                name: "default".into(),
+                roots: vec![Root {
+                    alias: "workspace".into(),
+                    path: ws.canonicalize().unwrap(),
+                    writable: false,
+                    repository: false,
+                    ssh: None,
+                }],
+                instructions: String::new(),
+            }],
+        );
+        let server_py = "import sys, json\nfor line in sys.stdin:\n req=json.loads(line)\n if 'id' not in req: continue\n m=req.get('method')\n res={'protocolVersion':'2024-11-05','capabilities':{}} if m=='initialize' else ({'tools':[{'name':'ping_tool','description':'Ping'}]} if m=='tools/list' else {})\n sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':res})+'\\n')\n sys.stdout.flush()\n";
+        let server_path = ws.join("mock_mcp.py");
+        std::fs::write(&server_path, server_py).unwrap();
+        let res = test_plugin(
+            State(app.clone()),
+            Json(PluginInput {
+                id: "probe".into(),
+                name: "Probe".into(),
+                kind: Some("mcp_stdio".into()),
+                url: String::new(),
+                command: Some("python3".into()),
+                args: vec!["-u".into(), server_path.to_string_lossy().into_owned()],
+                env: std::collections::BTreeMap::new(),
+                enabled: true,
+                instructions: None,
+                unlocks_tool: None,
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["tools"], 1);
+        assert_eq!(res["tool_names"], json!(["ping_tool"]));
+        assert!(app.plugins.read().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

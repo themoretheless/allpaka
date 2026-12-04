@@ -178,6 +178,7 @@ impl Store {
                 started_ms: now(),
                 status: "running".into(),
                 recovered_ms: None,
+                turn_context: None,
                 spans: vec![],
             })),
             writer: Arc::new(Mutex::new(())),
@@ -526,5 +527,63 @@ impl Store {
         Ok(
             json!({"status":query.status,"conversations":conversations,"conversation_count":conversation_count,"conversation_offset":conversation_offset,"conversation_limit":conversation_limit,"conversation_has_more":conversation_offset+conversations.len()<conversation_count,"conversations_truncated":conversation_offset>0||conversation_count>conversations.len(),"conversation_order":"last_started_ms_desc_project_session_asc","first_text":first_text,"guardrails":guardrails.receipt(),"models":models,"cache_creation_input_tokens":cache_write,"cache_read_input_tokens":cache_read,"cache_creation_unknown_calls":cache_write_unknown,"cache_read_unknown_calls":cache_read_unknown,"trace_count":traces,"trace_statuses":statuses,"model_calls":model_calls,"external_model_calls":external_model_calls,"input_tokens":input,"output_tokens":output,"input_tokens_unknown_calls":input_unknown,"output_tokens_unknown_calls":output_unknown,"reported_cost_by_currency":currencies,"cost_unknown_calls":cost_unknown,"cost_currency_unknown_calls":currency_unknown,"reported_cost_examples":cost_examples,"cost_examples_limit":100,"scope":"model_spans","price_estimates":false,"unknown_currency_costs_summed":false,"since_ms":query.since_ms,"until_ms":query.until_ms}),
         )
+    }
+
+    pub(crate) fn scorecard_span_stats(
+        &self,
+        session_id: Option<&str>,
+        project_id: Option<&str>,
+    ) -> Result<Value> {
+        let query = Search {
+            status: None,
+            since_ms: None,
+            until_ms: None,
+            guardrail: None,
+            guardrail_policy_sha256: None,
+            removed: Some(false),
+            session_id: session_id.map(str::to_owned),
+            project_id: project_id.map(str::to_owned),
+            offset: None,
+            limit: None,
+        };
+        let records = self.scan(&query)?;
+        let mut tool_spans_total = 0usize;
+        let mut tool_spans_failed = 0usize;
+        let mut models: std::collections::BTreeMap<(String, String), (usize, usize)> =
+            std::collections::BTreeMap::new();
+        for rec in &records {
+            for sp in &rec.spans {
+                if sp.kind == "tool" {
+                    tool_spans_total += 1;
+                    if sp.status != "completed" {
+                        tool_spans_failed += 1;
+                    }
+                } else if sp.kind == "model" {
+                    let pid = sp.provider_id.clone().unwrap_or_default();
+                    let entry = models.entry((pid, sp.name.clone())).or_default();
+                    entry.0 += 1;
+                    if sp.status != "completed" {
+                        entry.1 += 1;
+                    }
+                }
+            }
+        }
+        let breakdown: Vec<Value> = models
+            .into_iter()
+            .map(|((provider_id, model), (calls, failed))| {
+                json!({
+                    "provider_id": provider_id,
+                    "model": model,
+                    "calls": calls,
+                    "failed": failed,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "trace_count": records.len(),
+            "tool_spans_total": tool_spans_total,
+            "tool_spans_failed": tool_spans_failed,
+            "model_breakdown": breakdown,
+        }))
     }
 }

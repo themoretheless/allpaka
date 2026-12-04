@@ -102,7 +102,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "run_command",
         description: "Run a shell command in the project root directory. Returns stdout, stderr and exit code. Timeout 30s by default (max 120s). Output truncated at 128 KiB.",
-        properties: || json!({"command":{"type":"string"},"timeout":{"type":"integer","minimum":1,"maximum":120}}),
+        properties: || json!({"command":{"type":"string"},"timeout":{"type":"integer","minimum":1,"maximum":120},"sandbox_permissions":{"type":"string","enum":["read_only","workspace_write","unsandboxed"]}}),
         required: &["command"],
         offer: Offer::Commands,
         kind: Kind::Runtime,
@@ -292,6 +292,50 @@ fn read_file(call: &ToolCall<'_>) -> Result<Value> {
         json!({"content":selected,"start_line":start,"end_line":end.min(lines.len()),"total_lines":lines.len()}),
     )
 }
+fn find_unique_trimmed_line_match(haystack: &str, needle: &str) -> Option<(usize, usize)> {
+    let needle_lines: Vec<&str> = needle
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).trim())
+        .collect();
+    if needle_lines.is_empty() || !needle_lines.iter().any(|l| !l.is_empty()) {
+        return None;
+    }
+    let mut h_lines: Vec<(usize, usize, usize, &str)> = Vec::new();
+    let mut offset = 0usize;
+    for chunk in haystack.split_inclusive('\n') {
+        let end_with_nl = offset + chunk.len();
+        let line_no_nl = chunk
+            .strip_suffix('\n')
+            .unwrap_or(chunk)
+            .strip_suffix('\r')
+            .unwrap_or_else(|| chunk.strip_suffix('\n').unwrap_or(chunk));
+        let end_without_nl = offset + line_no_nl.len();
+        h_lines.push((offset, end_without_nl, end_with_nl, line_no_nl));
+        offset = end_with_nl;
+    }
+    if h_lines.len() < needle_lines.len() {
+        return None;
+    }
+    let needle_ends_nl = needle.ends_with('\n');
+    let mut found: Vec<(usize, usize)> = Vec::new();
+    for win_start in 0..=h_lines.len() - needle_lines.len() {
+        let matches = h_lines[win_start..win_start + needle_lines.len()]
+            .iter()
+            .zip(needle_lines.iter())
+            .all(|((_, _, _, h), n)| h.trim() == *n);
+        if matches {
+            let span_start = h_lines[win_start].0;
+            let last = h_lines[win_start + needle_lines.len() - 1];
+            let span_end = if needle_ends_nl { last.2 } else { last.1 };
+            found.push((span_start, span_end));
+            if found.len() > 1 {
+                return None;
+            }
+        }
+    }
+    found.into_iter().next()
+}
+
 fn edit_file(call: &ToolCall<'_>) -> Result<Value> {
     let ToolCall {
         root,
@@ -311,20 +355,37 @@ fn edit_file(call: &ToolCall<'_>) -> Result<Value> {
     let before = read_text(&path, 131072)?;
     let old = args["old_text"].as_str().context("old_text is required")?;
     let new = args["new_text"].as_str().context("new_text is required")?;
-    if old.is_empty() || before.matches(old).count() != 1 {
+    if old.is_empty() {
         bail!("old_text must match exactly once; read the current file and include more context");
     }
-    let after = before.replacen(old, new, 1);
+    let (after, fuzzy_match) = if before.matches(old).count() == 1 {
+        (before.replacen(old, new, 1), false)
+    } else if before.matches(old).count() == 0 {
+        let (start, end) = find_unique_trimmed_line_match(&before, old).context(
+            "old_text must match exactly once; read the current file and include more context",
+        )?;
+        let mut updated = String::with_capacity(before.len() + new.len());
+        updated.push_str(&before[..start]);
+        updated.push_str(new);
+        updated.push_str(&before[end..]);
+        (updated, true)
+    } else {
+        bail!("old_text must match exactly once; read the current file and include more context");
+    };
     if after.len() > 131072 {
         bail!("Write exceeds 128 KiB");
     }
     write_verified(&path, &after)?;
-    Ok(json!({
+    let mut out = json!({
         "written": name,
         "bytes": after.len(),
         "diff": unified_diff(name, &before, &after),
         CHECKPOINT_KEY: checkpoint(&path, Some(&before), &after),
-    }))
+    });
+    if fuzzy_match {
+        out["fuzzy_match"] = json!(true);
+    }
+    Ok(out)
 }
 
 /// Result field that carries a write's undo record from the tool to the turn,
@@ -569,6 +630,17 @@ mod tests {
             team_mode: false,
             budget: Default::default(),
             fallbacks: Vec::new(),
+            mcp_on_demand: false,
+            allow_cross_session_messaging: false,
+            todo_reminder_interval: None,
+            subagent_provider: None,
+            subagent_model: None,
+            auto_repo_map: false,
+            auto_verify: false,
+            verify_commands: Vec::new(),
+            micro_compact: false,
+            editor_provider: None,
+            editor_model: None,
         };
         assert_eq!(schemas(&s, false).len(), 5);
         assert!(execute(
@@ -950,6 +1022,58 @@ two
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_file_supports_unique_whitespace_tolerant_match_and_rejects_ambiguous() {
+        let dir = std::env::temp_dir().join(format!(
+            "allpaka-fuzzy-edit-{}",
+            crate::evaluation::new_id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let path = dir.join("sample.rs");
+        fs::write(&path, "fn main() {\n    let x = 1;\n    let y = 2;\n}\n").unwrap();
+
+        let mut s: Settings = serde_json::from_value(json!({
+            "provider": "test",
+            "model": "test",
+            "project_id": "default",
+            "mode": "auto",
+            "allow_writes": true
+        }))
+        .unwrap();
+        s.allow_writes = true;
+
+        // Indentation differs (8 spaces instead of 4), but matches uniquely line-trimmed
+        let res = execute_scoped(
+            &dir,
+            &s,
+            "edit_file",
+            &json!({
+                "path": "sample.rs",
+                "old_text": "        let x = 1;\n        let y = 2;",
+                "new_text": "    let x = 10;\n    let y = 20;"
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(res["fuzzy_match"], json!(true));
+        let updated = fs::read_to_string(&path).unwrap();
+        assert!(updated.contains("let x = 10;\n    let y = 20;"));
+
+        // Duplicate line block must be rejected rather than guessing
+        fs::write(&path, "  foo();\n  foo();\n").unwrap();
+        assert!(execute_scoped(
+            &dir,
+            &s,
+            "edit_file",
+            &json!({ "path": "sample.rs", "old_text": "foo();", "new_text": "bar();" }),
+            None,
+        )
+        .is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

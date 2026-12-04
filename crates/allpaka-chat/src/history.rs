@@ -79,6 +79,7 @@ pub async fn list(State(app): State<App>, Query(search): Query<Search>) -> ApiRe
                 "provider": s.settings.provider,
                 "project_id": s.settings.project_id,
                 "folder": s.folder,
+                "unread": s.unread,
                 "bookmarks":s.bookmarks.len(),
                 "match_preview": matched.map(|m| m.content.chars().take(160).collect::<String>()).or_else(||if query.is_empty(){None}else{bookmark_match.map(|b|b.label.clone())})
             }));

@@ -2625,12 +2625,36 @@ class Studio:
         tid = self._id(terminal_id)
         return self._delete(f"sessions/{sid}/terminals/{tid}")
 
+    def mark_session_read(self, session_id, unread=False):
+        """Mark a session as read (`unread=False`) or unread (`unread=True`)."""
+        sid = self._id(session_id)
+        return self.request(f"sessions/{sid}/read", {"unread": bool(unread)})
+
+    def test_plugin(self, kind, name, url=None, command=None, args=None, env=None, headers=None, instructions=None, unlocks_tool=None):
+        """Probe an MCP/skill connector via POST /api/plugins/test without saving state."""
+        body = {"kind": kind, "name": name}
+        if url is not None:
+            body["url"] = url
+        if command is not None:
+            body["command"] = command
+        if args is not None:
+            body["args"] = list(args)
+        if env is not None:
+            body["env"] = dict(env)
+        if headers is not None:
+            body["headers"] = dict(headers)
+        if instructions is not None:
+            body["instructions"] = instructions
+        if unlocks_tool is not None:
+            body["unlocks_tool"] = unlocks_tool
+        return self.request("plugins/test", body)
+
     def list_worktrees(self, session_id):
         """List git worktrees visible to the session repository."""
         return self.request(f"sessions/{self._id(session_id)}/worktrees")
 
     def worktree_action(self, session_id, action, slug=None, branch=None, base_ref=None, attach_project=False):
-        """Create, remove, or list git worktrees via POST /sessions/:id/worktree."""
+        """Create, enter, exit, remove, or list git worktrees via POST /sessions/:id/worktree."""
         sid = self._id(session_id)
         body = {"action": action, "attach_project": bool(attach_project)}
         if slug is not None:
@@ -2641,26 +2665,53 @@ class Studio:
             body["base_ref"] = base_ref
         return self.request(f"sessions/{sid}/worktree", body)
 
+    def enter_worktree(self, session_id, slug=None, branch=None, base_ref=None):
+        """Enter an isolated git worktree while saving return project/cwd state."""
+        return self.worktree_action(session_id, "enter", slug=slug, branch=branch, base_ref=base_ref)
+
+    def exit_worktree(self, session_id):
+        """Exit an active session worktree and restore the previous project/cwd."""
+        return self.worktree_action(session_id, "exit")
+
     def get_forge_pr(self, session_id):
         """Inspect GitHub/GitLab PR/MR status for the session repository."""
         return self.request(f"sessions/{self._id(session_id)}/forge-pr")
 
     def forge_pr_action(self, session_id, action, **kwargs):
-        """Run a forge PR action (`status`, `checks`, `create`, `comment`)."""
+        """Run a forge PR action (`status`, `list`, `diff`, `checks`, `create`, `comment`, `merge`)."""
         sid = self._id(session_id)
         body = {"action": action}
         body.update({k: v for k, v in kwargs.items() if v is not None})
         return self.request(f"sessions/{sid}/forge-pr", body)
 
+    def list_forge_prs(self, session_id):
+        """List open pull/merge requests for the session repository."""
+        return self.forge_pr_action(session_id, "list")
+
+    def diff_forge_pr(self, session_id, pr_number=None):
+        """Fetch PR/MR diff text for code review."""
+        return self.forge_pr_action(session_id, "diff", pr_number=pr_number)
+
+    def merge_forge_pr(self, session_id, pr_number=None, method=None):
+        """Merge a pull/merge request via configured forge CLI."""
+        return self.forge_pr_action(session_id, "merge", pr_number=pr_number, method=method)
+
     def list_agents(self, session_id):
         """List spawned subagents in the session."""
         return self.request(f"sessions/{self._id(session_id)}/agents")
 
-    def message_agent(self, session_id, agent_id, message, wake=True):
+    def message_agent(self, session_id, agent_id, message, wake=True, provider=None, model=None, images=None):
         """Send a mailbox message to a spawned subagent."""
         sid = self._id(session_id)
         aid = self._id(agent_id)
-        return self.request(f"sessions/{sid}/agents/{aid}/message", {"message": message, "wake": bool(wake)})
+        body = {"message": message, "wake": bool(wake)}
+        if provider is not None:
+            body["provider"] = provider
+        if model is not None:
+            body["model"] = model
+        if images is not None:
+            body["images"] = list(images)
+        return self.request(f"sessions/{sid}/agents/{aid}/message", body)
 
     def interrupt_agent(self, session_id, agent_id):
         """Interrupt a running spawned subagent."""
@@ -2887,3 +2938,59 @@ class Studio:
         tid = self._id(trace_id)
         body = {} if endpoint is None else {"endpoint": endpoint}
         return self.request(f"observability/traces/{tid}/export", body)
+
+    def get_repo_map(self, project_id="default", path=None, query=None, max_tokens=None, include_private=False):
+        """Build a ranked multi-language structural Repo Map for a project."""
+        pid = self._id(project_id)
+        params = {}
+        if path is not None:
+            params["path"] = path
+        if query is not None:
+            params["query"] = query
+        if max_tokens is not None:
+            params["max_tokens"] = str(int(max_tokens))
+        if include_private:
+            params["include_private"] = "true"
+        qs = ("?" + urllib.parse.urlencode(params)) if params else ""
+        return self.request(f"projects/{pid}/repo-map{qs}")
+
+    def get_session_repo_map(self, session_id, path=None, query=None, max_tokens=None, include_private=False):
+        """Build a ranked multi-language structural Repo Map scoped to a session."""
+        sid = self._id(session_id)
+        params = {}
+        if path is not None:
+            params["path"] = path
+        if query is not None:
+            params["query"] = query
+        if max_tokens is not None:
+            params["max_tokens"] = str(int(max_tokens))
+        if include_private:
+            params["include_private"] = "true"
+        qs = ("?" + urllib.parse.urlencode(params)) if params else ""
+        return self.request(f"sessions/{sid}/repo-map{qs}")
+
+    def verify_session(self, session_id, profile="fast", commands=None):
+        """Run deterministic sandboxed verification (`fast` or `full`) for a session."""
+        sid = self._id(session_id)
+        body = {"profile": profile}
+        if commands is not None:
+            body["commands"] = list(commands)
+        return self.request(f"sessions/{sid}/verify", body)
+
+    def get_session_diff(self, session_id):
+        """Compute net unified diff across all non-reverted checkpoints of a session."""
+        return self.request(f"sessions/{self._id(session_id)}/diff")
+
+    def rollback_to_checkpoint(self, session_id, checkpoint_id):
+        """Revert all non-reverted checkpoints back through `checkpoint_id` (inclusive)."""
+        sid = self._id(session_id)
+        cid = self._id(checkpoint_id)
+        return self.request(f"sessions/{sid}/checkpoints/{cid}/rollback", {})
+
+    def get_session_scorecard(self, session_id):
+        """Return privacy-safe engineering scorecard for a session."""
+        return self.request(f"sessions/{self._id(session_id)}/scorecard")
+
+    def get_project_scorecard(self, project_id="default"):
+        """Return aggregated privacy-safe engineering scorecard for a project."""
+        return self.request(f"projects/{self._id(project_id)}/scorecard")

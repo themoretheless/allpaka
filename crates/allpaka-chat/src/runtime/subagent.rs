@@ -185,6 +185,8 @@ pub(crate) fn tree_schemas() -> Vec<Value> {
                         "fork_context": { "type": "boolean", "description": "Inherit parent conversation history snapshot" },
                         "allow_writes": { "type": "boolean", "description": "Allow file/command mutations bounded by parent permissions" },
                         "max_steps": { "type": "integer", "description": "Maximum reasoning steps (default half of parent)" },
+                        "provider": { "type": "string", "description": "Optional provider override for this subagent" },
+                        "model": { "type": "string", "description": "Optional model override for this subagent" },
                         "external_runtime": { "type": "string", "description": "Optional external CLI runtime adapter name (resolved via ALLPAKA_EXTERNAL_AGENT_<NAME>)" },
                         "wait": { "type": "boolean", "description": "Optionally block up to 15s for fast completion" }
                     },
@@ -466,6 +468,46 @@ impl AgentTreeManager {
 
         // In-process collaborative child session.
         let mut child = parent.settings.clone();
+        let effective_provider = args
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                parent
+                    .settings
+                    .subagent_provider
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+        if let Some(pid) = effective_provider {
+            let known = app.providers.lock().unwrap().iter().any(|p| p.id == pid);
+            if !known {
+                bail!("Unknown subagent provider `{pid}`");
+            }
+            child.provider = pid;
+        }
+        let effective_model = args
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                parent
+                    .settings
+                    .subagent_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+        if let Some(mid) = effective_model {
+            child.model = mid;
+        }
         child.allow_writes &= req_writes;
         if let Some(steps) = args.get("max_steps").and_then(Value::as_u64) {
             child.max_steps = (steps as usize).clamp(1, parent.settings.max_steps.max(1));
@@ -539,13 +581,30 @@ impl AgentTreeManager {
         rows.into_iter().map(|e| e.snapshot()).collect()
     }
 
+    pub(crate) fn list_summary(&self, parent_session_id: &str) -> Value {
+        let agents = self.list(parent_session_id);
+        let occupied_slots = agents
+            .iter()
+            .filter(|a| a["status"].as_str() == Some("running"))
+            .count();
+        let total_count = agents.len();
+        json!({
+            "agents": agents,
+            "occupied_slots": occupied_slots,
+            "concurrency_limit": MAX_ACTIVE_PER_SESSION,
+            "total_count": total_count,
+            "max_total": MAX_TOTAL_PER_SESSION,
+        })
+    }
+
+    /// Send a mailbox message to a subagent and optionally wake it with new overrides/images.
     pub(crate) fn send_message(
         &self,
         app: &App,
         parent_session_id: &str,
         agent_id: &str,
         message: &str,
-        wake: bool,
+        opts: SubagentMessageOptions<'_>,
     ) -> Result<Value> {
         let entry = self
             .agents
@@ -557,6 +616,25 @@ impl AgentTreeManager {
         if entry.parent_session_id != parent_session_id {
             bail!("Agent `{agent_id}` does not belong to this session");
         }
+        if let Some(pid) = opts.provider.map(str::trim).filter(|s| !s.is_empty()) {
+            let known = app.providers.lock().unwrap().iter().any(|p| p.id == pid);
+            if !known {
+                bail!("Unknown subagent provider `{pid}`");
+            }
+        }
+        if let Some(child_shared) = &entry.session {
+            let target_provider = {
+                let s = child_shared.lock().unwrap();
+                opts.provider
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&s.settings.provider)
+                    .to_owned()
+            };
+            crate::context::validate_images(&opts.images, &target_provider)?;
+        } else if !opts.images.is_empty() {
+            bail!("Image attachments are only supported for in-process subagents");
+        }
         entry
             .mailbox
             .lock()
@@ -566,7 +644,7 @@ impl AgentTreeManager {
                 message: message.to_owned(),
                 sent_at_ms: storage::now_ms(),
             });
-        if wake {
+        if opts.wake {
             let mut st = entry.status.lock().unwrap();
             if *st == AgentRunStatus::Completed {
                 if let Some(child_shared) = &entry.session {
@@ -579,11 +657,18 @@ impl AgentTreeManager {
                         .map(|m| m.message.as_str())
                         .collect::<Vec<_>>()
                         .join("\n\n");
-                    child_shared
-                        .lock()
-                        .unwrap()
-                        .messages
-                        .push(Message::text("user", &body));
+                    {
+                        let mut cs = child_shared.lock().unwrap();
+                        if let Some(pid) = opts.provider.map(str::trim).filter(|s| !s.is_empty()) {
+                            cs.settings.provider = pid.to_owned();
+                        }
+                        if let Some(mid) = opts.model.map(str::trim).filter(|s| !s.is_empty()) {
+                            cs.settings.model = mid.to_owned();
+                        }
+                        let mut msg = Message::text("user", &body);
+                        msg.images = opts.images;
+                        cs.messages.push(msg);
+                    }
                     let handle =
                         spawn_inprocess_turn(app.clone(), entry.clone(), child_shared.clone());
                     *entry.handle.lock().unwrap() = Some(handle);
@@ -724,10 +809,20 @@ pub(crate) async fn list_api(
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Value> {
     let _ = get_session(&app, &id)?;
-    Ok(Json(json!({
-        "session_id": id,
-        "agents": app.ext.agents.list(&id),
-    })))
+    let mut summary = app.ext.agents.list_summary(&id);
+    if let Some(obj) = summary.as_object_mut() {
+        obj.insert("session_id".into(), json!(id));
+    }
+    Ok(Json(summary))
+}
+
+/// Optional delivery overrides when messaging/waking a subagent.
+#[derive(Default)]
+pub(crate) struct SubagentMessageOptions<'a> {
+    pub wake: bool,
+    pub provider: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub images: Vec<crate::context::Image>,
 }
 
 #[derive(Deserialize)]
@@ -735,6 +830,12 @@ pub(crate) struct SendAgentMessageBody {
     message: String,
     #[serde(default)]
     wake: Option<bool>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    images: Vec<crate::context::Image>,
 }
 
 pub(crate) async fn message_api(
@@ -745,7 +846,18 @@ pub(crate) async fn message_api(
     let _ = get_session(&app, &id)?;
     app.ext
         .agents
-        .send_message(&app, &id, &aid, &body.message, body.wake.unwrap_or(true))
+        .send_message(
+            &app,
+            &id,
+            &aid,
+            &body.message,
+            SubagentMessageOptions {
+                wake: body.wake.unwrap_or(true),
+                provider: body.provider.as_deref(),
+                model: body.model.as_deref(),
+                images: body.images,
+            },
+        )
         .map(Json)
         .map_err(|e| {
             if e.to_string().contains("not found") {
@@ -826,7 +938,12 @@ mod tests {
         mgr.agents.lock().unwrap().insert("ag-1".into(), entry);
         let cloned = mgr.clone();
         assert_eq!(cloned.list("s1").len(), 1);
+        let summary = cloned.list_summary("s1");
+        assert_eq!(summary["occupied_slots"], 1);
+        assert_eq!(summary["concurrency_limit"], MAX_ACTIVE_PER_SESSION);
+        assert_eq!(summary["total_count"], 1);
         cloned.purge_session("s1");
         assert!(mgr.list("s1").is_empty());
+        assert_eq!(mgr.list_summary("s1")["occupied_slots"], 0);
     }
 }

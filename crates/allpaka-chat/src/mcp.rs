@@ -288,6 +288,143 @@ impl Client {
     }
 }
 
+pub(crate) fn on_demand_tool_schemas() -> Vec<Value> {
+    vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "list_mcp_tools",
+                "description": "Discover available tools across connected MCP plugins on demand (use before calling `call_mcp_tool` when MCP on-demand mode is active).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "plugin_id": { "type": "string", "description": "Optional plugin ID filter" },
+                        "query": { "type": "string", "description": "Optional case-insensitive substring filter over tool name/description" }
+                    },
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "call_mcp_tool",
+                "description": "Invoke a discovered MCP plugin tool on demand by `plugin_id` and `tool` name.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "plugin_id": { "type": "string", "description": "Connected MCP plugin identifier" },
+                        "tool": { "type": "string", "description": "Exact MCP tool name reported by `list_mcp_tools`" },
+                        "arguments": { "type": "object", "description": "Arguments passed to the MCP tool" }
+                    },
+                    "required": ["plugin_id", "tool"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+    ]
+}
+
+pub(crate) async fn execute_on_demand_tool(
+    app: &crate::App,
+    read_only: bool,
+    name: &str,
+    args: &Value,
+) -> Result<Value> {
+    match name {
+        "list_mcp_tools" => {
+            let plugin_filter = args["plugin_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let query = args["query"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_lowercase);
+            let reg = app.plugins.read().unwrap();
+            let mut tools = Vec::new();
+            for (pid, state) in reg.iter() {
+                if let Some(filter) = plugin_filter {
+                    if pid != filter {
+                        continue;
+                    }
+                }
+                let Some(client) = &state.client else {
+                    continue;
+                };
+                for tool in &client.tools {
+                    let Some(tname) = tool["name"].as_str() else {
+                        continue;
+                    };
+                    if read_only && !is_read_only(tool, tname) {
+                        continue;
+                    }
+                    let desc = tool["description"].as_str().unwrap_or("");
+                    if let Some(q) = &query {
+                        if !tname.to_lowercase().contains(q)
+                            && !desc.to_lowercase().contains(q)
+                            && !pid.to_lowercase().contains(q)
+                        {
+                            continue;
+                        }
+                    }
+                    tools.push(json!({
+                        "plugin_id": pid,
+                        "tool_name": tname,
+                        "full_name": format!("mcp_{pid}_{tname}"),
+                        "description": desc,
+                        "input_schema": tool.get("inputSchema").cloned().unwrap_or_else(|| json!({"type":"object","properties":{}})),
+                    }));
+                }
+            }
+            tools.sort_by(|a, b| {
+                a["plugin_id"]
+                    .as_str()
+                    .cmp(&b["plugin_id"].as_str())
+                    .then_with(|| a["tool_name"].as_str().cmp(&b["tool_name"].as_str()))
+            });
+            Ok(json!({ "tools": tools, "read_only": read_only }))
+        }
+        "call_mcp_tool" => {
+            let plugin_id = args["plugin_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("Missing `plugin_id`")?;
+            let tool_name = args["tool"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("Missing `tool`")?;
+            let client = {
+                let reg = app.plugins.read().unwrap();
+                let state = reg
+                    .get(plugin_id)
+                    .with_context(|| format!("Unknown MCP plugin `{plugin_id}`"))?;
+                state
+                    .client
+                    .clone()
+                    .with_context(|| format!("MCP plugin `{plugin_id}` is not connected"))?
+            };
+            let tool_def = client
+                .tools
+                .iter()
+                .find(|t| t["name"].as_str() == Some(tool_name))
+                .with_context(|| format!("Unknown tool `{tool_name}` on plugin `{plugin_id}`"))?;
+            if read_only && !is_read_only(tool_def, tool_name) {
+                bail!("Tool `{tool_name}` on `{plugin_id}` is not available in read-only mode");
+            }
+            let call_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            if !call_args.is_object() {
+                bail!("`arguments` must be a JSON object");
+            }
+            client.call(tool_name, &call_args).await
+        }
+        other => bail!("Unsupported MCP on-demand tool `{other}`"),
+    }
+}
+
 pub(crate) fn resource_schemas() -> Vec<Value> {
     vec![
         json!({
@@ -629,5 +766,84 @@ for line in sys.stdin:
         assert_eq!(client.resource_templates[0]["uriTemplate"], "memo://{id}");
         let read = client.read_resource("memo://welcome").await.unwrap();
         assert_eq!(read["contents"][0]["text"], "hello resource");
+    }
+
+    #[tokio::test]
+    async fn on_demand_mcp_tools_filter_read_only_and_query() {
+        let root =
+            std::env::temp_dir().join(format!("allpaka-mcp-od-{}", crate::storage::now_ms()));
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let app = crate::ext::test_app(
+            &root.join("data"),
+            &ws,
+            vec![crate::context::Project {
+                id: "default".into(),
+                name: "default".into(),
+                roots: vec![crate::context::Root {
+                    alias: "workspace".into(),
+                    path: ws.canonicalize().unwrap(),
+                    writable: false,
+                    repository: false,
+                    ssh: None,
+                }],
+                instructions: String::new(),
+            }],
+        );
+        let server_py = "import sys, json\nfor line in sys.stdin:\n req=json.loads(line)\n if 'id' not in req: continue\n m=req.get('method')\n if m=='initialize': res={'protocolVersion':'2024-11-05','capabilities':{}}\n elif m=='tools/list': res={'tools':[{'name':'search_docs','description':'Search','annotations':{'readOnlyHint':True}},{'name':'write_doc','description':'Mutate','annotations':{'destructiveHint':True}}]}\n else: res={'content':[{'type':'text','text':'found'}]}\n sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':res})+'\\n')\n sys.stdout.flush()\n";
+        let client = Arc::new(
+            Client::connect_stdio(
+                "python3",
+                &["-u".into(), "-c".into(), server_py.into()],
+                &BTreeMap::new(),
+                Path::new("."),
+            )
+            .await
+            .unwrap(),
+        );
+        app.plugins.write().unwrap().insert(
+            "docs".into(),
+            crate::plugins::PluginState {
+                config: crate::plugins::PluginConfig {
+                    id: "docs".into(),
+                    name: "Docs".into(),
+                    kind: crate::plugins::PluginKind::McpStdio,
+                    url: String::new(),
+                    command: Some("python3".into()),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                    enabled: true,
+                    instructions: None,
+                    unlocks_tool: None,
+                },
+                client: Some(client),
+                error: None,
+            },
+        );
+        let ro_list = execute_on_demand_tool(&app, true, "list_mcp_tools", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(ro_list["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(ro_list["tools"][0]["tool_name"], "search_docs");
+
+        let denied = execute_on_demand_tool(
+            &app,
+            true,
+            "call_mcp_tool",
+            &json!({"plugin_id": "docs", "tool": "write_doc", "arguments": {}}),
+        )
+        .await;
+        assert!(denied.is_err());
+
+        let called = execute_on_demand_tool(
+            &app,
+            true,
+            "call_mcp_tool",
+            &json!({"plugin_id": "docs", "tool": "search_docs", "arguments": {}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(called, json!("found"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

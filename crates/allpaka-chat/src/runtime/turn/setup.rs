@@ -7,6 +7,7 @@ use crate::*;
 pub(crate) struct TurnContext {
     pub(crate) provider: provider::Provider,
     pub(crate) fallbacks: Vec<(provider::Provider, Settings)>,
+    pub(crate) editor_route: Option<(provider::Provider, Settings)>,
     pub(crate) ephemeral: Option<Arc<Ephemeral>>,
     pub(crate) project: context::Project,
     pub(crate) harness_tree: harness::Tree,
@@ -25,11 +26,12 @@ pub(crate) struct TurnContext {
     /// command tool gets in this turn.
     pub(crate) hook_sandbox: sandbox::SandboxMode,
     pub(crate) hook_writable_roots: Vec<PathBuf>,
+    pub(crate) instruction_sources: Vec<String>,
 }
 
 impl TurnContext {
     pub(crate) async fn prepare(app: &App, s: &SharedSession, settings: &Settings) -> Result<Self> {
-        let (p, fallbacks) = {
+        let (p, fallbacks, editor_route) = {
             let providers = app.providers.lock().unwrap();
             let p = providers
                 .iter()
@@ -37,7 +39,29 @@ impl TurnContext {
                 .cloned()
                 .context("Unknown provider")?;
             let fallbacks = provider::resolve_fallback_routes(&providers, settings)?;
-            (p, fallbacks)
+            let editor_route = match (
+                settings
+                    .editor_provider
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty()),
+                settings
+                    .editor_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty()),
+            ) {
+                (Some(ep), Some(em)) => {
+                    providers.iter().find(|pr| pr.id == ep).cloned().map(|pr| {
+                        let mut es = settings.clone();
+                        es.provider = ep.to_owned();
+                        es.model = em.to_owned();
+                        (pr, es)
+                    })
+                }
+                _ => None,
+            };
+            (p, fallbacks, editor_route)
         };
         let ephemeral = s.lock().unwrap().ephemeral.clone();
         let project = match &ephemeral {
@@ -96,16 +120,32 @@ impl TurnContext {
         );
         if !restricted {
             let registry = app.plugins.read().unwrap();
+            let mut mcp_schemas = Vec::new();
+            let mut has_connected_mcp = false;
             for (id, state) in registry.iter() {
                 if let Some(client) = &state.client {
+                    has_connected_mcp = true;
                     let read_only = matches!(settings.mode, Mode::Chat | Mode::Plan | Mode::Swarm);
-                    schemas.extend(client.tool_schemas(&format!("mcp_{id}_"), read_only));
+                    mcp_schemas.extend(client.tool_schemas(&format!("mcp_{id}_"), read_only));
                 }
+            }
+            drop(registry);
+            if settings.mcp_on_demand && has_connected_mcp {
+                schemas.extend(crate::mcp::on_demand_tool_schemas());
+            } else {
+                schemas.extend(mcp_schemas);
+            }
+            if ephemeral.is_none() {
+                let allow_send = settings.allow_cross_session_messaging
+                    && matches!(settings.mode, Mode::Auto | Mode::Goal);
+                schemas.extend(crate::ext::workspace_session_schemas(allow_send));
             }
             if ephemeral.is_none() && matches!(settings.mode, Mode::Plan | Mode::Auto | Mode::Goal)
             {
                 schemas.push(crate::patch::glob_files_schema());
                 schemas.push(crate::patch::working_directory_schema());
+                schemas.push(crate::patch::session_diff_schema());
+                schemas.push(crate::repo_map::schema());
                 schemas.push(crate::lsp::schema());
                 schemas.push(crate::web_tools::web_fetch_schema());
                 schemas.push(crate::web_tools::web_search_schema());
@@ -128,7 +168,10 @@ impl TurnContext {
                         }
                     }
                     schemas.push(crate::worktree::schema());
+                    schemas.push(crate::worktree::enter_schema());
+                    schemas.push(crate::worktree::exit_schema());
                     schemas.push(crate::forge::schema());
+                    schemas.push(crate::verify::schema());
                     schemas.push(crate::ptc::schema());
                     schemas.push(crate::workflow::ralph_schema());
                     schemas.push(crate::workflow::workflow_schema());
@@ -206,6 +249,38 @@ impl TurnContext {
         } else {
             system
         };
+        let (auto_map_block, auto_map_present) = if settings.auto_repo_map
+            && ephemeral.is_none()
+            && matches!(settings.mode, Mode::Plan | Mode::Auto | Mode::Goal)
+        {
+            let (wd, focus) = {
+                let st = s.lock().unwrap();
+                (
+                    st.working_dir.clone(),
+                    st.file_checkpoints
+                        .iter()
+                        .rev()
+                        .take(6)
+                        .map(|cp| cp.path.clone())
+                        .collect::<Vec<_>>(),
+                )
+            };
+            match crate::repo_map::auto_prompt_block(
+                &project,
+                wd.as_deref(),
+                Some(app.data.as_ref()),
+                focus,
+            ) {
+                Some(block) => (Some(block), true),
+                None => (None, false),
+            }
+        } else {
+            (None, false)
+        };
+        let system = match auto_map_block {
+            Some(block) => format!("{system}\n\n{block}"),
+            None => system,
+        };
         let skill_instrs = plugins::skill_instructions(&app.plugins);
         let system = if skill_instrs.is_empty() {
             system
@@ -233,9 +308,37 @@ impl TurnContext {
         } else {
             Vec::new()
         };
+        let mut instruction_sources = vec!["mode".to_string(), "project".to_string()];
+        if !harness_text.is_empty() {
+            instruction_sources.push("harness".to_string());
+        }
+        if ephemeral
+            .as_ref()
+            .and_then(|e| e.system.as_deref())
+            .is_some()
+        {
+            instruction_sources.push("ephemeral".to_string());
+        }
+        instruction_sources.push("verbosity".to_string());
+        if rag_plugin_id.is_some() {
+            instruction_sources.push("rag".to_string());
+        }
+        if rag_wakeup.is_some() {
+            instruction_sources.push("rag_wakeup".to_string());
+        }
+        if rag_context.is_some() {
+            instruction_sources.push("rag_context".to_string());
+        }
+        if !skill_instrs.is_empty() {
+            instruction_sources.push("plugins".to_string());
+        }
+        if auto_map_present {
+            instruction_sources.push("repo_map".to_string());
+        }
         Ok(Self {
             provider: p,
             fallbacks,
+            editor_route,
             ephemeral,
             project,
             harness_tree,
@@ -252,6 +355,7 @@ impl TurnContext {
             rag_context,
             hook_sandbox,
             hook_writable_roots,
+            instruction_sources,
         })
     }
 

@@ -3140,7 +3140,57 @@ with tempfile.TemporaryDirectory(prefix='allpaka-studio-test-') as tmp:
         t_id=trace_rows(parity_s)[0]['id']
         otlp=Studio(base).get_trace_otlp(t_id)
         assert isinstance(otlp.get('resourceSpans'),list) and len(otlp['resourceSpans'])>=1
-        print('PASS DeepSeek-Harness parity E2E: presets, patch/undo, working_dir, approvals/questions, PTY, Team DAG, workflows, PTC, docs/voice, profiles/bundles/schedules/webhooks/LiveShare/OTLP',flush=True)
+
+        traces_parity=trace_rows(parity_s)
+        turn_ctx=traces_parity[0].get('turn_context')
+        assert isinstance(turn_ctx,dict),traces_parity[0]
+        assert isinstance(turn_ctx.get('tools'),list),turn_ctx
+        assert isinstance(turn_ctx.get('instruction_sources'),list),turn_ctx
+
+        parity_unread=api(f'sessions/{parity_s}')
+        assert parity_unread.get('unread') is True,parity_unread
+        assert any(row['id']==parity_s and row.get('unread') is True for row in api('sessions?folder=active'))
+        read_res=Studio(base).mark_session_read(parity_s,unread=False)
+        assert read_res['unread'] is False and not api(f'sessions/{parity_s}').get('unread',False)
+
+        probe_res=Studio(base).test_plugin('mcp','probe-unreachable',url='http://127.0.0.1:9/mcp')
+        assert probe_res['kind']=='mcp' and probe_res['ok'] is False and probe_res.get('error')
+        assert not any(p['name']=='probe-unreachable' for p in api('plugins')['plugins'])
+
+        ag_summary=Studio(base).list_agents(parity_s)
+        assert ag_summary['concurrency_limit']>=1 and ag_summary['max_total']>=1
+
+        # Next-Gen Harness (H1-H7) E2E verification
+        (workspace/'lib.rs').write_text('pub fn core_symbol(x: i32) -> i32 { x + 1 }\n')
+        (workspace/'sub'/'sub_mod.rs').write_text('pub fn sub_symbol() -> bool { true }\n')
+        rm_proj=Studio(base).get_repo_map('default',query='core_symbol',max_tokens=1000)
+        assert 'core_symbol' in rm_proj['map'],rm_proj
+        rm=Studio(base).get_session_repo_map(parity_s,query='sub_symbol',max_tokens=1000)
+        assert 'sub_symbol' in rm['map'],rm
+
+        ver_ok=Studio(base).verify_session(parity_s,profile='fast',commands=['test -f sub_mod.rs'])
+        assert ver_ok['ok'] is True and len(ver_ok['commands'])==1,ver_ok
+        ver_fail=Studio(base).verify_session(parity_s,profile='fast',commands=['echo "src/lib.rs:1:5: broken" && exit 1'])
+        assert ver_fail['ok'] is False and ver_fail['diagnostics_count']>=1,ver_fail
+
+        ng_s=create(mode='auto',allow_writes=True,micro_compact=True,auto_repo_map=True,editor_provider='local',editor_model='backup-model')
+        act(ng_s,'send','PARITY_PATCH')
+        ng_done=wait(ng_s,lambda st:st['status']=='idle' and (workspace/'parity_note.txt').exists())
+        # Architect/Editor routing: step 1 ran on mock, step 2 after tool_call ran on backup-model
+        assert ng_done['messages'][-1]['model']=='backup-model',ng_done['messages'][-1]
+        ng_diff=Studio(base).get_session_diff(ng_s)
+        assert ng_diff['total_files']>=1 and any('parity_note.txt' in f['path'] for f in ng_diff['files']),ng_diff
+        ng_cps=Studio(base).list_checkpoints(ng_s)['checkpoints']
+        rb=Studio(base).rollback_to_checkpoint(ng_s,ng_cps[0]['id'])
+        assert rb['count']>=1 and not (workspace/'parity_note.txt').exists()
+
+        sc_ses=Studio(base).get_session_scorecard(ng_s)
+        assert sc_ses['scope']=='session' and sc_ses['tool_calls_total']>=1 and len(sc_ses['model_breakdown'])>=2,sc_ses
+        assert 'PARITY_PATCH' not in json.dumps(sc_ses)
+        sc_proj=Studio(base).get_project_scorecard('default')
+        assert sc_proj['scope']=='project' and sc_proj['trace_count']>=1,sc_proj
+
+        print('PASS DeepSeek-Harness parity & Next-Gen Harness (H1-H7) E2E',flush=True)
 
         # C4 fallback provider routing with trace attribution and mid-stream drop cleanup.
         fb_provider=api('providers',dict(id='fb-backup',name='Fallback Backup',base=f'http://127.0.0.1:{mock.server_port}/v1'))

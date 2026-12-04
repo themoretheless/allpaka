@@ -48,6 +48,43 @@ pub(crate) fn public_usage(usage: &Value) -> Value {
     }
     json!(result)
 }
+
+fn valid_short_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 100
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-:".contains(&b))
+}
+
+pub(super) fn valid_turn_context(value: &Value) -> Option<Value> {
+    let obj = value.as_object()?;
+    let sources: Vec<String> = obj
+        .get("instruction_sources")?
+        .as_array()?
+        .iter()
+        .take(32)
+        .filter_map(|v| {
+            v.as_str()
+                .filter(|s| valid_short_token(s))
+                .map(str::to_owned)
+        })
+        .collect();
+    let tools: Vec<String> = obj
+        .get("tools")?
+        .as_array()?
+        .iter()
+        .take(256)
+        .filter_map(|v| {
+            v.as_str()
+                .filter(|s| valid_short_token(s))
+                .map(str::to_owned)
+        })
+        .collect();
+    Some(json!({
+        "instruction_sources": sources,
+        "tools": tools,
+    }))
+}
 pub(super) fn valid_evaluator_ref(value: &Value) -> Option<Value> {
     if value.as_object()?.len() != 2
         || !value["version"].as_u64().is_some_and(|version| version > 0)

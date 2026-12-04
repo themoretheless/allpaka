@@ -26,6 +26,138 @@ pub fn history(s: &Session) -> Vec<Message> {
     result.extend_from_slice(&s.messages[start..]);
     result
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MicroCompactStats {
+    pub compacted_messages: usize,
+    pub saved_tokens: usize,
+}
+
+fn summarize_stale_tool_result(tool_name: &str, target: &str, content: &str) -> String {
+    let original_bytes = content.len();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(content) {
+        let ok = v.get("error").is_none() && v.get("error_code").is_none();
+        let error_code = v
+            .get("error_code")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_owned());
+        let spill_id = v
+            .get("spill_id")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_owned());
+        let written = v.get("written").and_then(|x| x.as_str()).map(str::to_owned);
+        let entries_len = v.get("entries").and_then(|x| x.as_array()).map(Vec::len);
+        let matches_len = v.get("matches").and_then(|x| x.as_array()).map(Vec::len);
+        return serde_json::json!({
+            "micro_compacted": true,
+            "tool": tool_name,
+            "target": written.unwrap_or_else(|| target.to_owned()),
+            "ok": ok,
+            "error_code": error_code,
+            "spill_id": spill_id,
+            "entries": entries_len,
+            "matches": matches_len,
+            "original_bytes": original_bytes,
+            "note": "Stale tool output pruned from active model window; full transcript remains intact in session history or read_spill.",
+        })
+        .to_string();
+    }
+    serde_json::json!({
+        "micro_compacted": true,
+        "tool": tool_name,
+        "target": target,
+        "original_bytes": original_bytes,
+        "note": "Stale tool output pruned from active model window.",
+    })
+    .to_string()
+}
+
+/// Lossless view for the next model request when `settings.micro_compact` is enabled:
+/// shrinks stale oversized tool outputs outside the last 2 user turns and last 6 tool results
+/// without modifying `Session::messages`.
+pub fn history_for_model(s: &Session) -> (Vec<Message>, MicroCompactStats) {
+    let mut msgs = history(s);
+    if !s.settings.micro_compact {
+        return (msgs, MicroCompactStats::default());
+    }
+    let user_positions: Vec<usize> = msgs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| (m.role == "user").then_some(i))
+        .collect();
+    let protected_from = if user_positions.len() > 2 {
+        user_positions[user_positions.len() - 2]
+    } else {
+        0
+    };
+    let tool_positions: Vec<usize> = msgs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| (m.role == "tool").then_some(i))
+        .collect();
+    let recent_tools_start = tool_positions.len().saturating_sub(6);
+    let protected_tools: std::collections::HashSet<usize> = tool_positions[recent_tools_start..]
+        .iter()
+        .copied()
+        .collect();
+
+    let mut call_meta: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    for m in &msgs {
+        for call in &m.tool_calls {
+            if let Some(cid) = call["id"].as_str() {
+                let name = call["function"]["name"]
+                    .as_str()
+                    .unwrap_or("tool")
+                    .to_owned();
+                let raw_args = call["function"]["arguments"].as_str().unwrap_or("");
+                let target = serde_json::from_str::<serde_json::Value>(raw_args)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("path")
+                            .or_else(|| v.get("query"))
+                            .or_else(|| v.get("command"))
+                            .or_else(|| v.get("pattern"))
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.chars().take(120).collect())
+                    })
+                    .unwrap_or_default();
+                call_meta.insert(cid.to_owned(), (name, target));
+            }
+        }
+    }
+
+    let mut compacted_messages = 0usize;
+    let mut saved_bytes = 0usize;
+    for (idx, m) in msgs.iter_mut().enumerate() {
+        if m.role != "tool"
+            || idx >= protected_from
+            || protected_tools.contains(&idx)
+            || m.content.len() <= 1500
+        {
+            continue;
+        }
+        let (tool_name, target) = m
+            .tool_call_id
+            .as_deref()
+            .and_then(|id| call_meta.get(id))
+            .map(|(n, t)| (n.as_str(), t.as_str()))
+            .unwrap_or(("tool", ""));
+        let summarized = summarize_stale_tool_result(tool_name, target, &m.content);
+        if summarized.len() < m.content.len() {
+            saved_bytes += m.content.len() - summarized.len();
+            m.content = summarized;
+            compacted_messages += 1;
+        }
+    }
+    (
+        msgs,
+        MicroCompactStats {
+            compacted_messages,
+            saved_tokens: saved_bytes / 3,
+        },
+    )
+}
 fn estimate(messages: &[Message]) -> usize {
     messages
         .iter()
@@ -41,7 +173,7 @@ fn estimate(messages: &[Message]) -> usize {
         .sum()
 }
 pub fn statistics(s: &Session) -> serde_json::Value {
-    let effective = history(s);
+    let (effective, micro) = history_for_model(s);
     let tokens = estimate(&effective);
     let window = if s.settings.provider == "deepseek"
         && ["deepseek-v4-pro", "deepseek-flash", "deepseek-v4-flash"]
@@ -51,7 +183,7 @@ pub fn statistics(s: &Session) -> serde_json::Value {
     } else {
         None
     };
-    serde_json::json!({
+    let mut out = serde_json::json!({
         "estimated_history_tokens": tokens,
         "original_history_tokens": estimate(&s.messages),
         "messages": s.messages.len(),
@@ -62,7 +194,20 @@ pub fn statistics(s: &Session) -> serde_json::Value {
         "auto_compact": s.settings.auto_compact,
         "remaining_before_compact": s.settings.compact_threshold.saturating_sub(tokens),
         "history_and_output_percent": window.map(|w| 100.0 * (tokens + s.settings.max_output_tokens as usize) as f64 / w as f64)
-    })
+    });
+    if s.settings.micro_compact {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert(
+                "micro_compacted_messages".into(),
+                serde_json::json!(micro.compacted_messages),
+            );
+            obj.insert(
+                "micro_compacted_saved_tokens".into(),
+                serde_json::json!(micro.saved_tokens),
+            );
+        }
+    }
+    out
 }
 
 pub async fn run(
@@ -341,5 +486,49 @@ mod tests {
         assert!(result.ends_with("short\n\nshort"));
         assert!(result.len() < input.len());
         assert_eq!(compact_repeated_blocks(&block), block);
+    }
+
+    #[test]
+    fn micro_compact_prunes_stale_large_tool_outputs_losslessly() {
+        let mut settings: Settings = serde_json::from_value(serde_json::json!({
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "project_id": "default",
+            "mode": "auto",
+            "micro_compact": true
+        }))
+        .unwrap();
+        settings.micro_compact = true;
+        let mut s = Session::new("ses-mc".into(), settings);
+        let big = serde_json::json!({
+            "content": "x".repeat(4000),
+            "path": "src/lib.rs"
+        })
+        .to_string();
+        for i in 0..8 {
+            let cid = format!("c{i}");
+            let mut a = Message::text("assistant", "");
+            a.tool_calls = vec![serde_json::json!({
+                "id": cid,
+                "function": { "name": "read_file", "arguments": "{\"path\":\"src/lib.rs\"}" }
+            })];
+            s.messages.push(Message::text("user", format!("turn {i}")));
+            s.messages.push(a);
+            s.messages.push(Message {
+                role: "tool".into(),
+                content: big.clone(),
+                tool_call_id: Some(cid),
+                ..Message::default()
+            });
+        }
+        let (view, stats) = history_for_model(&s);
+        assert!(stats.compacted_messages >= 2);
+        assert!(stats.saved_tokens > 100);
+        // Recent 6 tool messages and original session messages stay untouched
+        let tool_msgs: Vec<_> = view.iter().filter(|m| m.role == "tool").collect();
+        assert_eq!(tool_msgs.len(), 8);
+        assert!(tool_msgs[0].content.contains("\"micro_compacted\":true"));
+        assert!(tool_msgs[7].content.len() > 3500);
+        assert_eq!(s.messages[2].content, big);
     }
 }

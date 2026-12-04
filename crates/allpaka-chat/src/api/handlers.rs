@@ -137,6 +137,51 @@ pub(crate) fn validate_settings(s: &Settings, app: &App) -> Result<()> {
             );
         }
     }
+    if s.verify_commands.len() > 4 {
+        bail!("At most 4 custom verification commands are allowed");
+    }
+    for (idx, cmd) in s.verify_commands.iter().enumerate() {
+        let trimmed = cmd.trim();
+        if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(char::is_control) {
+            bail!(
+                "Verification command {} must contain 1–512 non-control characters",
+                idx + 1
+            );
+        }
+    }
+    match (
+        s.editor_provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty()),
+        s.editor_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty()),
+    ) {
+        (Some(ep), Some(em)) => {
+            if em.len() > 200 || em.chars().any(char::is_control) {
+                bail!("Editor model ID must contain 1–200 non-control characters");
+            }
+            let ep_row = providers
+                .iter()
+                .find(|p| p.id == ep)
+                .context("Editor: unknown provider")?;
+            if !ep_row.public().configured {
+                if ep_row.env.is_empty() {
+                    bail!("Editor: provider `{ep}` is not configured");
+                }
+                bail!(
+                    "Editor: set {} or enter the API key in Connections",
+                    ep_row.env
+                );
+            }
+        }
+        (None, None) => {}
+        _ => {
+            bail!("Editor routing requires both editor_provider and editor_model");
+        }
+    }
     Ok(())
 }
 pub(crate) fn valid_id(id: &str) -> bool {
@@ -176,6 +221,8 @@ pub(crate) fn attach(app: &App, session: Session) {
 #[derive(Deserialize)]
 pub(crate) struct BranchRequest {
     pub(crate) message_count: usize,
+    #[serde(default)]
+    pub(crate) source: Option<String>,
 }
 pub(crate) async fn branch_session(
     State(app): State<App>,
@@ -228,6 +275,12 @@ pub(crate) async fn branch_session(
         branch.parent = Some(BranchOrigin {
             session_id: id,
             message_count: n,
+            source: request
+                .source
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
         });
         save(&app, &branch).map_err(crate::internal)?;
         attach(&app, branch);
@@ -256,6 +309,35 @@ pub(crate) async fn session(State(app): State<App>, Path(id): Path<String>) -> A
     value["agents"] = json!(app.ext.agents.list(&id));
     Ok(Json(value))
 }
+#[derive(Deserialize)]
+pub(crate) struct ReadStatusRequest {
+    #[serde(default)]
+    pub(crate) unread: bool,
+}
+pub(crate) async fn set_session_read(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    body: Option<Json<ReadStatusRequest>>,
+) -> ApiResult<Value> {
+    let unread = body.map(|Json(b)| b.unread).unwrap_or(false);
+    crate::blocking(move || {
+        let shared = {
+            let registry = app.sessions.lock().unwrap();
+            let (s, _) = registry
+                .get(&id)
+                .ok_or_else(|| error(StatusCode::NOT_FOUND, "Conversation not found"))?;
+            s.clone()
+        };
+        {
+            let mut s = shared.lock().unwrap();
+            s.unread = unread;
+            save(&app, &s).map_err(crate::internal)?;
+        }
+        Ok(Json(json!({ "id": id, "unread": unread })))
+    })
+    .await
+}
+
 pub(crate) async fn background_action(
     State(app): State<App>,
     Path(id): Path<String>,
@@ -415,6 +497,7 @@ pub(crate) async fn delete_session(
         app.interactions.clear_session(&id);
         app.ext.terminals.purge_session(&id);
         app.ext.agents.purge_session(&id);
+        app.ext.file_reads.clear_session(&id);
         app.sessions.lock().unwrap().remove(&id);
         // After removal: an extraction either fails to find the conversation
         // or was registered before this cancel and sees it.

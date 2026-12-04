@@ -154,6 +154,106 @@ fn expand_path_variants(path: &Path) -> Vec<PathBuf> {
     out
 }
 
+fn sandbox_rank(mode: SandboxMode) -> u8 {
+    match mode {
+        SandboxMode::ReadOnly => 0,
+        SandboxMode::WorkspaceWrite => 1,
+        SandboxMode::Unsandboxed => 2,
+    }
+}
+
+/// Resolve an optional `sandbox_permissions` tool request against the session's
+/// active sandbox mode: weaker or equal requests are accepted as a no-op, while
+/// requests that exceed the session's current access level fail closed.
+pub(crate) fn resolve_requested_sandbox(
+    current: SandboxMode,
+    requested: Option<&str>,
+) -> Result<SandboxMode> {
+    let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(current);
+    };
+    let req = match raw {
+        "read_only" => SandboxMode::ReadOnly,
+        "workspace_write" => SandboxMode::WorkspaceWrite,
+        "unsandboxed" => SandboxMode::Unsandboxed,
+        other => bail!("Unknown sandbox_permissions `{other}`"),
+    };
+    if sandbox_rank(req) > sandbox_rank(current) {
+        bail!("Requested sandbox_permissions `{raw}` exceeds session sandbox `{current:?}`");
+    }
+    // Weaker or equal requests run cleanly under current permissions as a no-op.
+    Ok(current)
+}
+
+/// When `root/.git` is a regular gitdir pointer file (linked worktree), return
+/// the linked gitdir and its common `.git` dir so sandboxed `git` writes work
+/// in `workspace_write` mode without escaping `data_dir`.
+pub(crate) fn linked_worktree_git_dirs(root: &Path, data_dir: &Path) -> Vec<PathBuf> {
+    let dot_git = root.join(".git");
+    if !dot_git.is_file() {
+        return Vec::new();
+    }
+    let Ok(text) = std::fs::read_to_string(&dot_git) else {
+        return Vec::new();
+    };
+    let Some(raw_dir) = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("gitdir:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Vec::new();
+    };
+    let gitdir = {
+        let p = PathBuf::from(raw_dir);
+        if p.is_absolute() {
+            p
+        } else {
+            root.join(p)
+        }
+    };
+    let canon_data = data_dir
+        .canonicalize()
+        .unwrap_or_else(|_| data_dir.to_path_buf());
+    let mut dirs = Vec::new();
+    let mut push_safe = |candidate: PathBuf| {
+        let canon = candidate.canonicalize().unwrap_or(candidate);
+        if !canon.starts_with(data_dir)
+            && !canon.starts_with(&canon_data)
+            && canon.exists()
+            && !dirs.contains(&canon)
+        {
+            dirs.push(canon);
+        }
+    };
+    push_safe(gitdir.clone());
+    if let Ok(common_raw) = std::fs::read_to_string(gitdir.join("commondir")) {
+        let trimmed = common_raw.trim();
+        if !trimmed.is_empty() {
+            let cp = PathBuf::from(trimmed);
+            let resolved = if cp.is_absolute() {
+                cp
+            } else {
+                gitdir.join(cp)
+            };
+            push_safe(resolved);
+        }
+    }
+    dirs
+}
+
+fn expand_writable_roots(writable_roots: &[PathBuf], data_dir: &Path) -> Vec<PathBuf> {
+    let mut out = writable_roots.to_vec();
+    for root in writable_roots {
+        for git_dir in linked_worktree_git_dirs(root, data_dir) {
+            if !out.contains(&git_dir) {
+                out.push(git_dir);
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn build_sbpl_profile(
     mode: SandboxMode,
     writable_roots: &[PathBuf],
@@ -172,8 +272,8 @@ pub(crate) fn build_sbpl_profile(
     if mode == SandboxMode::ReadOnly {
         lines.push("(deny network-outbound)".to_string());
     } else {
-        for root in writable_roots {
-            for variant in expand_path_variants(root) {
+        for root in expand_writable_roots(writable_roots, data_dir) {
+            for variant in expand_path_variants(&root) {
                 let escaped = sbpl_escape_path(&variant)?;
                 lines.push(format!("(allow file-write* (subpath \"{escaped}\"))"));
             }
@@ -286,7 +386,7 @@ pub(crate) fn build_command(
                 cmd.arg("--unshare-net");
             }
         } else {
-            for root in writable_roots {
+            for root in expand_writable_roots(writable_roots, data_dir) {
                 if let Ok(canon) = root.canonicalize() {
                     if let Some(s) = canon.to_str() {
                         cmd.args(["--bind", s, s]);
@@ -367,7 +467,7 @@ pub(crate) fn sandbox_argv(
         if mode == SandboxMode::ReadOnly && !allow_loopback_ipc {
             wrapped.push("--unshare-net".into());
         } else if mode == SandboxMode::WorkspaceWrite {
-            for root in writable_roots {
+            for root in expand_writable_roots(writable_roots, data_dir) {
                 if let Ok(canon) = root.canonicalize() {
                     if let Some(s) = canon.to_str() {
                         wrapped.extend(["--bind".into(), s.to_owned(), s.to_owned()]);
@@ -580,6 +680,50 @@ mod tests {
         assert!(!cmd_loopback.status.success());
         drop(listener);
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn weaker_sandbox_permissions_are_noop_and_stronger_fail_closed() {
+        assert_eq!(
+            resolve_requested_sandbox(SandboxMode::Unsandboxed, Some("read_only")).unwrap(),
+            SandboxMode::Unsandboxed
+        );
+        assert_eq!(
+            resolve_requested_sandbox(SandboxMode::WorkspaceWrite, Some("read_only")).unwrap(),
+            SandboxMode::WorkspaceWrite
+        );
+        assert_eq!(
+            resolve_requested_sandbox(SandboxMode::ReadOnly, None).unwrap(),
+            SandboxMode::ReadOnly
+        );
+        assert!(resolve_requested_sandbox(SandboxMode::ReadOnly, Some("workspace_write")).is_err());
+        assert!(
+            resolve_requested_sandbox(SandboxMode::WorkspaceWrite, Some("unsandboxed")).is_err()
+        );
+    }
+
+    #[test]
+    fn linked_worktree_git_dirs_resolves_gitdir_and_commondir_outside_data() {
+        let base =
+            std::env::temp_dir().join(format!("allpaka-sbx-wt-{}", crate::storage::now_ms()));
+        let common = base.join("main-git");
+        let wt_git = common.join("worktrees").join("wt1");
+        let wt_root = base.join("wt1");
+        let data = base.join("data");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::create_dir_all(&wt_root).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            wt_root.join(".git"),
+            format!("gitdir: {}\n", wt_git.display()),
+        )
+        .unwrap();
+
+        let dirs = linked_worktree_git_dirs(&wt_root, &data);
+        assert!(dirs.contains(&wt_git.canonicalize().unwrap()), "{dirs:?}");
+        assert!(dirs.contains(&common.canonicalize().unwrap()), "{dirs:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

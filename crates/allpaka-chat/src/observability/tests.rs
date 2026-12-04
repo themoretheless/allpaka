@@ -960,6 +960,7 @@ fn restart_recovery_keeps_completed_leaves_and_unknown_durations() {
         started_ms: 1,
         status: "running".into(),
         recovered_ms: None,
+        turn_context: None,
         spans: vec![
             Span {
                 id: 0,
