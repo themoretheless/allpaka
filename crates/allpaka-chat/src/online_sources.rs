@@ -1,10 +1,10 @@
 //! Explicit caller-supplied text snapshots for trace-linked quality evaluation.
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
-use std::{
-    io::Read,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
+static VERIFIED: std::sync::LazyLock<crate::storage::VerifiedStore<Snapshot>> =
+    std::sync::LazyLock::new(|| crate::storage::VerifiedStore::strict(32));
+
 const MAX: usize = 160_000;
 static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[derive(Clone, Serialize, Deserialize)]
@@ -55,7 +55,7 @@ impl Source {
         Ok(())
     }
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Snapshot {
     kind: String,
@@ -83,29 +83,19 @@ impl Store {
             bail!("Invalid quality source hash");
         }
         let path = self.directory.join(format!("{hash}.json"));
-        if !std::fs::symlink_metadata(&path)?.file_type().is_file() {
-            bail!("Invalid quality source file");
-        }
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)?
-            .take(MAX as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > MAX {
-            bail!("Quality source exceeds read bound");
-        }
-        let packet: Snapshot =
-            serde_json::from_value(crate::strict_json::parse(std::str::from_utf8(&bytes)?)?)?;
-        packet.source.validate()?;
-        if packet.kind != "online_quality_source"
-            || packet.schema_version != 1
-            || packet.source_sha256 != hash
-            || digest(&packet.source)? != hash
-            || packet.answer_source != "caller_supplied"
-            || packet.trace_content_verified
-        {
-            bail!("Quality source integrity mismatch");
-        }
-        Ok(packet)
+        VERIFIED.load(path, MAX, |packet| {
+            packet.source.validate()?;
+            if packet.kind != "online_quality_source"
+                || packet.schema_version != 1
+                || packet.source_sha256 != hash
+                || digest(&packet.source)? != hash
+                || packet.answer_source != "caller_supplied"
+                || packet.trace_content_verified
+            {
+                bail!("Quality source integrity mismatch");
+            }
+            Ok(())
+        })
     }
     fn save(&self, data: &Path, source: Source) -> Result<Snapshot> {
         source.verify_trace(data)?;

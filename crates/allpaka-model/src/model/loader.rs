@@ -274,11 +274,6 @@ impl<'a> Model<'a> {
             attached,
             _owned_weights: owned_weights,
         };
-        // Device-side RoPE freqs: decode skips per-token sin/cos H2D.
-        let _ = allpaka_backend::gpu::set_rope_inv_freq(&model.rope_inv_freq);
-        let _ = allpaka_backend::gpu::set_rope_inv_freq_swa(&model.rope_inv_freq_swa);
-        // Gemma's activations overflow the f16 prefill GEMM.
-        let _ = allpaka_backend::gpu::set_quant_gemm(model.config.gemma.is_some());
         Ok(model)
     }
 }

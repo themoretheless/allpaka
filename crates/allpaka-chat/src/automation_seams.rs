@@ -8,7 +8,6 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde_json::{json, Value};
 use std::path::Path;
-use std::process::Stdio;
 use std::time::Duration;
 
 const MAX_AUDIO_BYTES: usize = 6 * 1024 * 1024;
@@ -91,6 +90,25 @@ async fn invoke_json_driver(
     } else {
         Ok(json!({ "ok": true, "output": stdout, "stderr": stderr }))
     }
+}
+
+async fn invoke_stt_driver(
+    cmd: &str,
+    audio_path: &Path,
+    mime_type: &str,
+    language: &str,
+    timeout: Duration,
+) -> Result<crate::BoundedOutput> {
+    let mut command = tokio::process::Command::new("sh");
+    command
+        .arg("-c")
+        .arg(cmd)
+        .env("ALLPAKA_AUDIO_FILE", audio_path)
+        .env("ALLPAKA_AUDIO_MIME", mime_type)
+        .env("ALLPAKA_AUDIO_LANG", language);
+    crate::run_bounded(command, None, timeout)
+        .await
+        .map_err(|err| anyhow::anyhow!("STT driver failed or timed out: {err}"))
 }
 
 pub(crate) async fn execute_browser_with_cmd(
@@ -234,19 +252,14 @@ pub(crate) async fn execute_stt_with_overrides(
         let audio_path = temp_dir.join(format!("input.{ext}"));
         std::fs::write(&audio_path, &bytes)?;
 
-        let mut command = tokio::process::Command::new("sh");
-        command
-            .arg("-c")
-            .arg(&cmd)
-            .env("ALLPAKA_AUDIO_FILE", &audio_path)
-            .env("ALLPAKA_AUDIO_MIME", mime_type.unwrap_or("audio/webm"))
-            .env("ALLPAKA_AUDIO_LANG", language.unwrap_or(""))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let output = tokio::time::timeout(DRIVER_TIMEOUT, command.output())
-            .await
-            .context("STT driver timed out")?;
+        let output = invoke_stt_driver(
+            &cmd,
+            &audio_path,
+            mime_type.unwrap_or("audio/webm"),
+            language.unwrap_or(""),
+            DRIVER_TIMEOUT,
+        )
+        .await;
         let _ = std::fs::remove_dir_all(&temp_dir);
         let output = output?;
         if !output.status.success() {
@@ -414,20 +427,14 @@ mod tests {
         assert_eq!(ok["text"], "transcribed audio/wav");
     }
 
+    /// Wait for the shell to record its backgrounded child, then require that
+    /// the driver's timeout killed it. Reaps the child if the assertion fails
+    /// so a red test does not leave a 30-second sleeper behind.
     #[cfg(unix)]
-    #[tokio::test]
-    async fn timed_out_json_driver_kills_grandchild_process_group() {
-        let dir =
-            std::env::temp_dir().join(format!("allpaka-driver-pg-{}", crate::evaluation::new_id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let pid_file = dir.join("grandchild.pid");
-        let cmd = format!("sleep 30 & echo $! > \"{}\"; wait", pid_file.display());
-        let res = invoke_json_driver(&cmd, &json!({}), Duration::from_millis(250), None).await;
-        assert!(res.is_err());
-
+    async fn assert_grandchild_killed(pid_file: &Path) {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let pid_text = loop {
-            if let Ok(text) = std::fs::read_to_string(&pid_file) {
+            if let Ok(text) = std::fs::read_to_string(pid_file) {
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
                     break trimmed.to_owned();
@@ -438,6 +445,13 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
+        // Without a recorded pid the kill went unobserved, so the test would
+        // pass without exercising anything.
+        assert!(
+            !pid_text.is_empty(),
+            "shell never recorded its child pid in {}",
+            pid_file.display()
+        );
         if let Ok(pid) = pid_text.parse::<i32>() {
             for _ in 0..20 {
                 let alive = unsafe { libc::kill(pid, 0) } == 0;
@@ -454,6 +468,35 @@ mod tests {
             }
             assert!(!still_alive, "grandchild process {pid} survived timeout");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timed_out_json_driver_kills_grandchild_process_group() {
+        let dir =
+            std::env::temp_dir().join(format!("allpaka-driver-pg-{}", crate::evaluation::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("grandchild.pid");
+        let cmd = format!("sleep 30 & echo $! > \"{}\"; wait", pid_file.display());
+        let res = invoke_json_driver(&cmd, &json!({}), Duration::from_secs(1), None).await;
+        assert!(res.is_err());
+        assert_grandchild_killed(&pid_file).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timed_out_stt_driver_kills_grandchild_process_group() {
+        let dir =
+            std::env::temp_dir().join(format!("allpaka-stt-pg-{}", crate::evaluation::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("grandchild.pid");
+        let audio = dir.join("input.wav");
+        std::fs::write(&audio, b"RIFFWAVE_MOCK").unwrap();
+        let cmd = format!("sleep 30 & echo $! > \"{}\"; wait", pid_file.display());
+        let res = invoke_stt_driver(&cmd, &audio, "audio/wav", "en", Duration::from_secs(1)).await;
+        assert!(res.is_err());
+        assert_grandchild_killed(&pid_file).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

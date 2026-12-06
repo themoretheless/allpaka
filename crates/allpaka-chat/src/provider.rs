@@ -467,7 +467,7 @@ pub fn body_with_effort(
         if !tools.is_empty() {
             body["tools"] = json!(tools);
         }
-        if p.id == "deepseek" {
+        if matches!(p.id.as_str(), "deepseek" | "local") {
             body["stream_options"] = json!({"include_usage": true});
         }
         if let Some(effort) = effort {

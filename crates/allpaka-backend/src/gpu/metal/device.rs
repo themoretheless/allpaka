@@ -251,9 +251,6 @@ pub fn arena_bytes() -> usize {
 pub(super) static ROPE_INV_FREQ: Mutex<Vec<f32>> = Mutex::new(Vec::new());
 
 pub fn set_rope_inv_freq(inv_freq: &[f32]) -> bool {
-    if inv_freq.is_empty() {
-        return false;
-    }
     if let Ok(mut lock) = ROPE_INV_FREQ.lock() {
         *lock = inv_freq.to_vec();
         true

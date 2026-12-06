@@ -93,6 +93,7 @@ impl Turn<'_> {
                 self.trace
                     .span("model", &route_settings.model, Some(self.parent_span));
             model_span.set_provider(&route_settings.provider);
+            let started = std::time::Instant::now();
             let generated = provider::generate(
                 &self.app.client,
                 route_provider,
@@ -136,7 +137,13 @@ impl Turn<'_> {
                     .unwrap_or(&Value::Null),
             );
             match generated {
-                Ok((message, usage)) => {
+                Ok((message, mut usage)) => {
+                    if let Some(fields) = usage.as_object_mut() {
+                        fields.insert(
+                            "request_seconds".into(),
+                            started.elapsed().as_secs_f64().into(),
+                        );
+                    }
                     return Ok((
                         message,
                         usage,

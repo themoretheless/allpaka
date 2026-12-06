@@ -60,3 +60,43 @@ fn shared_prefill_matches_copying_for_all_public_batch_outputs() {
         "head must consume shared input"
     );
 }
+
+#[test]
+#[ignore = "requires two GGUF models and Metal"]
+fn concurrent_models_match_sequential_prefill_and_decode() {
+    let first = GgufFile::open(std::path::Path::new(
+        &std::env::var("ALLPAKA_TEST_MODEL").unwrap(),
+    ))
+    .unwrap();
+    let second = GgufFile::open(std::path::Path::new(
+        &std::env::var("ALLPAKA_TEST_SECOND_MODEL").unwrap(),
+    ))
+    .unwrap();
+    let a = Model::load(&first).unwrap();
+    let b = Model::load(&second).unwrap();
+    assert!(gpu::is_attached());
+
+    let infer = |model: &Model<'_>, seed: u32| {
+        let prompt: Vec<_> = (0..128).map(|i| i * 17 + seed).collect();
+        let mut session = model.new_session(160);
+        let prefill = model.forward_batch(&prompt, &mut session).unwrap();
+        let decode = model.forward_greedy_n(seed, &mut session, 5).unwrap();
+        (prefill, decode)
+    };
+    let expected_a = infer(&a, 11);
+    let expected_b = infer(&b, 19);
+    let start = std::sync::Barrier::new(2);
+    let (actual_a, actual_b) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            start.wait();
+            infer(&a, 11)
+        });
+        start.wait();
+        let second = infer(&b, 19);
+        (first.join().unwrap(), second)
+    });
+    compare(&actual_a.0, &expected_a.0);
+    compare(&actual_b.0, &expected_b.0);
+    assert_eq!(actual_a.1, expected_a.1);
+    assert_eq!(actual_b.1, expected_b.1);
+}

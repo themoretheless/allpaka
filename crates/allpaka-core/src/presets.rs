@@ -113,3 +113,23 @@ pub const PRESETS: &[Preset] = &[
 pub fn find(id: &str) -> Option<&'static Preset> {
     PRESETS.iter().find(|p| p.id == id)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presets_are_unique_and_produce_usable_nodes() {
+        let mut ids = std::collections::HashSet::new();
+        for preset in PRESETS {
+            assert!(ids.insert(preset.id), "duplicate preset {}", preset.id);
+            let node = find(preset.id).unwrap().to_node("benchmark");
+            assert_eq!(node.name, "benchmark");
+            assert_eq!(node.backend, preset.backend);
+            assert!(node.usable_bytes > 0);
+            assert!(node.stream_time(1 << 30).is_finite());
+            assert!(node.prefill_flops.is_finite() && node.prefill_flops > 0.0);
+        }
+        assert!(find("unknown").is_none());
+    }
+}

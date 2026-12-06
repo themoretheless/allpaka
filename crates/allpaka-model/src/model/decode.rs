@@ -141,6 +141,7 @@ impl<'a> Model<'a> {
         tokens: &[u32],
         s: &mut Session,
     ) -> Result<Option<(Vec<u32>, Vec<f32>)>> {
+        let _gpu_session = self.gpu_session();
         use allpaka_backend::gpu::{TokenOut, TokenReq};
         let dbg = tokenbuf_debug_enabled();
         let c = &self.config;
@@ -384,6 +385,7 @@ impl<'a> Model<'a> {
 
     /// Consume one token, return logits over the vocabulary.
     pub fn forward(&self, token: u32, s: &mut Session) -> Result<Vec<f32>> {
+        let _gpu_session = self.gpu_session();
         let c = &self.config;
         if token >= c.vocab {
             bail!("token {token} out of vocabulary {}", c.vocab);
@@ -438,6 +440,7 @@ impl<'a> Model<'a> {
         first_layer: usize,
         end_layer: usize,
     ) -> Result<Vec<f32>> {
+        let _gpu_session = self.gpu_session();
         let c = &self.config;
         if first_layer >= end_layer
             || first_layer < self.layer_start
@@ -609,6 +612,7 @@ impl<'a> Model<'a> {
     /// matching the CPU `max_by` below. `ALLPAKA_NO_ARGMAX` forces the
     /// logits path.
     pub fn forward_greedy(&self, token: u32, s: &mut Session) -> Result<u32> {
+        let _gpu_session = self.gpu_session();
         let c = &self.config;
         let pos = s.pos();
         if token < c.vocab
@@ -635,6 +639,7 @@ impl<'a> Model<'a> {
     /// Greedy decode of `n` tokens starting from `token`. Prefers an on-device
     /// CUDA chain (one sync) when graphs + embed kernels are available.
     pub fn forward_greedy_n(&self, token: u32, s: &mut Session, n: usize) -> Result<Vec<u32>> {
+        let _gpu_session = self.gpu_session();
         if n == 0 {
             return Ok(Vec::new());
         }

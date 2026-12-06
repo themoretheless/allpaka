@@ -7,9 +7,9 @@
 //! loop. An empty tree changes nothing, so a project without a harness keeps
 //! today's prompt byte for byte.
 //!
-//! Revisions are immutable and content addressed under
-//! `<data>/harness/revisions/<sha256>.json`; `harness/active.state` maps each
-//! project to the revision its turns use.
+//! Trees are content addressed under `<data>/harness/trees/<sha256>.json`;
+//! unique revision records live under `harness/revisions/`, and
+//! `harness/active.state` maps each project to the revision its turns use.
 
 use crate::{error, ApiResult, App};
 use anyhow::{bail, Context, Result};
@@ -813,11 +813,17 @@ pub fn script_command(path: &std::path::Path, args: &[String]) -> String {
 pub struct Revision {
     pub id: String,
     pub project_id: String,
+    /// Legacy revisions inline the tree. New revision records point to `trees/`.
+    #[serde(default, skip_serializing)]
     pub tree: Tree,
+    #[serde(default)]
+    pub tree_sha256: String,
     #[serde(default)]
     pub origin: Option<String>,
     #[serde(default)]
     pub note: String,
+    #[serde(default)]
+    pub job: Option<String>,
     pub created_ms: u64,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -833,19 +839,51 @@ fn valid_hash(id: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
+fn valid_revision_id(id: &str) -> bool {
+    valid_hash(id)
+        || (!id.is_empty()
+            && id.len() <= 120
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'))
+}
 fn revisions_dir(data: &std::path::Path) -> std::path::PathBuf {
     data.join("harness/revisions")
 }
+fn trees_dir(data: &std::path::Path) -> std::path::PathBuf {
+    data.join("harness/trees")
+}
 pub use crate::storage::now_ms;
 
-/// Store a tree as a revision. The ID covers the project and the tree, so
-/// saving the same tree twice returns the existing revision.
 pub fn save_revision(
     data: &std::path::Path,
     project_id: &str,
     tree: &Tree,
     origin: Option<String>,
     note: &str,
+) -> Result<Revision> {
+    save_revision_record(data, project_id, tree, origin, note, None)
+}
+
+pub fn save_job_revision(
+    data: &std::path::Path,
+    project_id: &str,
+    tree: &Tree,
+    job: String,
+    origin: Option<String>,
+    note: &str,
+) -> Result<Revision> {
+    save_revision_record(data, project_id, tree, origin, note, Some(job))
+}
+
+/// Deduplicate tree content, but preserve every save as a distinct revision.
+fn save_revision_record(
+    data: &std::path::Path,
+    project_id: &str,
+    tree: &Tree,
+    origin: Option<String>,
+    note: &str,
+    job: Option<String>,
 ) -> Result<Revision> {
     let errors = validate(tree);
     if !errors.is_empty() {
@@ -854,43 +892,60 @@ pub fn save_revision(
     if note.len() > 4000 {
         bail!("Revision note exceeds 4000 bytes");
     }
-    if origin.as_deref().is_some_and(|o| !valid_hash(o)) {
+    if origin.as_deref().is_some_and(|id| !valid_revision_id(id)) {
         bail!("Invalid origin revision");
     }
-    let mut hasher = Sha256::new();
-    hasher.update(project_id.as_bytes());
-    hasher.update([0]);
-    hasher.update(fingerprint(tree).as_bytes());
-    let id = crate::evaluation::hex_sha256(hasher);
-    let directory = revisions_dir(data);
-    std::fs::create_dir_all(&directory)?;
-    let path = directory.join(format!("{id}.json"));
-    if path.exists() {
-        return load_revision(data, &id);
+    let tree_sha256 = fingerprint(tree);
+    let tree_path = trees_dir(data).join(format!("{tree_sha256}.json"));
+    std::fs::create_dir_all(tree_path.parent().unwrap())?;
+    if !tree_path.exists() {
+        match crate::evaluation::commit_new(&tree_path, tree) {
+            Ok(()) => {}
+            Err(_) if tree_path.exists() => {}
+            Err(error) => return Err(error),
+        }
     }
     let revision = Revision {
-        id,
+        id: crate::evaluation::new_id(),
         project_id: project_id.into(),
         tree: tree.clone(),
+        tree_sha256,
         origin,
         note: note.into(),
+        job,
         created_ms: now_ms(),
     };
-    match crate::evaluation::commit_new(&path, &revision) {
-        Ok(()) => Ok(revision),
-        Err(_) if path.exists() => load_revision(data, &revision.id),
-        Err(e) => Err(e),
-    }
+    std::fs::create_dir_all(revisions_dir(data))?;
+    let path = revisions_dir(data).join(format!("{}.json", revision.id));
+    crate::evaluation::commit_new(&path, &revision)?;
+    Ok(revision)
 }
+
 pub fn load_revision(data: &std::path::Path, id: &str) -> Result<Revision> {
-    if !valid_hash(id) {
+    if !valid_revision_id(id) {
         bail!("Invalid harness revision");
     }
     let bytes = std::fs::read(revisions_dir(data).join(format!("{id}.json")))
         .context("Harness revision not found")?;
-    let revision: Revision = serde_json::from_slice(&bytes).context("Invalid harness revision")?;
+    let mut revision: Revision =
+        serde_json::from_slice(&bytes).context("Invalid harness revision")?;
     if revision.id != id {
         bail!("Harness revision does not match its name");
+    }
+    if revision.tree_sha256.is_empty() {
+        // Lazy legacy compatibility: no file is rewritten or migrated.
+        revision.tree_sha256 = fingerprint(&revision.tree);
+    } else {
+        if !valid_hash(&revision.tree_sha256) {
+            bail!("Invalid harness tree hash");
+        }
+        let bytes = std::fs::read(trees_dir(data).join(format!("{}.json", revision.tree_sha256)))
+            .context("Harness revision tree not found")?;
+        let tree: Tree = serde_json::from_slice(&bytes).context("Invalid harness tree")?;
+        if fingerprint(&tree) != revision.tree_sha256 {
+            bail!("Harness tree does not match its content hash");
+        }
+        revision.tree = tree;
     }
     Ok(revision)
 }
@@ -909,12 +964,12 @@ pub fn list_revisions(data: &std::path::Path, project_id: &str) -> Result<Vec<Re
             }
         }
     }
-    list.sort_by_key(|r| std::cmp::Reverse(r.created_ms));
+    list.sort_by_key(|revision| std::cmp::Reverse((revision.created_ms, revision.id.clone())));
     list.truncate(200);
     Ok(list)
 }
 fn validate_active(a: &Active) -> Result<()> {
-    if valid_hash(&a.revision) {
+    if valid_revision_id(&a.revision) {
         Ok(())
     } else {
         bail!("Invalid harness revision")
@@ -983,8 +1038,10 @@ fn known_project(app: &App, id: &str) -> std::result::Result<(), crate::ApiError
 fn summary(revision: &Revision) -> Value {
     json!({
         "id": revision.id,
+        "tree_sha256": revision.tree_sha256,
         "origin": revision.origin,
         "note": revision.note,
+        "job": revision.job,
         "created_ms": revision.created_ms,
         "files": revision.tree.len(),
         "skills": skills(&revision.tree).len(),
@@ -1048,6 +1105,33 @@ pub(crate) async fn revision_api(
     })
     .await
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ValidateRequest {
+    project_id: String,
+    tree: Tree,
+}
+
+/// Validate and preview a draft without creating a revision or activating it.
+pub(crate) async fn validate_api(
+    State(app): State<App>,
+    Json(request): Json<ValidateRequest>,
+) -> ApiResult<Value> {
+    crate::blocking(move || {
+        known_project(&app, &request.project_id)?;
+        let active = active_revision(&app.data, &request.project_id)
+            .map_err(bad)?
+            .map(|revision| revision.tree)
+            .unwrap_or_default();
+        let tree = autotrigger(&request.tree);
+        Ok(Json(json!({
+            "current": describe(&tree),
+            "diff_from_active": diff(&active, &tree),
+        })))
+    })
+    .await
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SaveRequest {
@@ -1340,24 +1424,73 @@ mod tests {
     }
 
     #[test]
-    fn revisions_are_content_addressed_and_activated_per_project() {
+    fn revisions_deduplicate_trees_but_keep_attempts_and_legacy_files() {
         let dir =
             std::env::temp_dir().join(format!("allpaka-harness-{}", crate::evaluation::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let t = tree(&[(SYSTEM, "Be exact.")]);
-        let first = save_revision(&dir, "p", &t, None, "first").unwrap();
-        let again = save_revision(&dir, "p", &t, None, "again").unwrap();
-        assert_eq!(first.id, again.id);
-        assert_eq!(again.note, "first");
+        let first = save_job_revision(&dir, "p", &t, "job-1".into(), None, "first").unwrap();
+        let again = save_revision(&dir, "p", &t, Some(first.id.clone()), "again").unwrap();
+        assert_ne!(first.id, again.id);
+        assert_eq!(first.tree_sha256, again.tree_sha256);
+        assert_eq!(first.job.as_deref(), Some("job-1"));
+        assert_eq!(again.note, "again");
+        assert_eq!(load_revision(&dir, &again.id).unwrap().tree, t);
+        let tree_path = dir
+            .join("harness/trees")
+            .join(format!("{}.json", first.tree_sha256));
+        assert!(tree_path.exists());
+        assert_eq!(
+            std::fs::read_dir(dir.join("harness/trees"))
+                .unwrap()
+                .count(),
+            1
+        );
+        let record: Value = serde_json::from_slice(
+            &std::fs::read(
+                dir.join("harness/revisions")
+                    .join(format!("{}.json", first.id)),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(record.get("tree").is_none());
+        assert_eq!(record["tree_sha256"], first.tree_sha256);
+
         assert!(save_revision(&dir, "p", &tree(&[("bad", "x")]), None, "").is_err());
         assert!(active_tree(&dir, "p").unwrap().is_empty());
         activate(&dir, "p", Some(&first.id)).unwrap();
+        assert_eq!(active_revision(&dir, "p").unwrap().unwrap().id, first.id);
+        activate(&dir, "p", Some(&again.id)).unwrap();
+        assert_eq!(active_revision(&dir, "p").unwrap().unwrap().id, again.id);
         assert_eq!(active_tree(&dir, "p").unwrap(), t);
         assert!(active_tree(&dir, "q").unwrap().is_empty());
         assert!(activate(&dir, "q", Some(&first.id)).is_err());
         activate(&dir, "p", None).unwrap();
         assert!(active_tree(&dir, "p").unwrap().is_empty());
-        assert_eq!(list_revisions(&dir, "p").unwrap().len(), 1);
+        assert_eq!(list_revisions(&dir, "p").unwrap().len(), 2);
+
+        let legacy_id = "a".repeat(64);
+        let legacy_tree = tree(&[(SYSTEM, "Legacy inline tree.")]);
+        std::fs::write(
+            dir.join("harness/revisions")
+                .join(format!("{legacy_id}.json")),
+            serde_json::to_vec(&json!({
+                "id":legacy_id,"project_id":"p","tree":legacy_tree,
+                "origin":null,"note":"legacy","created_ms":1
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(load_revision(&dir, &legacy_id).unwrap().tree, legacy_tree);
+        activate(&dir, "p", Some(&legacy_id)).unwrap();
+        assert_eq!(active_tree(&dir, "p").unwrap(), legacy_tree);
+        assert!(!dir
+            .join("harness/trees")
+            .join(format!("{}.json", fingerprint(&legacy_tree)))
+            .exists());
+        assert!(load_revision(&dir, "../legacy").is_err());
+
         let script =
             materialize_script(&dir, &tree(&[("scripts/a.sh", "echo hi")]), "scripts/a.sh")
                 .unwrap();

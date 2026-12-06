@@ -355,12 +355,17 @@ pub(crate) fn routes(app: App) -> Router {
             "/api/harness",
             get(harness::get_api).post(harness::save_api),
         )
+        .route("/api/harness/validate", post(harness::validate_api))
         .route("/api/harness/activate", post(harness::activate_api))
         .route("/api/harness/import-skill", post(harness::import_skill_api))
         .route("/api/harness/revisions/:id", get(harness::revision_api))
         .route(
             "/api/harness/jobs",
             get(harness_refine::list_api).post(harness_refine::start_api),
+        )
+        .route(
+            "/api/harness/fit-preview",
+            post(harness_refine::fit_preview_api),
         )
         .route("/api/harness/jobs/:id", get(harness_refine::get_api))
         .route(
@@ -376,6 +381,10 @@ pub(crate) fn routes(app: App) -> Router {
             post(harness_refine::adopt_api),
         )
         .route("/api/harness/library", get(harness_library::list_api))
+        .route(
+            "/api/harness/library/enabled",
+            post(harness_library::enable_api),
+        )
         .route("/api/providers", post(provider::save_provider))
         .route("/api/providers/:id/delete", post(provider::delete_provider))
         .route("/api/providers/:id/key", post(provider::set_key))

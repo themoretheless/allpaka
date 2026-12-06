@@ -1,3 +1,6 @@
+static VERIFIED: std::sync::LazyLock<crate::storage::VerifiedStore<Manifest>> =
+    std::sync::LazyLock::new(|| crate::storage::VerifiedStore::strict(32));
+
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -518,25 +521,14 @@ impl Store {
         Ok(self.root.join(format!("{hash}.json")))
     }
     pub fn get(&self, hash: &str) -> Result<Manifest> {
-        use std::io::Read;
         let path = self.path(hash)?;
-        if !std::fs::symlink_metadata(&path)?.file_type().is_file() {
-            bail!("Policy must be a regular file");
-        }
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)?
-            .take(128 * 1024 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > 128 * 1024 {
-            bail!("Policy file exceeds 128 KiB");
-        }
-        let value = crate::strict_json::parse(std::str::from_utf8(&bytes)?)?;
-        let manifest: Manifest = serde_json::from_value(value)?;
-        manifest.validate()?;
-        if manifest.policy_sha256 != hash {
-            bail!("Policy filename mismatch");
-        }
-        Ok(manifest)
+        VERIFIED.load(path, 128 * 1024, |manifest| {
+            manifest.validate()?;
+            if manifest.policy_sha256 != hash {
+                bail!("Policy filename mismatch");
+            }
+            Ok(())
+        })
     }
     pub fn list(&self, offset: usize, limit: usize) -> Result<Value> {
         if offset > 10000 || !(1..=100).contains(&limit) {

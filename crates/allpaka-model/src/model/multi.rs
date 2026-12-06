@@ -43,6 +43,7 @@ impl Model<'_> {
         tokens: &[u32],
         sessions: &mut [&mut Session],
     ) -> Result<Vec<Vec<f32>>> {
+        let _gpu_session = self.gpu_session();
         let c = &self.config;
         let n = tokens.len();
         if n == 0 || n != sessions.len() {

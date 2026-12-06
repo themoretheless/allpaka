@@ -1,5 +1,9 @@
 use super::*;
 
+/// Per-task size cap shared by `start_api` and `fit_preview_api`; the preview
+/// must refuse exactly what a start would refuse.
+const MAX_TASK_BYTES: usize = 16_000;
+
 pub(super) fn bad(e: impl ToString) -> crate::ApiError {
     error(StatusCode::BAD_REQUEST, e)
 }
@@ -59,6 +63,10 @@ pub(crate) async fn start_api(
                 .unwrap_or_default();
             (s.settings.clone(), task)
         };
+        if request.job_mode == JobMode::Fit && request.dataset.is_none() {
+            return Err(bad("Dataset fit requires a dataset"));
+        }
+        let mut dataset_identity = None;
         let (tasks, references, sample_ids) = match &request.dataset {
             Some(source) => {
                 if !request.tasks.is_empty() {
@@ -68,10 +76,25 @@ pub(crate) async fn start_api(
                     .evaluation
                     .load(&source.id, source.version)
                     .map_err(bad)?;
+                if source
+                    .sha256
+                    .as_ref()
+                    .is_some_and(|sha256| sha256 != &dataset.sha256)
+                {
+                    return Err(bad(
+                        "The dataset changed after fit-preview; review the new split before starting",
+                    ));
+                }
                 if dataset.project_id != executor.project_id {
                     return Err(bad("The dataset belongs to another project"));
                 }
-                let limit = source.limit.unwrap_or(20).clamp(1, 20);
+                dataset_identity = Some((
+                    dataset.id.clone(),
+                    dataset.version,
+                    dataset.sha256.clone(),
+                ));
+                let minimum = if request.job_mode == JobMode::Fit { 2 } else { 1 };
+                let limit = source.limit.unwrap_or(20).clamp(minimum, 20);
                 dataset
                     .samples
                     .iter()
@@ -103,14 +126,44 @@ pub(crate) async fn start_api(
         if tasks.is_empty() || tasks[0].trim().is_empty() {
             return Err(bad("The conversation has no task to refine on"));
         }
-        if tasks.iter().any(|t| t.len() > 16_000) {
+        if tasks.iter().any(|t| t.len() > MAX_TASK_BYTES) {
             return Err(bad("A task exceeds 16000 bytes"));
         }
+        let fit = match (request.job_mode, dataset_identity) {
+            (JobMode::Fit, Some((dataset_id, version, sha256))) => {
+                let (train, holdout, budget) = fit::split_samples(
+                    &sample_ids,
+                    &sha256,
+                    request.k,
+                    request.validation.runs,
+                )
+                .map_err(bad)?;
+                Some(FitSpec {
+                    dataset_id,
+                    version,
+                    sha256,
+                    train,
+                    holdout,
+                    budget,
+                })
+            }
+            (JobMode::Fit, None) => return Err(bad("Dataset fit requires a dataset")),
+            (JobMode::Stream, _) => None,
+        };
         if let Some(external) = &request.external {
-            if request.execution != Some(ProbeExecution::TrustedUnsandboxed) {
-                return Err(bad(
-                    "An external executor requires execution=trusted_unsandboxed. Workspace copies do not sandbox shell commands.",
-                ));
+            match request.execution {
+                Some(ProbeExecution::TrustedUnsandboxed) => {}
+                Some(ProbeExecution::Sandboxed) if external.network => {}
+                Some(ProbeExecution::Sandboxed) => {
+                    return Err(bad(
+                        "A sandboxed external executor requires explicit external.network=true for its model API",
+                    ));
+                }
+                _ => {
+                    return Err(bad(
+                        "An external executor requires execution=trusted_unsandboxed or execution=sandboxed",
+                    ));
+                }
             }
             if external.command.trim().is_empty() || external.command.len() > 2000 {
                 return Err(bad("The external command must be 1–2000 bytes"));
@@ -144,6 +197,7 @@ pub(crate) async fn start_api(
             tasks,
             references,
             sample_ids,
+            fit,
             executor,
             base_revision,
             created_ms: harness::now_ms(),
@@ -159,6 +213,96 @@ pub(crate) async fn start_api(
     })
     .await
 }
+/// Compute the exact fit split and budget without creating or running a job.
+/// Expected outputs are intentionally absent from this preview.
+pub(crate) async fn fit_preview_api(
+    State(app): State<App>,
+    Json(request): Json<StartRequest>,
+) -> ApiResult<Value> {
+    crate::blocking(move || {
+        if !(1..=4).contains(&request.k) || request.validation.runs > 4 {
+            return Err(bad("k must be 1–4 and validation.runs must be 0–4"));
+        }
+        let source = request
+            .dataset
+            .as_ref()
+            .context("Dataset fit requires a dataset")
+            .map_err(bad)?;
+        let project_id = app
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&request.session_id)
+            .and_then(|(session, _)| {
+                session
+                    .lock()
+                    .ok()
+                    .map(|session| session.settings.project_id.clone())
+            })
+            .ok_or_else(|| error(StatusCode::NOT_FOUND, "Conversation not found"))?;
+        let dataset = app
+            .evaluation
+            .load(&source.id, source.version)
+            .map_err(bad)?;
+        if dataset.project_id != project_id {
+            return Err(bad("The dataset belongs to another project"));
+        }
+        let samples: Vec<_> = dataset
+            .samples
+            .iter()
+            .take(source.limit.unwrap_or(20).clamp(2, 20))
+            .map(|sample| {
+                let mut task = sample.input.clone();
+                if !sample.contexts.is_empty() {
+                    task.push_str(&format!("\n\nContext:\n{}", sample.contexts.join("\n\n")));
+                }
+                (Some(sample.id.clone()), task)
+            })
+            .collect();
+        let sample_ids: Vec<Option<String>> =
+            samples.iter().map(|sample| sample.0.clone()).collect();
+        // Start rejects an oversized task, so the preview that authorises it
+        // must reject the same task.
+        if samples.iter().any(|(_, task)| task.len() > MAX_TASK_BYTES) {
+            return Err(bad("A task exceeds 16000 bytes"));
+        }
+        let (train, holdout, budget) = fit::split_samples(
+            &sample_ids,
+            &dataset.sha256,
+            request.k,
+            request.validation.runs,
+        )
+        .map_err(bad)?;
+        let split_samples = |indices: &[usize], role: &str| {
+            indices
+                .iter()
+                .map(|index| {
+                    json!({
+                        "index": index,
+                        "sample_id": samples[*index].0,
+                        "task": samples[*index].1,
+                        "role": role,
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let fit = FitSpec {
+            dataset_id: dataset.id,
+            version: dataset.version,
+            sha256: dataset.sha256,
+            train: train.clone(),
+            holdout: holdout.clone(),
+            budget,
+        };
+        Ok(Json(json!({
+            "fit": fit,
+            "train": split_samples(&train, "train"),
+            "holdout": split_samples(&holdout, "holdout"),
+        })))
+    })
+    .await
+}
+
 #[derive(Deserialize)]
 pub(crate) struct ProjectQuery {
     pub(super) project_id: String,
@@ -173,7 +317,7 @@ pub(crate) async fn list_api(
             for entry in entries.flatten() {
                 if let Ok(job) = load_job(&app.data, &entry.file_name().to_string_lossy()) {
                     if job.project_id == q.project_id {
-                        jobs.push(json!({"id":job.id,"status":job.status,"created_ms":job.created_ms,"k":job.request.k,"mode":job.request.mode,"agentic":job.request.agentic,"tasks":job.tasks.len(),"done":job.results.len(),"task":job.tasks[0].chars().take(120).collect::<String>()}));
+                        jobs.push(json!({"id":job.id,"status":job.status,"created_ms":job.created_ms,"k":job.request.k,"mode":job.request.mode,"job_mode":job.request.job_mode,"fit":job.fit,"agentic":job.request.agentic,"tasks":job.tasks.len(),"done":job.results.len(),"task":job.tasks[0].chars().take(120).collect::<String>()}));
                     }
                 }
             }

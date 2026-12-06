@@ -171,7 +171,9 @@ pub(super) fn copy_root_observed(
             *files += 1;
             *bytes = bytes.saturating_add(length);
             if *files > COPY_MAX_FILES || *bytes > COPY_MAX_BYTES {
-                bail!("Writable context is too large to copy for a probe (over {COPY_MAX_FILES} files or 256 MiB)");
+                bail!(
+                    "Writable context is too large to copy for a probe (over {COPY_MAX_FILES} files or 256 MiB)"
+                );
             }
             let content = std::fs::read(entry.path())?;
             observe(&relative, &content);
@@ -277,6 +279,10 @@ pub struct External {
     pub command: String,
     #[serde(default)]
     pub layout: Layout,
+    /// Sandboxed external CLIs must explicitly opt in to non-loopback network
+    /// access (for example, to call their model provider).
+    #[serde(default)]
+    pub network: bool,
 }
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -666,102 +672,136 @@ impl StudioEngine {
         label: &str,
         tree: &Tree,
     ) -> Result<RunView> {
-        if self.execution != crate::ExecutionPolicy::trusted_unsandboxed() {
-            bail!("An external executor requires execution=trusted_unsandboxed. Workspace copies do not sandbox shell commands.");
+        if !matches!(
+            self.execution.commands,
+            crate::CommandExecution::Sandboxed(_) | crate::CommandExecution::TrustedUnsandboxed
+        ) {
+            bail!("An external executor requires execution=sandboxed or trusted_unsandboxed");
+        }
+        if matches!(
+            self.execution.commands,
+            crate::CommandExecution::Sandboxed(_)
+        ) && !self.execution.allow_network
+        {
+            bail!("A sandboxed external executor requires explicit external.network=true");
         }
         let started = std::time::Instant::now();
         let workdir = self.scratch.join(label);
         let _ = std::fs::remove_dir_all(&workdir);
-        let result = async {
-            let root = self
-                .workspace
-                .roots
-                .iter()
-                .find(|r| r.writable)
-                .context("An external executor needs a writable context folder to work in")?;
-            let copy = workdir.join(&root.alias);
-            let (mut files, mut bytes) = (0, 0);
-            copy_root(&root.snapshot, &copy, &mut files, &mut bytes)?;
-            let existing = std::fs::read_to_string(root.snapshot.join("AGENTS.md")).ok();
-            let overlay = materialize(tree, external.layout, existing.as_deref());
-            for (path, text) in &overlay {
-                let file = copy.join(path);
-                std::fs::create_dir_all(file.parent().context("No parent directory")?)?;
-                std::fs::write(file, text)?;
-            }
-            let mut child = crate::shell::command(&external.command)
-                .current_dir(&copy)
-                .env("ALLPAKA_TASK", &self.task)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-                .context("Failed to start the external executor")?;
-            let mut stdin = child.stdin.take().context("No stdin")?;
-            let task = self.task.clone().into_bytes();
-            let writer = tokio::spawn(async move {
-                use tokio::io::AsyncWriteExt;
-                let _ = stdin.write_all(&task).await;
-            });
-            let output = tokio::time::timeout(self.rollout_timeout, child.wait_with_output()).await;
-            let _ = writer.await;
-            let (outcome, stdout, stderr, mut error_class) = match output {
-                Ok(Ok(out)) => (
-                    if out.status.success() {
-                        "Complete".to_string()
-                    } else {
-                        format!("exit {:?}", out.status.code())
-                    },
-                    String::from_utf8_lossy(&out.stdout).into_owned(),
-                    String::from_utf8_lossy(&out.stderr).into_owned(),
-                    (!out.status.success()).then(|| "external_exit".to_string()),
-                ),
-                Ok(Err(e)) => (
-                    format!("error: {e}"),
-                    String::new(),
-                    String::new(),
-                    Some("turn_error".to_string()),
-                ),
-                Err(_) => (
-                    "timeout".into(),
-                    String::new(),
-                    String::new(),
-                    Some("timeout".to_string()),
-                ),
-            };
-            let changes = changes_over(&root.alias, &root.snapshot, &copy, &overlay);
-            let answer = clip(stdout.trim(), 64_000);
-            if outcome == "Complete" {
-                error_class = Some(
-                    if answer.is_empty() {
-                        "empty_answer"
-                    } else {
-                        "complete"
+        let result =
+            async {
+                let root =
+                    self.workspace.roots.iter().find(|r| r.writable).context(
+                        "An external executor needs a writable context folder to work in",
+                    )?;
+                let copy = workdir.join(&root.alias);
+                let (mut files, mut bytes) = (0, 0);
+                copy_root(&root.snapshot, &copy, &mut files, &mut bytes)?;
+                let existing = std::fs::read_to_string(root.snapshot.join("AGENTS.md")).ok();
+                let overlay = materialize(tree, external.layout, existing.as_deref());
+                for (path, text) in &overlay {
+                    let file = copy.join(path);
+                    std::fs::create_dir_all(file.parent().context("No parent directory")?)?;
+                    std::fs::write(file, text)?;
+                }
+                let copy = copy.canonicalize()?;
+                let readable_roots: Vec<PathBuf> = self
+                    .workspace
+                    .roots
+                    .iter()
+                    .map(|saved| {
+                        if saved.alias == root.alias {
+                            copy.clone()
+                        } else {
+                            saved.snapshot.clone()
+                        }
+                    })
+                    .collect();
+                let writable_roots = vec![copy.clone()];
+                let mode = match self.execution.commands {
+                    crate::CommandExecution::Sandboxed(mode) => mode,
+                    crate::CommandExecution::TrustedUnsandboxed => {
+                        crate::sandbox::SandboxMode::Unsandboxed
                     }
-                    .into(),
-                );
+                    crate::CommandExecution::Disabled => unreachable!(),
+                };
+                let &(shell, flag) = crate::shell::program();
+                let mut command = crate::sandbox::build_command_with_policy(
+                    shell,
+                    &[flag.to_string(), external.command.clone()],
+                    &copy,
+                    mode,
+                    &writable_roots,
+                    &self.app.data,
+                    false,
+                    self.execution.allow_network,
+                    self.execution
+                        .restrict_read
+                        .then_some(readable_roots.as_slice()),
+                )?;
+                command.env("ALLPAKA_TASK", &self.task);
+                let output = crate::run_bounded(
+                    command,
+                    Some(self.task.clone().into_bytes()),
+                    self.rollout_timeout,
+                )
+                .await;
+                let (outcome, stdout, stderr, mut error_class) = match output {
+                    Ok(out) => (
+                        if out.status.success() {
+                            "Complete".to_string()
+                        } else {
+                            format!("exit {:?}", out.status.code())
+                        },
+                        String::from_utf8_lossy(&out.stdout).into_owned(),
+                        String::from_utf8_lossy(&out.stderr).into_owned(),
+                        (!out.status.success()).then(|| "external_exit".to_string()),
+                    ),
+                    Err(e) if e.to_string() == "Command timed out" => (
+                        "timeout".into(),
+                        String::new(),
+                        String::new(),
+                        Some("timeout".to_string()),
+                    ),
+                    Err(e) => (
+                        format!("error: {e}"),
+                        String::new(),
+                        String::new(),
+                        Some("turn_error".to_string()),
+                    ),
+                };
+                let changes = changes_over(&root.alias, &root.snapshot, &copy, &overlay);
+                let answer = clip(stdout.trim(), 64_000);
+                if outcome == "Complete" {
+                    error_class = Some(
+                        if answer.is_empty() {
+                            "empty_answer"
+                        } else {
+                            "complete"
+                        }
+                        .into(),
+                    );
+                }
+                Ok(RunView {
+                    label: label.into(),
+                    delivered: outcome == "Complete" && error_class.as_deref() == Some("complete"),
+                    outcome,
+                    answer,
+                    changes,
+                    trajectory: format!(
+                        "[EXTERNAL] {}\n[STDOUT]\n{}\n[STDERR]\n{}\n",
+                        external.command,
+                        clip(&stdout, 60_000),
+                        clip(&stderr, 20_000)
+                    ),
+                    workspace_fingerprint: Some(self.workspace.fingerprint.clone()),
+                    duration_ms: Some(elapsed_ms(started)),
+                    usage: Some(json!({"available": false})),
+                    error_class,
+                    ..RunView::default()
+                })
             }
-            Ok(RunView {
-                label: label.into(),
-                delivered: outcome == "Complete" && error_class.as_deref() == Some("complete"),
-                outcome,
-                answer,
-                changes,
-                trajectory: format!(
-                    "[EXTERNAL] {}\n[STDOUT]\n{}\n[STDERR]\n{}\n",
-                    external.command,
-                    clip(&stdout, 60_000),
-                    clip(&stderr, 20_000)
-                ),
-                workspace_fingerprint: Some(self.workspace.fingerprint.clone()),
-                duration_ms: Some(elapsed_ms(started)),
-                usage: Some(json!({"available": false})),
-                error_class,
-                ..RunView::default()
-            })
-        }
-        .await;
+            .await;
         let _ = std::fs::remove_dir_all(&workdir);
         result
     }

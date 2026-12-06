@@ -103,6 +103,46 @@ pub enum Recursion {
     Sequential,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum JobMode {
+    #[default]
+    Stream,
+    Fit,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FitBudget {
+    pub train_rollouts: usize,
+    pub proposer_stages: usize,
+    pub holdout_rollouts: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FitSpec {
+    pub dataset_id: String,
+    pub version: u64,
+    pub sha256: String,
+    /// Indices into JobRecord.tasks/sample_ids/references.
+    pub train: Vec<usize>,
+    pub holdout: Vec<usize>,
+    pub budget: FitBudget,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SampleValidation {
+    pub sample_id: String,
+    pub report: ValidationReport,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FitOutcome {
+    pub train_samples: Vec<String>,
+    pub holdout: Vec<SampleValidation>,
+    pub search_rollouts: usize,
+    pub validation_rollouts: usize,
+}
+
 pub struct Plan<'a> {
     pub engine: &'a dyn Engine,
     pub dir: PathBuf,
@@ -116,8 +156,8 @@ pub struct Plan<'a> {
     /// Content identity of the frozen writable roots, recorded even when the
     /// executor fails before it can return its own RunView.
     pub workspace_fingerprint: String,
-    /// Library entries of earlier tasks, already rendered.
-    pub library: String,
+    /// Validated lessons and read-on-demand evidence from earlier tasks.
+    pub library: harness_library::LibraryContext,
     pub width: usize,
     /// Proposers and composers run as agents editing files (as in Harness²)
     /// instead of answering with one JSON object.
@@ -157,6 +197,8 @@ pub struct Outcome {
     /// Independent post-selection validation. Missing only in legacy outcomes.
     #[serde(default)]
     pub validation: Option<ValidationReport>,
+    #[serde(default)]
+    pub fit: Option<FitOutcome>,
     #[serde(default)]
     pub warnings: Vec<String>,
 }

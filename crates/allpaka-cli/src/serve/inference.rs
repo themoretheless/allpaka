@@ -3,6 +3,8 @@
 
 use super::*;
 
+use super::session::resident_prefix_snapshot;
+
 /// Shared prefix/SSM session alignment, chunked `forward_batch` prefill, and
 /// `PrefixCache` snapshot insertion used by both `prewarm_prompt` and `run_inference`.
 pub(super) fn prefill_prompt(
@@ -31,53 +33,43 @@ pub(super) fn prefill_prompt(
         chat.tokens.clear();
         common = 0;
     } else if chat.session.ssm.is_some() {
-        // The gated-delta-net state cannot be rolled back by truncating
-        // like the KV cache: a shared prefix is only reusable through the
-        // snapshot taken at that prefix's end. Without one, replay from
-        // scratch (slow, but correct).
-        if common < chat.tokens.len() {
-            match exact_prefix_snapshot(prefixes, prefix_namespace, &prompt[..common]) {
-                Some(snap) => {
-                    let state = snap
-                        .ssm_state
-                        .as_ref()
-                        .expect("SSM prefix snapshot must contain recurrent state");
-                    chat.session
-                        .ssm
-                        .as_mut()
-                        .expect("ssm session")
-                        .restore(state);
-                    chat.session.truncate(common);
-                    chat.tokens.truncate(common);
-                    if common == prompt.len() {
-                        cached_logits = Some(Arc::clone(&snap.logits));
-                        skip_prefill = true;
-                    }
-                }
-                None => {
-                    chat.reset(model, prompt.len() + max_tokens + 1)?;
-                    chat.tokens.clear();
-                    common = 0;
-                }
-            }
-        } else if common == prompt.len() {
-            match exact_prefix_snapshot(prefixes, prefix_namespace, prompt) {
-                Some(snap) => {
+        // Recurrent state cannot be rewound by truncating KV. Restore the
+        // deepest checkpoint backed by KV in this session, then replay the suffix.
+        if common == prompt.len() {
+            if let Some(snap) = exact_prefix_snapshot(prefixes, prefix_namespace, prompt)
+                .filter(|snap| snap.ssm_state.is_some())
+            {
+                if common == chat.tokens.len() {
                     cached_logits = Some(Arc::clone(&snap.logits));
                     skip_prefill = true;
                 }
-                None if !need_logits => {
-                    return Ok(PrefillOutcome {
-                        common,
-                        prefill_secs: 0.0,
-                        cached_logits: None,
-                    });
+            } else if !need_logits && common == chat.tokens.len() {
+                return Ok(PrefillOutcome {
+                    common,
+                    prefill_secs: 0.0,
+                    cached_logits: None,
+                });
+            }
+        }
+        if !skip_prefill && (common < chat.tokens.len() || common == prompt.len()) {
+            let snapshot = resident_prefix_snapshot(prefixes, prefix_namespace, &prompt[..common]);
+            if let Some((snap, state)) = snapshot
+                .as_ref()
+                .and_then(|snap| snap.ssm_state.as_ref().map(|state| (snap, state)))
+            {
+                if let Some(ssm) = chat.session.ssm.as_mut() {
+                    ssm.restore(state);
                 }
-                None => {
-                    chat.reset(model, prompt.len() + max_tokens + 1)?;
-                    chat.tokens.clear();
-                    common = 0;
+                common = snap.tokens;
+                chat.session.truncate(common);
+                chat.tokens.truncate(common);
+                if common == prompt.len() {
+                    cached_logits = Some(Arc::clone(&snap.logits));
+                    skip_prefill = true;
                 }
+            } else {
+                chat.reset(model, prompt.len() + max_tokens + 1)?;
+                common = 0;
             }
         }
     } else {
@@ -634,4 +626,84 @@ pub(super) fn emit_stream_completion(
     )?;
     stream.write_all(b"data: [DONE]\n\n")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires ALLPAKA_TEST_HYBRID_MODEL pointing to a hybrid GGUF"]
+    fn divergent_hybrid_prompt_reuses_resident_checkpoint() -> Result<()> {
+        let path = std::env::var("ALLPAKA_TEST_HYBRID_MODEL")?;
+        let file = Box::leak(Box::new(allpaka_gguf::GgufFile::open(
+            std::path::Path::new(&path),
+        )?));
+        let model = Model::load(file)?;
+        let tok = Tokenizer::from_gguf(file)?;
+        let template = Template::detect(&tok)?;
+        let budget = memory::Budget::new(u64::MAX);
+        let prefix_len: usize =
+            std::env::var("ALLPAKA_TEST_PREFIX_TOKENS").map_or(Ok(128), |value| value.parse())?;
+        anyhow::ensure!(
+            (1..=4096).contains(&prefix_len),
+            "invalid test prefix length"
+        );
+        let capacity = prefix_len + 32;
+        let mut chat = ChatState::new(&model, &budget, capacity)?;
+        assert!(chat.session.ssm.is_some());
+        assert_eq!(
+            memory::cache_backing_bytes(&model, chat.session.capacity()),
+            chat.session.cache_backing_bytes() as u128,
+        );
+        let mut prefixes = PrefixCache::new(64 << 20);
+        let registry = Arc::new(RequestRegistry::default());
+        let control = registry.register(None, std::time::Duration::from_secs(300))?;
+        let mut context = InferenceContext {
+            model: &model,
+            tok: &tok,
+            template: &template,
+            chat: &mut chat,
+            prefixes: &mut prefixes,
+            prefix_namespace: 1,
+            control: &control,
+            interrupt: None,
+        };
+
+        let prefix: Vec<u32> = (0..prefix_len as u32)
+            .map(|i| (i * 17 + 3) % model.config.vocab)
+            .collect();
+        let mut old_prompt = prefix.clone();
+        old_prompt.extend([4, 5, 6]);
+        let mut new_prompt = prefix.clone();
+        new_prompt.extend([4, 5, 7, 8]);
+        prefill_prompt(&mut context, &prefix, 8, true)?;
+        prefill_prompt(&mut context, &old_prompt, 8, true)?;
+        let warm = prefill_prompt(&mut context, &new_prompt, 8, true)?;
+        assert_eq!(warm.common, prefix.len());
+        assert_eq!(context.chat.session.pos(), new_prompt.len());
+
+        // Cached SSM state alone is insufficient for a fresh session.
+        let mut fresh = ChatState::new(&model, &budget, capacity)?;
+        context.chat = &mut fresh;
+        let cold = prefill_prompt(&mut context, &new_prompt, 8, true)?;
+        assert_eq!(cold.common, 0);
+        let warm_logits = warm.cached_logits.unwrap();
+        let cold_logits = cold.cached_logits.unwrap();
+        assert_eq!(warm_logits.len(), cold_logits.len());
+        let argmax = |logits: &[f32]| {
+            logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0
+        };
+        assert_eq!(argmax(&warm_logits), argmax(&cold_logits));
+        eprintln!(
+            "hybrid prefill: warm {:.3}s, cold {:.3}s",
+            warm.prefill_secs, cold.prefill_secs
+        );
+        Ok(())
+    }
 }

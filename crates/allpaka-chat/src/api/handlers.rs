@@ -6,9 +6,9 @@ use crate::*;
 pub(crate) async fn config(State(app): State<App>) -> Json<Value> {
     Json(json!({
         "credential_storage": credentials::AVAILABLE,
-        "providers": app.providers.lock().unwrap().iter().map(|p| p.public()).collect::<Vec<_>>(),
+        "providers": app.providers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().map(|p| p.public()).collect::<Vec<_>>(),
         "workspace": app.workspace.display().to_string(),
-        "projects": *app.projects.lock().unwrap(),
+        "projects": *app.projects.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
         "sandbox": sandbox::capabilities(),
         "permission_presets": sandbox::presets(),
     }))
@@ -47,7 +47,7 @@ pub(crate) fn validate_settings(s: &Settings, app: &App) -> Result<()> {
     if !app
         .projects
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .any(|p| p.id == s.project_id)
     {
@@ -61,7 +61,10 @@ pub(crate) fn validate_settings(s: &Settings, app: &App) -> Result<()> {
     }
     if s.mode == Mode::Swarm {
         swarm::validate(&s.swarm)?;
-        let providers = app.providers.lock().unwrap();
+        let providers = app
+            .providers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for member in &s.swarm.members {
             if !member.worker.is_empty() {
                 continue;
@@ -94,7 +97,10 @@ pub(crate) fn validate_settings(s: &Settings, app: &App) -> Result<()> {
             );
         }
     }
-    let providers = app.providers.lock().unwrap();
+    let providers = app
+        .providers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let p = providers
         .iter()
         .find(|p| p.id == s.provider)
@@ -214,7 +220,7 @@ pub(crate) fn attach(app: &App, session: Session) {
     let (tx, rx) = mpsc::channel(64);
     app.sessions
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(id, (shared.clone(), tx));
     tokio::spawn(actor(app.clone(), shared, rx));
 }
@@ -231,11 +237,17 @@ pub(crate) async fn branch_session(
 ) -> ApiResult<Value> {
     crate::blocking(move || {
         let source = {
-            let registry = app.sessions.lock().unwrap();
+            let registry = app
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let (source, _) = registry
                 .get(&id)
                 .ok_or_else(|| error(StatusCode::NOT_FOUND, "Conversation not found"))?;
-            let snapshot = source.lock().unwrap().clone();
+            let snapshot = source
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
             snapshot
         };
         if source.status == SessionStatus::Running {
@@ -290,14 +302,19 @@ pub(crate) async fn branch_session(
 }
 pub(crate) async fn session(State(app): State<App>, Path(id): Path<String>) -> ApiResult<Value> {
     let shared = {
-        let sessions = app.sessions.lock().unwrap();
+        let sessions = app
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (s, _) = sessions
             .get(&id)
             .ok_or_else(|| error(StatusCode::NOT_FOUND, "Conversation not found"))?;
         s.clone()
     };
     let (mut value, stats) = {
-        let session = shared.lock().unwrap();
+        let session = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let val = serde_json::to_value(&*session).map_err(crate::internal)?;
         let st = compact::statistics(&session);
         (val, st)
@@ -322,14 +339,19 @@ pub(crate) async fn set_session_read(
     let unread = body.map(|Json(b)| b.unread).unwrap_or(false);
     crate::blocking(move || {
         let shared = {
-            let registry = app.sessions.lock().unwrap();
+            let registry = app
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let (s, _) = registry
                 .get(&id)
                 .ok_or_else(|| error(StatusCode::NOT_FOUND, "Conversation not found"))?;
             s.clone()
         };
         {
-            let mut s = shared.lock().unwrap();
+            let mut s = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             s.unread = unread;
             save(&app, &s).map_err(crate::internal)?;
         }
@@ -344,11 +366,16 @@ pub(crate) async fn background_action(
     Json(args): Json<Value>,
 ) -> ApiResult<Value> {
     let settings = {
-        let sessions = app.sessions.lock().unwrap();
+        let sessions = app
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (shared, _) = sessions
             .get(&id)
             .ok_or_else(|| error(StatusCode::NOT_FOUND, "Conversation not found"))?;
-        let session = shared.lock().unwrap();
+        let session = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if args["action"] == "start" && session.folder != HistoryFolder::Active {
             return Err(error(
                 StatusCode::CONFLICT,
@@ -369,7 +396,7 @@ pub(crate) async fn background_action(
     let project = app
         .projects
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .find(|p| p.id == settings.project_id)
         .cloned()
@@ -393,17 +420,19 @@ pub(crate) async fn execute_background(
     let (epoch, settings) = app
         .sessions
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(owner)
         .map(|(session, _)| {
-            let s = session.lock().unwrap();
+            let s = session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             (s.background_continuation_epoch, s.settings.clone())
         })
         .context("Conversation not found")?;
     let writable_roots: Vec<PathBuf> = if settings.allow_writes {
         app.projects
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .find(|p| p.id == settings.project_id)
             .map(|p| {
@@ -445,7 +474,7 @@ pub(crate) async fn execute_background(
                         let sender = app
                             .sessions
                             .lock()
-                            .unwrap()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .get(&owner)
                             .map(|(_, sender)| sender.clone());
                         if let Some(sender) = sender {
@@ -480,11 +509,17 @@ pub(crate) async fn delete_session(
 ) -> ApiResult<Value> {
     crate::blocking(move || {
         let folder = {
-            let sessions = app.sessions.lock().unwrap();
+            let sessions = app
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some((shared, _)) = sessions.get(&id) else {
                 return Err(error(StatusCode::NOT_FOUND, "Conversation not found"));
             };
-            let folder = shared.lock().unwrap().folder;
+            let folder = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .folder;
             folder
         };
         if folder != HistoryFolder::Trash {
@@ -498,7 +533,10 @@ pub(crate) async fn delete_session(
         app.ext.terminals.purge_session(&id);
         app.ext.agents.purge_session(&id);
         app.ext.file_reads.clear_session(&id);
-        app.sessions.lock().unwrap().remove(&id);
+        app.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
         // After removal: an extraction either fails to find the conversation
         // or was registered before this cancel and sees it.
         app.memory_extraction_cancels.cancel_session(&id);
@@ -519,11 +557,16 @@ pub(crate) struct PlanInput {
     pub(crate) allow_reopen: bool,
 }
 pub(crate) async fn read_plan(State(app): State<App>, Path(id): Path<String>) -> ApiResult<Value> {
-    let sessions = app.sessions.lock().unwrap();
+    let sessions = app
+        .sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (shared, _) = sessions
         .get(&id)
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "Conversation not found"))?;
-    let state = shared.lock().unwrap();
+    let state = shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     Ok(Json(
         json!({"session_id":state.id,"goal":state.goal,"revision":state.plan_revision,"steps":state.plan,"checkpoints":state.plan_checkpoints,"history_truncated":state.plan_checkpoints.first().is_some_and(|entry|entry.revision>1),"evidence_basis":"reported","reported_completion_ready":plan::reported_ready(&state),"automatic_replay":false}),
     ))
@@ -542,11 +585,11 @@ pub(crate) async fn save_plan(
                 return Err(error(StatusCode::BAD_REQUEST, "Invalid plan step title"));
             }
         }
-        let sessions = app.sessions.lock().unwrap();
+        let sessions = app.sessions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (shared, _) = sessions
             .get(&id)
             .ok_or_else(|| error(StatusCode::NOT_FOUND, "Conversation not found"))?;
-        let mut state = shared.lock().unwrap();
+        let mut state = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.folder != HistoryFolder::Active {
             return Err(error(
                 StatusCode::CONFLICT,
@@ -576,11 +619,16 @@ pub(crate) async fn action(
     Json(mut action): Json<Action>,
 ) -> ApiResult<Value> {
     if action.kind == ActionKind::Undo {
-        let sessions = app.sessions.lock().unwrap();
+        let sessions = app
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (shared, _) = sessions
             .get(&id)
             .ok_or_else(|| error(StatusCode::NOT_FOUND, "Conversation not found"))?;
-        let mut state = shared.lock().unwrap();
+        let mut state = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.status == SessionStatus::Running {
             return Err(error(
                 StatusCode::CONFLICT,
@@ -602,11 +650,16 @@ pub(crate) async fn action(
     }
     if matches!(action.kind, ActionKind::Rename | ActionKind::Move) {
         return crate::blocking(move || {
-            let sessions = app.sessions.lock().unwrap();
+            let sessions = app
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let (shared, _) = sessions
                 .get(&id)
                 .ok_or_else(|| error(StatusCode::NOT_FOUND, "Conversation not found"))?;
-            let mut state = shared.lock().unwrap();
+            let mut state = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if action.kind == ActionKind::Move && state.status == SessionStatus::Running {
                 return Err(error(
                     StatusCode::CONFLICT,
@@ -657,11 +710,14 @@ pub(crate) async fn action(
         validate_settings(settings, &app).map_err(crate::bad_request)?;
     }
     let (current, folder, ephemeral_project) = {
-        let sessions = app.sessions.lock().unwrap();
+        let sessions = app
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (s, _) = sessions
             .get(&id)
             .ok_or_else(|| error(StatusCode::NOT_FOUND, "Conversation not found"))?;
-        let state = s.lock().unwrap();
+        let state = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         (
             state.settings.clone(),
             state.folder,
@@ -702,7 +758,7 @@ pub(crate) async fn action(
             None => app
                 .projects
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
                 .find(|p| p.id == chosen.project_id)
                 .cloned()
@@ -722,7 +778,7 @@ pub(crate) async fn action(
     let tx = app
         .sessions
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&id)
         .map(|(_, tx)| tx.clone())
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "Conversation not found"))?;
@@ -760,7 +816,10 @@ pub(crate) async fn save_project(
         if project.id != "default" && !valid_id(&project.id) {
             return Err(error(StatusCode::BAD_REQUEST, "Invalid project ID"));
         }
-        let mut projects = app.projects.lock().unwrap();
+        let mut projects = app
+            .projects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut updated = projects.clone();
         if let Some(p) = updated.iter_mut().find(|p| p.id == project.id) {
             *p = project.clone();

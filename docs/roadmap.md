@@ -24,7 +24,7 @@
 
 | Где делать | Пункты |
 |---|---|
-| Везде (код, без спецжелеза) | A6 (частичный hit `PrefixCache`), A7 (рантайм-ядра MLX), B1 (пул TCP gateway), C1 (фоновый `persist` / кэш индексов / `VerifiedStore`), D3, D4 (глобальный `PrefillSessionGuard`), D5 (tree-kill / атомарность `webhook`+`credentials`), D7 (`ExecutionPolicy`/`Budget`/`ModelError`/unit-тесты) |
+| Везде (код, без спецжелеза) | A6 (частичный hit `PrefixCache`), A7 (рантайм-ядра MLX), B1 (пул TCP gateway), C1 (фоновый `persist` / кэш индексов / `VerifiedStore`), D3, D4 (глобальный `PrefillSessionGuard`), D5 (оставшиеся `.lock().unwrap()`), D7 (`ExecutionPolicy`/`Budget`/`ModelError`/unit-тесты) |
 | Нужен Mac (Metal) | P4, P5, P6 (GPU capture), P7, P9 (Metal), D3 (замер A/B), D2 (Metal-раннер) |
 | Нужен Windows + CUDA GPU | P8, P9 (CUDA), A5, D4 (runtime-проверка CUDA на `dense_forward`/MoE/embed), D2 (CUDA-раннер) |
 | Нужна вторая машина | B1 (стенд Mac–PC) → B3 |
@@ -259,7 +259,7 @@ decode (`18.3` vs `25.3 tok/s`), а `gpu_ffnbench` локализовал узк
 
 **DoD:** ни один `sync_all()` / `fs::read_dir` не выполняется напрямую на
 async-воркере Tokio во время стриминга ответа; тест производительности на
-каталоге из ≥500 сессий/трейсов без квадратичной деградации; все 63 UI и 8
+каталоге из ≥500 сессий/трейсов без квадратичной деградации; все 65 UI и 8
 Python E2E-тестов зелёные.
 
 ### C2. Нативная десктопная оболочка и встроенные локальные анализаторы медиа (опционально)
@@ -339,18 +339,15 @@ GPU/serving smoke-тесты на реальных моделях.
 (`access.rs`, `launch::schedule_known`), константное сравнение ключей в
 `pipeline.rs` и `remote_worker.rs`, SSRF-валидация + ограниченный вывод дочерних
 процессов (`run_bounded`) и атомарный `tools::write_verified` с сохранением
-прав. Осталось:
+прав, группы процессов при таймауте (`process_group(0)` + `killpg`) в
+`runtime/exec.rs` и `automation_seams.rs`. Осталось:
 
-1. **Группы процессов при таймауте (`process_group(0)` + `killpg`):** в
-   `runtime/exec.rs` и `automation_seams.rs` принудительно убивать всю группу
-   процессов при таймауте, чтобы внучатые процессы `/bin/sh -c` не зависали
-   сиротами.
-2. **Сериализованное обновление и секреты `webhook.rs` / `credentials.rs`, и
-   оставшиеся `.lock().unwrap()`:** не хранить секреты вебхуков открытым
-   текстом, убрать оставшиеся `.lock().unwrap()` в обработчиках Studio.
+1. **Оставшиеся `.lock().unwrap()` в обработчиках Studio:** убрать их, чтобы
+   отравленный мьютекс не ронял обработчик.
 
-**DoD:** тесты на убийство дерева процессов по таймауту, конкурентные мутации
-`webhooks`/`credentials` без потери записей.
+**DoD:** в обработчиках Studio не осталось `.lock().unwrap()`; отравленный
+мьютекс восстанавливается через `PoisonError::into_inner`,
+`cargo test --workspace` проходит.
 
 ### D6. Одноразовые debug-пробы
 
@@ -368,7 +365,7 @@ GPU/serving smoke-тесты на реальных моделях.
 ### D7. Архитектурная чистота границ крейтов и тестов
 
 Сделано: блок-деквантизаторы вынесены в `allpaka-dtype::dequant` (зависимость
-`allpaka-backend -> allpaka-gguf` полностью удалена), все 63 UI-теста Studio
+`allpaka-backend -> allpaka-gguf` полностью удалена), все 65 UI-теста Studio
 работают через общий `scripts/studio-ui-tests/harness.js`. Осталось:
 
 1. Подключить либо удалить неиспользуемые пути `execution::ExecutionPolicy` и

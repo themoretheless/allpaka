@@ -136,6 +136,10 @@ pub struct SsmCache {
 }
 
 impl SsmCache {
+    pub(crate) fn backing_bytes(&self) -> usize {
+        self.store.layout.size()
+    }
+
     pub fn new(
         n_layers: usize,
         d_conv: usize,
@@ -515,6 +519,10 @@ pub fn slot_tail_rows(capacity: usize) -> usize {
 }
 
 impl KvCache {
+    pub(crate) fn backing_bytes(&self) -> usize {
+        self.store.layout.size()
+    }
+
     pub fn new(n_layers: usize, kv_dim: usize, capacity: usize) -> Self {
         let active = vec![true; n_layers];
         Self::with_active_layers(&active, kv_dim, capacity)

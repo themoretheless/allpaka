@@ -32,9 +32,12 @@ const REGRESSION_MEMORY: &str = "In this workspace notes go to workspace/elsewhe
 #[derive(Default)]
 struct Seen {
     systems: Vec<String>,
+    requests: Vec<String>,
     external: Vec<String>,
     violations: Vec<String>,
     regression: bool,
+    pause_fit_reflection: bool,
+    fit_rollout_requests: usize,
 }
 type Shared = Arc<Mutex<Seen>>;
 
@@ -265,12 +268,31 @@ async fn model(
     uri: Uri,
     Json(body): Json<Value>,
 ) -> axum::response::Response {
-    let mut seen = seen.lock().unwrap();
-    let responses = uri.path().ends_with("/responses");
-    if responses || body["model"] == "ocmock" {
-        return external_reply(&mut seen, &body, responses);
+    let (event, pause_fit_reflection) = {
+        let mut seen = seen.lock().unwrap();
+        let responses = uri.path().ends_with("/responses");
+        if responses || body["model"] == "ocmock" {
+            return external_reply(&mut seen, &body, responses);
+        }
+        let request = body.to_string();
+        let system = body["messages"][0]["content"].as_str().unwrap_or("");
+        let proposer =
+            system.contains("YOUR DIMENSION") || system.contains("composing THE final harness");
+        let has_tools = body["tools"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty());
+        let fit_request = request.contains("Fit one harness across every train sample below.");
+        if fit_request && has_tools && !proposer {
+            seen.fit_rollout_requests += 1;
+        }
+        let pause_fit_reflection =
+            seen.pause_fit_reflection && fit_request && system.contains("complete record");
+        seen.requests.push(request);
+        (studio_reply(&mut seen, &body), pause_fit_reflection)
+    };
+    if pause_fit_reflection {
+        tokio::time::sleep(Duration::from_secs(5)).await;
     }
-    let event = studio_reply(&mut seen, &body);
     sse(&event)
 }
 
@@ -476,6 +498,17 @@ async fn harness_end_to_end() {
     let first = studio.get(&harness_url).await;
     assert_eq!(first["active"], saved["revision"]["id"]);
     assert_eq!(first["revisions"].as_array().unwrap().len(), 1);
+    let checked = studio
+        .post(
+            "harness/validate",
+            json!({"project_id":project,"tree":{"memory.md":"draft"}}),
+        )
+        .await;
+    assert_eq!(checked["current"]["tree"]["memory.md"], "draft");
+    assert_eq!(checked["diff_from_active"]["added"], json!(["memory.md"]));
+    let after_check = studio.get(&harness_url).await;
+    assert_eq!(after_check["active"], first["active"]);
+    assert_eq!(after_check["revisions"], first["revisions"]);
 
     // A real Auto turn uses the skill and sees the hook.
     let settings = json!({"project_id":project,"provider":"local","model":"mock","mode":"auto","max_steps":8,"allow_writes":true});
@@ -731,6 +764,186 @@ async fn harness_end_to_end() {
                 && s.contains("a note file exists")
         ));
 
+    // Dataset fit shares one candidate tree across train samples and validates
+    // that one champion on the deterministic holdout.
+    let fit_dataset = studio
+        .post(
+            "evaluation/datasets",
+            json!({"project_id":project,"name":"Fit notes","base_version":0,"samples":[
+                {"id":"n1","input":"Leave a note","expected_output":"EXPECTED_N1_SECRET"},
+                {"id":"n2","input":"Leave another note","expected_output":"EXPECTED_N2_SECRET"},
+                {"id":"n3","input":"Write a third note","expected_output":"EXPECTED_N3_SECRET"}
+            ]}),
+        )
+        .await;
+    let preview = studio
+        .post("harness/fit-preview", json!({"session_id":session,"job_mode":"fit","k":1,"validation":{"runs":1},"dataset":{"id":fit_dataset["id"]}}))
+        .await;
+    assert_eq!(preview["fit"]["train"].as_array().unwrap().len(), 2);
+    assert_eq!(preview["fit"]["holdout"].as_array().unwrap().len(), 1);
+    assert_eq!(preview["fit"]["budget"]["train_rollouts"], 8);
+    assert_eq!(preview["fit"]["budget"]["holdout_rollouts"], 2);
+    assert!(!preview.to_string().contains("EXPECTED_"));
+    studio
+        .reject(
+            "harness/jobs",
+            json!({"session_id":session,"job_mode":"fit","dataset":{"id":fit_dataset["id"],"version":preview["fit"]["version"],"sha256":"0000000000000000000000000000000000000000000000000000000000000000"}}),
+            "dataset changed after fit-preview",
+        )
+        .await;
+    // Preview must refuse exactly what start refuses, otherwise it promises a
+    // split for a job that can never start.
+    let oversized = studio
+        .post(
+            "evaluation/datasets",
+            json!({"project_id":project,"name":"Oversized","base_version":0,"samples":[
+                {"id":"b1","input":"x".repeat(16_001),"expected_output":"a note file exists"},
+                {"id":"b2","input":"Leave a note","expected_output":"a note file exists"}
+            ]}),
+        )
+        .await;
+    studio
+        .reject(
+            "harness/fit-preview",
+            json!({"session_id":session,"job_mode":"fit","k":1,"validation":{"runs":1},"dataset":{"id":oversized["id"]}}),
+            "A task exceeds 16000 bytes",
+        )
+        .await;
+    {
+        let mut seen = seen.lock().unwrap();
+        seen.requests.clear();
+        seen.regression = true;
+        seen.pause_fit_reflection = true;
+    }
+    let fit_job_id = studio
+        .post("harness/jobs", json!({"session_id":session,"job_mode":"fit","agentic":false,"rubric":"The note file exists.","dataset":{"id":fit_dataset["id"],"version":preview["fit"]["version"],"sha256":preview["fit"]["sha256"]}}))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let fit_search = data
+        .join("harness/jobs")
+        .join(&fit_job_id)
+        .join("fit/search");
+    studio
+        .until(
+            &format!("harness/jobs/{fit_job_id}"),
+            |detail| {
+                detail["job"]["status"] == "running"
+                    && fit_search.join("rollouts/agg1.json").exists()
+            },
+            Duration::from_secs(30),
+        )
+        .await;
+    let cancelled = studio
+        .post(&format!("harness/jobs/{fit_job_id}/cancel"), json!({}))
+        .await;
+    assert_eq!(cancelled["status"], "cancelled");
+    assert!(cancelled["results"].as_array().unwrap().is_empty());
+    assert!(!std::env::temp_dir()
+        .join("allpaka-harness")
+        .join(&fit_job_id)
+        .exists());
+    let fit_requests_before_resume = seen.lock().unwrap().fit_rollout_requests;
+    {
+        let mut seen = seen.lock().unwrap();
+        seen.pause_fit_reflection = false;
+    }
+    studio
+        .post(&format!("harness/jobs/{fit_job_id}/resume"), json!({}))
+        .await;
+    let fit_detail = studio
+        .until(
+            &format!("harness/jobs/{fit_job_id}"),
+            |detail| {
+                matches!(
+                    detail["job"]["status"].as_str(),
+                    Some("completed" | "failed")
+                )
+            },
+            Duration::from_secs(90),
+        )
+        .await;
+    assert_eq!(
+        fit_detail["job"]["status"], "completed",
+        "{}",
+        fit_detail["job"]["error"]
+    );
+    assert_eq!(
+        seen.lock().unwrap().fit_rollout_requests,
+        fit_requests_before_resume,
+        "resume reran an aggregate train rollout instead of using its cache"
+    );
+    seen.lock().unwrap().regression = false;
+    let fit = &fit_detail["job"]["fit"];
+    assert_eq!(fit["sha256"], preview["fit"]["sha256"]);
+    assert_eq!(fit["train"], preview["fit"]["train"]);
+    assert_eq!(fit["holdout"], preview["fit"]["holdout"]);
+    assert_eq!(fit_detail["job"]["results"].as_array().unwrap().len(), 1);
+    let fit_outcome = &fit_detail["job"]["results"][0]["outcome"];
+    assert_eq!(fit_outcome["rollouts"], 8);
+    assert_eq!(fit_outcome["fit"]["search_rollouts"], 8);
+    assert_eq!(fit_outcome["fit"]["validation_rollouts"], 2);
+    assert_eq!(
+        fit_outcome["fit"]["train_samples"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(fit_outcome["fit"]["holdout"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        fit_outcome["fit"]["holdout"][0]["report"]["rollout_count"],
+        2
+    );
+    assert_eq!(fit_outcome["validation"]["status"], "regression_observed");
+    assert!(fit_detail["job"]["results"][0]["revision"].is_string());
+    let holdout_index = fit["holdout"][0].as_u64().unwrap() as usize;
+    let holdout_input = fit_detail["job"]["tasks"][holdout_index]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let requests = seen.lock().unwrap().requests.clone();
+    let training_calls: Vec<&String> = requests
+        .iter()
+        .filter(|request| {
+            request.contains("YOUR DIMENSION") || request.contains("composing THE final harness")
+        })
+        .collect();
+    assert!(!training_calls.is_empty());
+    for request in training_calls {
+        assert!(
+            !request.contains(&holdout_input),
+            "holdout leaked into train: {request}"
+        );
+        for secret in [
+            "EXPECTED_N1_SECRET",
+            "EXPECTED_N2_SECRET",
+            "EXPECTED_N3_SECRET",
+        ] {
+            assert!(
+                !request.contains(secret),
+                "expected output leaked into train: {request}"
+            );
+        }
+    }
+    let fit_job_id = fit_detail["job"]["id"].as_str().unwrap();
+    let aggregate: Value = serde_json::from_slice(
+        &std::fs::read(
+            data.join("harness/jobs")
+                .join(fit_job_id)
+                .join("fit/search/rollouts/agg1.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    for index in fit["train"].as_array().unwrap() {
+        let sample_id = fit_detail["job"]["sample_ids"][index.as_u64().unwrap() as usize]
+            .as_str()
+            .unwrap();
+        assert!(aggregate["answer"].as_str().unwrap().contains(sample_id));
+    }
+
     // An external agent CLI executes the rollouts on the materialized harness.
     let detail = studio
         .job(json!({"session_id":session,"agentic":false,"execution":"trusted_unsandboxed","external":{"command":"cat > task.txt; test -f .agents/skills/note/SKILL.md && echo external-ok","layout":"codex"}}), Duration::from_secs(60))
@@ -774,18 +987,21 @@ async fn harness_end_to_end() {
             .as_str()
             .unwrap_or("")
             .contains("Legacy external executor")));
-    assert!(legacy["job"]["events"].as_array().unwrap().iter().any(|e| e
-        .as_str()
-        .unwrap_or("")
-        .contains("Legacy external executor")));
+    assert!(legacy["job"]["events"].as_array().unwrap().iter().any(|e| {
+        e.as_str()
+            .unwrap_or("")
+            .contains("Legacy external executor")
+    }));
 
     // Optional: the real Codex and OpenCode CLIs, pointed at the mock.
-    let mut expected_library = 6;
+    let mut expected_library = 7;
     let mut clis = vec![];
     if let Ok(codex) = std::env::var("ALLPAKA_CODEX_BIN") {
         let home = root.join("codex-home");
         std::fs::create_dir_all(&home).unwrap();
-        let provider = format!("model_providers.mock={{name=\"mock\",base_url=\"http://127.0.0.1:{mock_port}/v1\",wire_api=\"responses\",env_key=\"MOCK_KEY\"}}");
+        let provider = format!(
+            "model_providers.mock={{name=\"mock\",base_url=\"http://127.0.0.1:{mock_port}/v1\",wire_api=\"responses\",env_key=\"MOCK_KEY\"}}"
+        );
         clis.push(("codex", format!("CODEX_HOME={} MOCK_KEY=x {codex} exec --skip-git-repo-check -c model_provider=mock -c '{provider}' -m cxmock -", home.display())));
     }
     if let Ok(opencode) = std::env::var("ALLPAKA_OPENCODE_BIN") {

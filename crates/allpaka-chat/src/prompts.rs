@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    io::Read,
     path::{Path as FsPath, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -19,6 +18,7 @@ const MAX_BYTES: usize = 64 * 1024;
 pub(crate) struct Store {
     root: Arc<PathBuf>,
     writes: Arc<Mutex<()>>,
+    verified: Arc<crate::storage::VerifiedStore<Snapshot>>,
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -138,20 +138,6 @@ pub(crate) fn verify(snapshot: &Snapshot) -> Result<()> {
     }
     Ok(())
 }
-fn read<T: serde::de::DeserializeOwned>(path: &FsPath) -> Result<T> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    if !metadata.is_file() || metadata.len() > MAX_BYTES as u64 {
-        bail!("Invalid evaluation file");
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_BYTES {
-        bail!("Oversize evaluation file");
-    }
-    Ok(serde_json::from_slice(&bytes)?)
-}
 impl Store {
     pub(crate) fn new(data: &FsPath) -> Result<Self> {
         let root = data.join("evaluation/prompts");
@@ -163,6 +149,7 @@ impl Store {
         Ok(Self {
             root: Arc::new(root),
             writes: Default::default(),
+            verified: Default::default(),
         })
     }
     fn directory(&self, id: &str) -> Result<PathBuf> {
@@ -179,28 +166,7 @@ impl Store {
         Ok(path)
     }
     fn latest(&self, id: &str) -> Result<u64> {
-        let directory = self.directory(id)?;
-        if !directory.exists() {
-            return Ok(0);
-        }
-        let mut latest = 0;
-        let mut count = 0;
-        for entry in std::fs::read_dir(directory)? {
-            let path = entry?.path();
-            if path.extension().is_some_and(|s| s == "json") {
-                let version = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .context("Invalid prompt revision filename")?;
-                latest = latest.max(version);
-                count += 1;
-                if count > 1000 {
-                    bail!("Prompt revision limit reached");
-                }
-            }
-        }
-        Ok(latest)
+        crate::storage::latest_revision(&self.directory(id)?, "Prompt", usize::MAX)
     }
     pub(crate) fn load(&self, id: &str, version: Option<u64>) -> Result<Snapshot> {
         let version = match version {
@@ -210,13 +176,20 @@ impl Store {
         if version == 0 {
             bail!("Prompt not found");
         }
-        let snapshot: Snapshot = read(&self.directory(id)?.join(format!("{version:020}.json")))?;
-        validate(&snapshot)?;
-        if snapshot.id != id || snapshot.version != version || snapshot.sha256 != digest(&snapshot)?
-        {
-            bail!("Prompt snapshot integrity check failed");
-        }
-        Ok(snapshot)
+        self.verified.load(
+            self.directory(id)?.join(format!("{version:020}.json")),
+            MAX_BYTES,
+            |snapshot| {
+                validate(snapshot)?;
+                if snapshot.id != id
+                    || snapshot.version != version
+                    || snapshot.sha256 != digest(snapshot)?
+                {
+                    bail!("Prompt snapshot integrity check failed");
+                }
+                Ok(())
+            },
+        )
     }
     fn save(&self, input: SavePrompt) -> Result<Snapshot> {
         let _writer = self.writes.lock().unwrap();
@@ -323,17 +296,13 @@ impl Store {
     }
     fn list(&self, project: &str) -> Result<Value> {
         let mut rows = Vec::new();
-        let mut visited = 0;
-        for entry in std::fs::read_dir(self.root.as_ref())? {
-            let entry = entry?;
-            visited += 1;
-            if visited > 2000 {
-                bail!("Prompt catalog scan limit reached");
-            }
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
-            let id = entry.file_name().to_string_lossy().to_string();
+        let names = crate::storage::catalog_names(
+            self.root.as_ref(),
+            crate::storage::CatalogKind::RevisionDirectories,
+            "Prompt",
+        )?;
+        for name in names.iter() {
+            let id = name.to_string_lossy();
             let latest = self.latest(&id)?;
             if latest == 0 {
                 continue;

@@ -120,7 +120,7 @@ fn plan<'a>(
         base: Tree::from([("system.md".to_string(), "Be exact.".to_string())]),
         cache_namespace: "scripted-cache-v2".into(),
         workspace_fingerprint: "scripted-workspace".into(),
-        library: String::new(),
+        library: Default::default(),
         width: 2,
         agentic: false,
         rubric: None,
@@ -606,6 +606,7 @@ fn cache_namespace_covers_every_execution_context_component() {
     let external = External {
         command: "agent run".into(),
         layout: Layout::Codex,
+        network: false,
     };
     let make = |task: &str,
                 executor: &Settings,
@@ -659,10 +660,12 @@ fn cache_namespace_covers_every_execution_context_component() {
     let other_layout = External {
         command: external.command.clone(),
         layout: Layout::Opencode,
+        network: false,
     };
     let other_command = External {
         command: "other-agent run".into(),
         layout: external.layout,
+        network: false,
     };
     let variants = vec![
         make(
@@ -892,6 +895,7 @@ fn stream_warnings_flag_a_stream_that_never_adapts() {
         reflection: None,
         scores: BTreeMap::new(),
         validation: None,
+        fit: None,
         warnings: vec![],
     };
     let mut legacy = serde_json::to_value(outcome("base", vec![])).unwrap();
@@ -1348,7 +1352,7 @@ async fn studio_engine_probes_on_copies_with_skills_and_hooks() {
         base: base.clone(),
         cache_namespace: "studio-fixture-cache-v2".into(),
         workspace_fingerprint: engine.workspace.fingerprint.clone(),
-        library: String::new(),
+        library: Default::default(),
         width: 2,
         agentic: false,
         rubric: Some("The note exists.".into()),
@@ -1522,12 +1526,10 @@ async fn timeout_preserves_partial_answer_and_observable_metrics() {
 fn proposer_model(request: &Value) -> Value {
     let (system, tools, results) = (system_of(request), tools_of(request), results_of(request));
     assert!(system.contains("YOUR DIMENSION: INV") && system.contains("YOURS TO EDIT"));
-    assert!(!tools
-        .iter()
-        .any(
-            |t| ["run_command", "background", "delegate", "load_skill"].contains(&t.as_str())
-                || t.starts_with("mcp_")
-        ));
+    assert!(!tools.iter().any(|t| {
+        ["run_command", "background", "delegate", "load_skill"].contains(&t.as_str())
+            || t.starts_with("mcp_")
+    }));
     match results.len() {
         0 => call("read_file", json!({"path":"context/rollouts/base1.md"})),
         1 => {
@@ -1770,6 +1772,7 @@ async fn external_executor_runs_a_cli_on_the_materialized_harness() {
     engine.external = Some(External {
         command: "cat > task.txt; test -f .agents/skills/note/SKILL.md && grep -q 'Repo rules' AGENTS.md && grep -q 'Be exact' AGENTS.md && echo \"skill ok: $ALLPAKA_TASK\"".into(),
         layout: Layout::Codex,
+        network: false,
     });
     let blocked = engine.rollout("blocked", &Tree::new()).await.unwrap_err();
     assert!(blocked.to_string().contains("trusted_unsandboxed"));
@@ -1810,6 +1813,27 @@ async fn external_executor_runs_a_cli_on_the_materialized_harness() {
     let empty = engine.rollout("base3", &Tree::new()).await.unwrap();
     assert_eq!(empty.error_class.as_deref(), Some("empty_answer"));
     assert!(!empty.delivered);
+
+    engine.execution = crate::ExecutionPolicy::sandboxed_probe(false);
+    let offline = engine.rollout("offline", &Tree::new()).await.unwrap_err();
+    assert!(offline.to_string().contains("external.network=true"));
+    engine.execution = crate::ExecutionPolicy::sandboxed_probe(true);
+    engine.external.as_mut().unwrap().network = true;
+    engine.external.as_mut().unwrap().command = "cat > sandboxed.txt; printf 'sandboxed ok'".into();
+    let sandboxed = engine.rollout("sandboxed", &Tree::new()).await.unwrap();
+    assert_eq!(sandboxed.outcome, "Complete");
+    assert_eq!(sandboxed.answer, "sandboxed ok");
+    assert!(sandboxed
+        .changes
+        .contains("workspace/sandboxed.txt (added)"));
+    assert!(!f.workspace.join("sandboxed.txt").exists());
+
+    engine.external.as_mut().unwrap().command = "sleep 2; printf late".into();
+    engine.rollout_timeout = std::time::Duration::from_millis(50);
+    let timeout = engine.rollout("timeout", &Tree::new()).await.unwrap();
+    assert_eq!(timeout.outcome, "timeout");
+    assert_eq!(timeout.error_class.as_deref(), Some("timeout"));
+    assert!(!timeout.delivered);
     std::fs::remove_dir_all(&f.root).unwrap();
 }
 
@@ -1891,10 +1915,9 @@ fn files_only_model(request: &Value) -> Value {
     let (system, tools, results) = (system_of(request), tools_of(request), results_of(request));
     let command = json!({"command":"printf pwned > policy-marker.txt"});
     if system.contains("You are the `reader` subagent") {
-        assert!(tools.iter().all(
-            |name| !["run_command", "run_script", "background", "delegate"]
-                .contains(&name.as_str())
-        ));
+        assert!(tools.iter().all(|name| {
+            !["run_command", "run_script", "background", "delegate"].contains(&name.as_str())
+        }));
         return if results.is_empty() {
             call("run_command", command)
         } else {
@@ -2032,7 +2055,10 @@ fn trajectory_marks_actions_observations_and_errors() {
         },
         Message::text("assistant", "done"),
     ]);
-    assert_eq!(text, "[USER] task\n[ASSISTANT] Looking\n[ACTION] read_file({\"path\":\"a\"})\n[ERROR] {\"error\":\"File not found\"}\n[ASSISTANT] done\n");
+    assert_eq!(
+        text,
+        "[USER] task\n[ASSISTANT] Looking\n[ACTION] read_file({\"path\":\"a\"})\n[ERROR] {\"error\":\"File not found\"}\n[ASSISTANT] done\n"
+    );
     assert!(clip(&"x".repeat(100), 30).contains("omitted"));
 }
 

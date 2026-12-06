@@ -366,6 +366,14 @@ impl TurnContext {
             sandbox_mode: self.hook_sandbox,
             writable_roots: &self.hook_writable_roots,
             allow_loopback_ipc: false,
+            allow_network: self.policy.allow_network,
+            readable_roots: self.policy.restrict_read.then(|| {
+                self.project
+                    .roots
+                    .iter()
+                    .map(|root| root.path.clone())
+                    .collect()
+            }),
         }
     }
 }

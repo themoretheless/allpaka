@@ -8,7 +8,6 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    io::Read,
     path::{Path as FsPath, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -18,6 +17,7 @@ const MAX_BYTES: usize = 64 * 1024;
 pub(crate) struct Store {
     root: Arc<PathBuf>,
     writes: Arc<Mutex<()>>,
+    verified: Arc<crate::storage::VerifiedStore<Snapshot>>,
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -100,22 +100,8 @@ fn validate(snapshot: &Snapshot) -> Result<()> {
     }
     Ok(())
 }
-fn read<T: serde::de::DeserializeOwned>(path: &FsPath) -> Result<T> {
-    read_bounded(path, MAX_BYTES)
-}
 fn read_bounded<T: serde::de::DeserializeOwned>(path: &FsPath, limit: usize) -> Result<T> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    if !metadata.is_file() || metadata.len() > limit as u64 {
-        bail!("Invalid evaluation file");
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
-        bail!("Oversize evaluation file");
-    }
-    Ok(serde_json::from_slice(&bytes)?)
+    crate::storage::read_json(path, limit)
 }
 impl Store {
     pub(crate) fn new(data: &FsPath) -> Result<Self> {
@@ -128,6 +114,7 @@ impl Store {
         Ok(Self {
             root: Arc::new(root),
             writes: Default::default(),
+            verified: Default::default(),
         })
     }
     fn directory(&self, id: &str) -> Result<PathBuf> {
@@ -144,31 +131,7 @@ impl Store {
         Ok(path)
     }
     fn latest(&self, id: &str) -> Result<u64> {
-        let directory = self.directory(id)?;
-        if !directory.exists() {
-            return Ok(0);
-        }
-        let mut latest = 0;
-        let mut count = 0;
-        for (visited, entry) in std::fs::read_dir(directory)?.enumerate() {
-            if visited >= 2000 {
-                bail!("Memory revision scan limit reached");
-            }
-            let path = entry?.path();
-            if path.extension().is_some_and(|s| s == "json") {
-                let version = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .context("Invalid memory revision filename")?;
-                latest = latest.max(version);
-                count += 1;
-                if count > 1000 {
-                    bail!("Memory revision limit reached");
-                }
-            }
-        }
-        Ok(latest)
+        crate::storage::latest_revision(&self.directory(id)?, "Memory", 2000)
     }
     pub(crate) fn load(&self, id: &str, version: Option<u64>) -> Result<Snapshot> {
         let version = match version {
@@ -178,13 +141,20 @@ impl Store {
         if version == 0 {
             bail!("Memory not found");
         }
-        let snapshot: Snapshot = read(&self.directory(id)?.join(format!("{version:020}.json")))?;
-        validate(&snapshot)?;
-        if snapshot.id != id || snapshot.version != version || snapshot.sha256 != digest(&snapshot)?
-        {
-            bail!("Memory snapshot integrity check failed");
-        }
-        Ok(snapshot)
+        self.verified.load(
+            self.directory(id)?.join(format!("{version:020}.json")),
+            MAX_BYTES,
+            |snapshot| {
+                validate(snapshot)?;
+                if snapshot.id != id
+                    || snapshot.version != version
+                    || snapshot.sha256 != digest(snapshot)?
+                {
+                    bail!("Memory snapshot integrity check failed");
+                }
+                Ok(())
+            },
+        )
     }
     fn save(&self, input: SaveMemory) -> Result<Snapshot> {
         let _writer = self.writes.lock().unwrap();
@@ -199,15 +169,20 @@ impl Store {
         if latest >= 1000 {
             bail!("Memory revision limit reached");
         }
-        if latest > 0 && self.load(&id, Some(latest))?.project_id != input.project_id {
-            bail!("Memory cannot move between projects");
-        }
-        let proposal_source = if latest > 0 {
-            let old = self.load(&id, Some(latest))?.proposal_source;
-            if input.proposal_source.is_some() && input.proposal_source != old {
+        let previous = if latest > 0 {
+            let snapshot = self.load(&id, Some(latest))?;
+            if snapshot.project_id != input.project_id {
+                bail!("Memory cannot move between projects");
+            }
+            Some(snapshot)
+        } else {
+            None
+        };
+        let proposal_source = if let Some(old) = &previous {
+            if input.proposal_source.is_some() && input.proposal_source != old.proposal_source {
                 bail!("Memory proposal origin cannot change");
             }
-            old
+            old.proposal_source.clone()
         } else {
             input.proposal_source
         };
@@ -239,8 +214,8 @@ impl Store {
                 }
             }
         }
-        let consolidation_sources = if latest > 0 {
-            let old = self.load(&id, Some(latest))?.consolidation_sources;
+        let consolidation_sources = if let Some(previous) = previous {
+            let old = previous.consolidation_sources;
             if input.consolidation_sources.is_some() && input.consolidation_sources != old {
                 bail!("Memory consolidation origin cannot change");
             }
@@ -364,17 +339,13 @@ impl Store {
     }
     fn list_snapshots(&self, project: &str) -> Result<Vec<Snapshot>> {
         let mut rows = Vec::new();
-        let mut visited = 0;
-        for entry in std::fs::read_dir(self.root.as_ref())? {
-            let entry = entry?;
-            visited += 1;
-            if visited > 2000 {
-                bail!("Memory catalog scan limit reached");
-            }
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
-            let id = entry.file_name().to_string_lossy().to_string();
+        let names = crate::storage::catalog_names(
+            self.root.as_ref(),
+            crate::storage::CatalogKind::RevisionDirectories,
+            "Memory",
+        )?;
+        for name in names.iter() {
+            let id = name.to_string_lossy();
             let latest = self.latest(&id)?;
             if latest == 0 {
                 continue;

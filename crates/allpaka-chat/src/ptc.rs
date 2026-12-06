@@ -158,12 +158,20 @@ async fn bridge_dispatch(
         {
             return Err("run_command is not permitted in this session".into());
         }
+        let readable_roots: Vec<PathBuf> = state
+            .project
+            .roots
+            .iter()
+            .map(|root| root.path.clone())
+            .collect();
         let ctx = crate::ExecContext {
             data: Some(state.app.data.as_ref()),
             session_id: Some(session_id.as_str()),
             sandbox_mode: state.sandbox_mode,
             writable_roots: &state.writable_roots,
             allow_loopback_ipc: false,
+            allow_network: state.policy.allow_network,
+            readable_roots: state.policy.restrict_read.then_some(readable_roots),
         };
         return crate::execute_command_ctx(&state.cwd, &args, &ctx)
             .await

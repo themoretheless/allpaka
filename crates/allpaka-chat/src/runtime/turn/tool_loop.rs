@@ -281,6 +281,7 @@ impl Turn<'_> {
         } else {
             Vec::new()
         };
+        let readable_roots: Vec<PathBuf> = project.roots.iter().map(|r| r.path.clone()).collect();
         let session_id_owned = s.lock().unwrap().id.clone();
         let exec_ctx = crate::ExecContext {
             data: Some(app.data.as_ref()),
@@ -288,6 +289,8 @@ impl Turn<'_> {
             sandbox_mode: effective_sandbox,
             writable_roots: &writable_roots,
             allow_loopback_ipc: false,
+            allow_network: policy.allow_network,
+            readable_roots: policy.restrict_read.then_some(readable_roots),
         };
         if let Some(res) = self
             .try_dispatch_parity(

@@ -34,6 +34,11 @@ Studio переносит идеи [Harness²](https://github.com/google-researc
 на каждом запросе. Файлы, состоящие только из HTML-комментариев, ничего не
 добавляют. **Пустой харнесс оставляет системный промпт прежним байт в байт.**
 
+В runtime дополнительно подхватываются `.agents/skills/<имя>/SKILL.md` из корней
+рабочей папки. При совпадении имени дерево harness имеет приоритет. SSH-корни,
+невалидные имена и записи сверх лимитов пропускаются. Такие workspace skills
+не входят в редактор и не сохраняются в ревизиях harness.
+
 Проверки перед сохранением (нарушение — ревизия не создаётся):
 
 - путь вне таблицы выше отклоняется;
@@ -56,8 +61,9 @@ Studio переносит идеи [Harness²](https://github.com/google-researc
   `writes: true` **и** запись разрешена в разговоре и папке. Субагент
   наследует политику исполнения родителя: делегирование не открывает доступ к
   командам, MCP или RAG. Результат — последний ответ субагента.
-- `run_script{path, args}` доступен в Auto/Goal при включённом плагине команд
-  и политике `trusted_unsandboxed`. Скрипты записываются в
+- `run_script{path, args}` доступен в Auto/Goal при включённом плагине команд,
+  если политика разрешает команды (в пробах — `sandboxed` или
+  `trusted_unsandboxed`). Скрипты записываются в
   `<data>/harness/run/<sha256 дерева>/` и запускаются из первого корня проекта
   через тот же исполнитель, что и `run_command` (таймаут до 120 с, вывод до
   128 КиБ).
@@ -74,15 +80,23 @@ Studio переносит идеи [Harness²](https://github.com/google-researc
   `command`-хуки выполняются только при включённом плагине команд.
   Пример: `{"pre_tool":[{"matcher":"write_file","args_contains":"Cargo.lock","block":"Не редактируй lock-файл."}],"post_tool":[{"matcher":"read_file","max_output":4000}]}`.
 
-### Хранение
+### Хранение и редактор
 
-- `<data>/harness/revisions/<sha256>.json` — неизменяемые ревизии
-  `{id, project_id, tree, origin, note, created_ms}`. ID покрывает проект и
-  дерево, поэтому одно и то же дерево сохраняется один раз.
-- `<data>/harness/active.state` — какая ревизия включена у какого проекта.
-  «Отключить харнесс» возвращает пустой харнесс.
-- «Импорт навыка» принимает `SKILL.md` в формате `plugins/*.SKILL.md` и
-  создаёт новую ревизию поверх включённой.
+- `<data>/harness/trees/<tree_sha256>.json` — content-addressed дерево;
+  одинаковое содержимое записывается один раз и может быть общим у ревизий.
+- `<data>/harness/revisions/<revision_id>.json` — уникальная попытка сохранения
+  `{id, project_id, tree_sha256, origin, note, job, created_ms}`. Одинаковые
+  деревья из разных попыток получают разные ID, поэтому заметки и происхождение
+  не теряются. Старые 64-hex файлы с inline `tree` читаются лениво: загрузка не
+  перезаписывает их и не запускает миграцию.
+- `<data>/harness/active.state` ссылается именно на revision ID. «Отключить
+  харнесс» возвращает пустой харнесс; активация старой ревизии выполняет rollback.
+- «Проверить» только возвращает ошибки, prompt и diff против активной ревизии.
+  «Сохранить ревизию» не активирует её, а «Активировать» — отдельное действие.
+  Индикатор показывает несохранённый черновик и сохранённую, но неактивную версию.
+- Перед активацией доступен diff. При наличии `scripts/*`, scripts навыков или
+  `hooks.json` Studio показывает предупреждение и требует подтверждение: это
+  исполняемые компоненты. «Импорт навыка» также создаёт ревизию без активации.
 
 ## Улучшение на задаче (Propose → Probe → Compose)
 
@@ -205,10 +219,20 @@ Champion, только у Champion — победа, у обоих отсутс�
   `block`, `inject` и `max_output` продолжают работать. Если дерево содержит
   отключённые командные компоненты, прогон получает предупреждение, а
   предлагающий видит его в свидетельствах.
+- `execution: "sandboxed"` разрешает команды в строгой ОС-песочнице: запись
+  ограничена копией пробы, чтение — корнями проекта, системными runtime-путями
+  и материализованными `<data>/harness/run` scripts. Остальные Studio data,
+  секреты вне разрешённых корней, symlink escape и запись вне копии закрыты.
+  Сеть по умолчанию запрещена; для внешнего CLI её открывает только явный
+  `external.network: true`. На macOS применяется Seatbelt-профиль, на Linux —
+  отдельный bwrap namespace без молчаливого перехода к trusted-режиму.
 - `execution: "trusted_unsandboxed"` явно разрешает команды и внешние
   инструменты при включённом плагине команд. Фоновые команды в headless-пробах
   всё равно запрещены. Субагенты наследуют выбранную политику; предлагающие и
   выбирающие всегда работают в `files_only`.
+- У ограниченных процессов есть групповой guard: timeout, отмена future и drop
+  завершают не только родителя, но и внучатые процессы. Результат timeout
+  сохраняется с `outcome: "timeout"` и `error_class: "timeout"`.
 - Перед первым прогоном задачи записываемые корни копируются в
   `$TMPDIR/allpaka-harness/<job>/<task>/snapshot/` (без скрытых файлов,
   symlink, `target/`, `node_modules/`, не больше 20 000 файлов и 256 МиБ).
@@ -249,13 +273,37 @@ Champion, только у Champion — победа, у обоих отсутс�
 У каждой задачи своя ревизия и своя запись в библиотеке (`<job>-<номер>`),
 «Принять результат» действует для каждой задачи отдельно.
 
-**Серия из датасета** (`dataset: {id, version?, limit?}`) — аналог
+**Серия из датасета** (`dataset: {id, version?, limit?, sha256?}`) — аналог
 бенчмарков Harness² на данных проекта. Каждый образец набора примеров
 Studio (до 20) становится задачей: вход плюс контексты. Его
 `expected_output` передаётся судье рубрики как эталон (`reference`) и нигде
 больше не используется: предлагающие, композитор и выбирающий его не видят.
 
-**Внешний исполнитель** (`external: {command, layout}`) — аналог
+**Dataset fit** (`job_mode: "fit"`) обучает одну ревизию на всём датасете,
+а не серию независимых ревизий:
+
+- Нужны минимум два samples со стабильными ID. SHA-256 от
+  `dataset_sha256 + sample_id` детерминированно выбирает `floor(n/5)` holdout
+  samples, минимум один; остальные образуют train. Порядок файлов и запроса на
+  split не влияет.
+- `POST /api/harness/fit-preview` заранее возвращает точные Train/Holdout,
+  входы samples и бюджет, но не `expected_output`. В Studio запуск требует
+  сначала показать этот preview; job закрепляет проверенные `version` и `sha256`,
+  поэтому обновление датасета между preview и стартом отклоняется.
+- Каждый candidate rollout выполняется на каждом train sample и собирается в
+  один агрегированный `RunView`. Агрегат доставлен только при доставке на всех
+  train samples. Propose/Probe/Compose и blind Select работают с такими
+  агрегатами; holdout input и все expected outputs в их контекст не попадают.
+- После выбора Champion отдельно выполняются свежие Base/Champion пары на
+  holdout. `reference` получает только rubric judge; comparator его не видит.
+  Per-sample reports сохраняются в `outcome.fit.holdout`, объединённые
+  wins/losses/ties — в `outcome.validation`; смешанные исходы не выдаются за улучшение.
+- Бюджет: `train_rollouts = 4*k*train.len`, `proposer_stages = 3*k`,
+  `holdout_rollouts = 2*validation.runs*holdout.len`. Результат — одна ревизия
+  с `job` и одна запись библиотеки `<job>-fit`. Артефакты resume лежат в
+  `fit/search/` и `fit/holdout/<sample_id>/`; кэши изолированы sample ID.
+
+**Внешний исполнитель** (`external: {command, layout, network}`) — аналог
 субстратов OpenCode/Codex в Harness²:
 - Прогоны выполняет внешний агентный CLI, а не цикл Studio.
 - Команда запускается через `/bin/sh -c` в копии первой записываемой папки.
@@ -270,10 +318,10 @@ Studio (до 20) становится задачей: вход плюс конт
 
   Разложенные файлы не считаются изменениями прогона.
 - Хуки Studio к внешнему агенту не применяются.
-- Запуск разрешён только при включённом плагине команд и явном
-  `execution: "trusted_unsandboxed"`; запрос без этого режима получает HTTP
-  400. Внешний CLI не изолирован: копия рабочей папки не ограничивает его shell,
-  файловый или сетевой доступ.
+- Нужен включённый плагин команд и явный `execution: "sandboxed"` или
+  `"trusted_unsandboxed"`. В sandboxed режиме `network: true` — обязательный
+  отдельный opt-in для model API; без него запрос получает HTTP 400. Trusted
+  режим не изолирует shell, файлы или сеть.
 
 **Результат**: выбранное дерево сохраняется ревизией с `origin` = включённой
 ревизией, но **не включается** — нужно нажать «Принять результат». В отчёте:
@@ -337,17 +385,29 @@ validation-прогоны и comparisons, а Base с неизменным пол
 - не больше одного урока `{cue, lesson, evidence, confidence}` или `null`.
 
 Урок сохраняется (вместе с выбранным деревом) только при заполненных `cue`,
-`lesson` и `evidence`. Как и в Harness², это происходит сразу после выбора,
-независимо от того, принят ли результат.
+`lesson` и `evidence`, независимо от принятия ревизии. Сохранение ещё не означает
+доверие: жизненный цикл записи определяется свежей validation:
+
+- `unvalidated` — по умолчанию, включая старые записи без verdict, `not_run`,
+  `unchanged`, `inconclusive`, `no_observed_difference` и новую регрессию;
+- `improvement_observed` — только после свежего наблюдаемого улучшения;
+- первая повторная `regression_observed` для подтверждённого урока с тем же cue
+  переводит его в `questioned`, вторая — в `superseded`; сохраняются
+  `regression_count` и `superseded_by`;
+- `enabled: false` вручную отключает ошибочную запись. Повторное включение не
+  повышает её validation status. Числовые scores в библиотеку не попадают.
 
 ```
 <data>/harness/library/<проект>/INDEX.md
 <data>/harness/library/<проект>/entries/<job>/{harness.json, EXPERIENCE.md, entry.json}
 ```
 
-Следующие запуски того же проекта получают в свидетельствах `INDEX.md` и
-записи, отсортированные по числу общих слов урока и задачи (до 24 000
-символов). Запуск никогда не видит собственную запись. Блок `GENERALIZE`
+Proposer получает не весь INDEX, а максимум **три** записи с ненулевой
+релевантностью задаче, отсортированные по общим словам cue/lesson (текст до
+24 000 символов). Учитываются только `enabled && improvement_observed`; текущий
+job исключён. Inline текст содержит урок и ссылки, а полные
+`library/entries/<job>/{EXPERIENCE.md,harness.json}` передаются отдельными
+read-on-demand evidence-файлами без встраивания всего дерева. Блок `GENERALIZE`
 требует переносить компоненты копированием и перепроверять факты рабочей папки.
 
 ## API
@@ -355,24 +415,28 @@ validation-прогоны и comparisons, а Base с неизменным пол
 | Метод | Путь | Что делает |
 |---|---|---|
 | GET | `/api/harness?project_id=` | включённое дерево, проверка, предпросмотр промпта, ревизии |
-| POST | `/api/harness` | `{project_id, tree, note, activate}` → новая ревизия |
-| POST | `/api/harness/activate` | `{project_id, revision \| null}` |
+| POST | `/api/harness/validate` | `{project_id, tree}` → проверка и diff без записи |
+| POST | `/api/harness` | `{project_id, tree, note, activate}` → новая уникальная ревизия |
+| POST | `/api/harness/activate` | `{project_id, revision \| null}` — активация, rollback или отключение |
 | POST | `/api/harness/import-skill` | `{project_id, text, activate}` |
 | GET | `/api/harness/revisions/:id` | ревизия и diff от родителя |
-| GET/POST | `/api/harness/jobs` | список / `{session_id, k, mode, agentic?, rubric?, validation?, tasks?, dataset?, execution?, external?, provider?, model?}` |
+| GET/POST | `/api/harness/jobs` | список / `{session_id, job_mode?, k, mode, agentic?, rubric?, validation?, tasks?, dataset?, execution?, external?, provider?, model?}` |
+| POST | `/api/harness/fit-preview` | точный Train/Holdout и бюджет без expected outputs |
 | GET | `/api/harness/jobs/:id` | запись запуска, итог, diff |
 | POST | `/api/harness/jobs/:id/{cancel,resume}` | управление запуском |
 | POST | `/api/harness/jobs/:id/adopt` | `{task?, override_regression?}` — включить результат задачи |
-| GET | `/api/harness/library?project_id=` | записи библиотеки |
+| GET | `/api/harness/library?project_id=` | записи библиотеки и lifecycle |
+| POST | `/api/harness/library/enabled` | `{project_id, entry_id, enabled}` — ручное отключение/разрешение |
 
 Для внутренних проб `execution` по умолчанию сохраняется как `files_only`.
-Для `external` обязательно явное `execution: "trusted_unsandboxed"`. В сводке
-`outcome.runs[]` доступны `trace_id`, `warnings`, `duration_ms`, `steps` и
-`error_class`; полные `usage`, `cache_key` и `workspace_fingerprint` остаются в
-JSON прогона, чтобы не раздувать ответ job. Такие же сводки плюс `score`
-находятся в `outcome.validation.pairs[].base/champion`. Общие предупреждения
-запуска находятся в `job.warnings`, а ID образцов датасета — в
-`job.sample_ids`. При `regression_observed` обычный adopt возвращает 409;
+Для `external` обязателен явный `sandboxed` или `trusted_unsandboxed`; sandboxed
+CLI дополнительно требует `external.network: true`. В сводке `outcome.runs[]`
+доступны `trace_id`, `warnings`, `duration_ms`, `steps` и `error_class`; полные
+`usage`, `cache_key` и `workspace_fingerprint` остаются в JSON прогона, чтобы не
+раздувать ответ job. Такие же сводки плюс `score` находятся в
+`outcome.validation.pairs[].base/champion`. Общие предупреждения запуска
+находятся в `job.warnings`, ID образцов — в `job.sample_ids`, а split и бюджет —
+в `job.fit`. При `regression_observed` обычный adopt возвращает 409;
 `override_regression: true` подтверждает осознанное исключение.
 
 ## Чем отличается от Harness²
@@ -414,10 +478,14 @@ HTTP API проверяет:
 - агентный запуск по серии из двух задач с рубрикой;
 - серию из датасета, где эталон доходит только до судьи, а `sample_ids`
   сохраняются в job;
+- dataset fit: preview совпадает с фактическим split, SHA mismatch отклоняется,
+  бюджет `8+2`, одна ревизия, агрегированные train rollouts, holdout regression
+  и отсутствие holdout input / expected outputs в запросах proposer и composer;
+  отмена удаляет scratch, а resume переиспользует сохранённые aggregate-rollout’ы;
 - полный cache key, fingerprint snapshot, trace ID и метрики в сохранённом
   rollout, а также удаление временного snapshot после задачи;
-- запуск через внешний CLI с раскладкой `codex`, отклонение внешнего CLI без
-  доверенного режима и совместимость при возобновлении старого запуска;
+- внешний CLI с раскладкой `codex` в trusted и sandboxed режимах, явный network
+  opt-in, timeout и совместимость при возобновлении старого запуска;
 - что пробы не трогают рабочую папку и не сохраняют разговоры;
 - принятие результата и запись в библиотеке.
 
@@ -453,6 +521,14 @@ Rust-тесты отдельно проверяют на сценарной мо
 - раскладки `codex`/`opencode`, запрет внешнего CLI в `files_only` и доверенный
   внешний CLI на копии рабочей папки;
 - предупреждения политики в свидетельствах и сводке прогонов;
+- строгий sandbox: запрет host secret read/write, symlink escape и сети,
+  исключение для materialized scripts, завершение внучатых процессов при
+  timeout и cancel;
+- детерминированный fit split и требование доставки на каждом train sample;
+- уникальные revision ID при дедупликации tree, rollback, project isolation и
+  lazy-чтение legacy revisions;
+- lifecycle библиотеки, top-3 validated context, отдельные evidence-файлы,
+  ручное отключение и regression → questioned → superseded;
 - оценки по рубрике только после выбора;
 - предупреждения серии задач.
 

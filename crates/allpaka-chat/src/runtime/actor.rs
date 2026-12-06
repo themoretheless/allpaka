@@ -55,7 +55,7 @@ pub(crate) fn persist(app: &App, s: &SharedSession) {
 /// `SaveGate` drops stale checkpoints if a newer snapshot has been queued.
 pub(crate) fn persist_streaming(app: &App, s: &SharedSession) {
     let payload = {
-        let mut guard = s.lock().unwrap();
+        let guard = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.ephemeral.is_some() {
             return;
         }
@@ -65,15 +65,9 @@ pub(crate) fn persist_streaming(app: &App, s: &SharedSession) {
             .latest_seq
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
-        match serde_json::to_vec(&*guard) {
-            Ok(bytes) => (file, gate, seq, bytes),
-            Err(e) => {
-                guard.error = Some(format!("History could not be saved: {e}"));
-                return;
-            }
-        }
+        (file, gate, seq, guard.clone())
     };
-    let (file, gate, seq, bytes) = payload;
+    let (file, gate, seq, snapshot) = payload;
     let shared = s.clone();
     let write = move || {
         let _io = gate
@@ -83,8 +77,18 @@ pub(crate) fn persist_streaming(app: &App, s: &SharedSession) {
         if gate.latest_seq.load(std::sync::atomic::Ordering::SeqCst) != seq {
             return;
         }
-        if let Err(e) = crate::storage::atomic_write_bytes_with_sync(&file, &bytes, true) {
-            shared.lock().unwrap().error = Some(format!("History could not be saved: {e}"));
+        let result = serde_json::to_vec(&snapshot)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| crate::storage::atomic_write_bytes_with_sync(&file, &bytes, true));
+        if let Err(e) = result {
+            // A synchronous save takes the locks in the opposite order.
+            drop(_io);
+            let mut state = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if gate.latest_seq.load(std::sync::atomic::Ordering::SeqCst) == seq {
+                state.error = Some(format!("History could not be saved: {e}"));
+            }
         }
     };
     if let Ok(handle) = tokio::runtime::Handle::try_current() {

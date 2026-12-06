@@ -108,3 +108,27 @@ pub(crate) fn contended(secs_per_token: f64, scale: f64) -> f64 {
         f64::INFINITY
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn co_residency_charges_only_pools_on_the_same_host() {
+        let nodes = [
+            Node {
+                contention: 0.5,
+                ..Node::default()
+            },
+            Node {
+                contention: 0.8,
+                ..Node::default()
+            },
+            Node::default(),
+        ];
+        let scales = co_residency_scale(&["desk", "desk", "server"], &[0, 1, 2], &nodes);
+        assert_eq!(scales, [Some(0.5), Some(0.8), None]);
+        assert_eq!(contended(0.125, scales[0].unwrap()), 0.25);
+        assert!(contended(0.125, 0.0).is_infinite());
+    }
+}

@@ -93,7 +93,8 @@ pub(super) fn evidence(
         );
     }
     if !plan.library.is_empty() {
-        files.insert("library/LIBRARY.md".into(), plan.library.clone());
+        files.insert("library/LIBRARY.md".into(), plan.library.text.clone());
+        files.extend(plan.library.files.clone());
     }
     Evidence {
         text: evidence_text(plan, current, bases, pool),
@@ -134,8 +135,8 @@ pub(super) fn evidence_text(
     }
     if !plan.library.is_empty() {
         out.push_str(&format!(
-            "\n# LIBRARY (finished harnesses and lessons from earlier tasks in this project)\n{}\n",
-            plan.library
+            "\n# LIBRARY (validated lessons from earlier tasks in this project)\n{}\n",
+            plan.library.text
         ));
     }
     out
@@ -689,6 +690,7 @@ pub async fn run(plan: Plan<'_>) -> Result<Outcome> {
         reflection,
         scores,
         validation: Some(validation),
+        fit: None,
         warnings,
     })
 }

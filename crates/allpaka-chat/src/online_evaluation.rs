@@ -157,6 +157,9 @@ pub(crate) struct BindInput {
     active: bool,
 }
 static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static VERIFIED_RULES: std::sync::LazyLock<crate::storage::VerifiedStore<Snapshot>> =
+    std::sync::LazyLock::new(|| crate::storage::VerifiedStore::strict(1000));
+
 struct Store {
     directory: std::path::PathBuf,
 }
@@ -177,25 +180,13 @@ impl Store {
         Ok(self.directory.join(format!("{hash}.json")))
     }
     fn get(&self, hash: &str) -> Result<Snapshot> {
-        use std::io::Read;
-        let path = self.path(hash)?;
-        if !std::fs::symlink_metadata(&path)?.file_type().is_file() {
-            bail!("Invalid rule file");
-        }
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)?
-            .take(8193)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > 8192 {
-            bail!("Rule exceeds read limit");
-        }
-        let value = crate::strict_json::parse(std::str::from_utf8(&bytes)?)?;
-        let snapshot: Snapshot = serde_json::from_value(value)?;
-        snapshot.validate()?;
-        if snapshot.rule_sha256 != hash {
-            bail!("Rule filename mismatch");
-        }
-        Ok(snapshot)
+        VERIFIED_RULES.load(self.path(hash)?, 8192, |snapshot| {
+            snapshot.validate()?;
+            if snapshot.rule_sha256 != hash {
+                bail!("Rule filename mismatch");
+            }
+            Ok(())
+        })
     }
     fn binding_directory(&self, project: &str, rule: &str) -> Result<std::path::PathBuf> {
         if !technical(project) || !technical(rule) {
@@ -862,20 +853,15 @@ impl Store {
             bail!("Invalid online rule page");
         }
         let mut snapshots = Vec::new();
-        let mut count = 0;
-        for entry in std::fs::read_dir(&self.directory)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            count += 1;
-            if count > 1000 || !entry.file_type()?.is_file() {
-                bail!("Online rule catalog exceeds scan limit");
-            }
-            let hash = path
+        let names = crate::storage::catalog_names(
+            &self.directory,
+            crate::storage::CatalogKind::RuleFiles,
+            "Online rule",
+        )?;
+        for name in names.iter() {
+            let hash = std::path::Path::new(name)
                 .file_stem()
-                .and_then(|s| s.to_str())
+                .and_then(|stem| stem.to_str())
                 .ok_or_else(|| anyhow::anyhow!("Invalid rule filename"))?;
             let snapshot = self.get(hash)?;
             if snapshot.rule.project_id != project {

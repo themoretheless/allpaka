@@ -7,14 +7,17 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{io::Read, path::Path};
+static VERIFIED: std::sync::LazyLock<crate::storage::VerifiedStore<Snapshot>> =
+    std::sync::LazyLock::new(|| crate::storage::VerifiedStore::strict(32));
+
 static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Definition {
     settings: Settings,
     rubric: String,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
     kind: String,
@@ -44,32 +47,22 @@ fn read(data: &Path, hash: &str) -> Result<Snapshot> {
         bail!("Invalid model evaluator hash");
     }
     let path = directory(data)?.join(format!("{hash}.json"));
-    if !std::fs::symlink_metadata(&path)?.file_type().is_file() {
-        bail!("Invalid model evaluator packet");
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(64001)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > 64000 {
-        bail!("Model evaluator packet exceeds bound");
-    }
-    let packet: Snapshot =
-        serde_json::from_value(crate::strict_json::parse(std::str::from_utf8(&bytes)?)?)?;
-    if packet.kind != "online_model_evaluator"
-        || packet.schema_version != 1
-        || packet.evaluator_sha256 != hash
-        || packet.evaluator_id != format!("model_quality.{hash}")
-        || packet.evaluator_version != 1
-        || digest(&packet.definition)? != hash
-        || packet.definition.rubric.trim().is_empty()
-        || packet.definition.rubric.len() > 16000
-        || packet.definition.settings.mode != Mode::Chat
-        || packet.definition.settings.allow_writes
-    {
-        bail!("Model evaluator integrity mismatch");
-    }
-    Ok(packet)
+    VERIFIED.load(path, 64000, |packet| {
+        if packet.kind != "online_model_evaluator"
+            || packet.schema_version != 1
+            || packet.evaluator_sha256 != hash
+            || packet.evaluator_id != format!("model_quality.{hash}")
+            || packet.evaluator_version != 1
+            || digest(&packet.definition)? != hash
+            || packet.definition.rubric.trim().is_empty()
+            || packet.definition.rubric.len() > 16000
+            || packet.definition.settings.mode != Mode::Chat
+            || packet.definition.settings.allow_writes
+        {
+            bail!("Model evaluator integrity mismatch");
+        }
+        Ok(())
+    })
 }
 pub(crate) async fn save_api(
     axum::extract::State(app): axum::extract::State<App>,

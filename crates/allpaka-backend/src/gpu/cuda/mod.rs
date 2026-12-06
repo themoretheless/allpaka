@@ -64,21 +64,17 @@ pub fn detach(mapping: &[u8]) {
 
 /// Upload NeoX RoPE inv_freq once so decode can skip per-token rope H2D.
 pub fn set_rope_inv_freq(inv_freq: &[f32]) -> bool {
-    if inv_freq.is_empty() {
-        return false;
-    }
     with_gpu(|gpu| {
-        if gpu.d_rope_freq_n != inv_freq.len() || gpu.d_rope_freq.is_none() {
-            let buf = gpu.stream.alloc_zeros::<f32>(inv_freq.len()).ok()?;
-            gpu.d_rope_freq = Some(buf);
-            gpu.d_rope_freq_n = inv_freq.len();
-        }
-        if let Some(buf) = gpu.d_rope_freq.as_mut() {
-            gpu.stream.memcpy_htod(inv_freq, buf).ok()?;
-        }
+        // Invalidate old frequencies even if uploading the replacement fails.
+        gpu.d_rope_freq_n = 0;
+        gpu.d_rope_freq = None;
         // Rope inputs changed — drop graphs.
         gpu.clear_decode_graphs();
         gpu.decode_graph_key = 0;
+        if !inv_freq.is_empty() {
+            gpu.d_rope_freq = Some(gpu.stream.clone_htod(inv_freq).ok()?);
+            gpu.d_rope_freq_n = inv_freq.len();
+        }
         Some(true)
     })
     .unwrap_or(false)
@@ -106,13 +102,12 @@ pub fn set_quant_gemm(on: bool) -> bool {
 /// Upload the local layers' RoPE inv_freq (Gemma 3); empty clears it.
 pub fn set_rope_inv_freq_swa(inv_freq: &[f32]) -> bool {
     with_gpu(|gpu| {
-        gpu.d_rope_freq_swa = if inv_freq.is_empty() {
-            None
-        } else {
-            gpu.stream.clone_htod(inv_freq).ok()
-        };
+        gpu.d_rope_freq_swa = None;
         gpu.clear_decode_graphs();
         gpu.decode_graph_key = 0;
+        if !inv_freq.is_empty() {
+            gpu.d_rope_freq_swa = Some(gpu.stream.clone_htod(inv_freq).ok()?);
+        }
         Some(true)
     })
     .unwrap_or(false)

@@ -141,24 +141,44 @@ pub(crate) enum CommandExecution {
 pub(crate) struct ExecutionPolicy {
     pub(crate) commands: CommandExecution,
     pub(crate) external_tools: bool,
+    /// Network access for commands and hooks. MCP/RAG remain governed by
+    /// `external_tools`, since they do not pass through the OS sandbox.
+    pub(crate) allow_network: bool,
+    /// Restrict command reads to project roots, harness scripts and system
+    /// runtime files instead of allowing the whole host filesystem.
+    pub(crate) restrict_read: bool,
 }
 impl ExecutionPolicy {
     pub(crate) const fn files_only() -> Self {
         Self {
             commands: CommandExecution::Disabled,
             external_tools: false,
+            allow_network: false,
+            restrict_read: true,
         }
     }
     pub(crate) const fn trusted_unsandboxed() -> Self {
         Self {
             commands: CommandExecution::TrustedUnsandboxed,
             external_tools: true,
+            allow_network: true,
+            restrict_read: false,
         }
     }
     pub(crate) const fn sandboxed(mode: sandbox::SandboxMode) -> Self {
         Self {
             commands: CommandExecution::Sandboxed(mode),
             external_tools: true,
+            allow_network: true,
+            restrict_read: false,
+        }
+    }
+    pub(crate) const fn sandboxed_probe(allow_network: bool) -> Self {
+        Self {
+            commands: CommandExecution::Sandboxed(sandbox::SandboxMode::WorkspaceWrite),
+            external_tools: false,
+            allow_network,
+            restrict_read: true,
         }
     }
 }

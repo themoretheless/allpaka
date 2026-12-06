@@ -6,6 +6,7 @@ use super::*;
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ProbeExecution {
     FilesOnly,
+    Sandboxed,
     TrustedUnsandboxed,
 }
 
@@ -28,6 +29,8 @@ impl Default for ValidationRequest {
 #[serde(deny_unknown_fields)]
 pub(crate) struct StartRequest {
     pub(super) session_id: String,
+    #[serde(default)]
+    pub(super) job_mode: JobMode,
     #[serde(default = "default_k")]
     pub(super) k: usize,
     #[serde(default)]
@@ -61,17 +64,23 @@ pub(crate) struct StartRequest {
     #[serde(default)]
     pub(super) execution: Option<ProbeExecution>,
     /// Run rollouts with an external agent CLI instead of Studio's loop.
-    /// Needs the command plugin and explicit trusted_unsandboxed execution.
+    /// Needs the command plugin and trusted_unsandboxed execution, or sandboxed
+    /// execution with explicit network access for the CLI's model API.
     #[serde(default)]
     pub(super) external: Option<External>,
 }
 
 impl StartRequest {
-    fn policy(&self) -> crate::ExecutionPolicy {
+    pub(super) fn policy(&self) -> crate::ExecutionPolicy {
         match self.execution {
             Some(ProbeExecution::TrustedUnsandboxed) => {
                 crate::ExecutionPolicy::trusted_unsandboxed()
             }
+            Some(ProbeExecution::Sandboxed) => crate::ExecutionPolicy::sandboxed_probe(
+                self.external
+                    .as_ref()
+                    .is_some_and(|external| external.network),
+            ),
             Some(ProbeExecution::FilesOnly) | None => crate::ExecutionPolicy::files_only(),
         }
     }
@@ -124,6 +133,10 @@ pub(crate) struct DatasetRef {
     pub(super) version: Option<u64>,
     #[serde(default)]
     pub(super) limit: Option<usize>,
+    /// Optional content identity returned by fit-preview; prevents starting
+    /// a job against a dataset version different from the reviewed split.
+    #[serde(default)]
+    pub(super) sha256: Option<String>,
 }
 pub(super) fn default_k() -> usize {
     1
@@ -154,6 +167,8 @@ pub(crate) struct JobRecord {
     /// Stable dataset sample IDs, parallel to `tasks`; empty without a dataset.
     #[serde(default)]
     pub(super) sample_ids: Vec<Option<String>>,
+    #[serde(default)]
+    pub(super) fit: Option<FitSpec>,
     pub(super) executor: Settings,
     pub(super) base_revision: Option<String>,
     pub(super) created_ms: u64,
@@ -303,6 +318,18 @@ pub(super) async fn execute(app: &App, id: &str) -> Result<()> {
     proposer_agent.mode = Mode::Auto;
     proposer_agent.allow_writes = true;
     proposer_agent.max_steps = 40;
+    if job.request.job_mode == JobMode::Fit {
+        return fit::execute(
+            app,
+            &job,
+            base,
+            proposer,
+            proposer_agent,
+            proposer_provider,
+            legacy_external,
+        )
+        .await;
+    }
     for (index, task) in job.tasks.iter().enumerate() {
         if job.results.iter().any(|r| r.index == index) {
             continue;
@@ -382,10 +409,11 @@ pub(super) async fn execute(app: &App, id: &str) -> Result<()> {
         let outcome = outcome?;
         let revision = if outcome.tree != base {
             Some(
-                harness::save_revision(
+                harness::save_job_revision(
                     &app.data,
                     &job.project_id,
                     &outcome.tree,
+                    id.to_string(),
                     job.base_revision.clone(),
                     &format!(
                         "harness job {id}{}: {} ({:?}, k={})",
@@ -411,8 +439,11 @@ pub(super) async fn execute(app: &App, id: &str) -> Result<()> {
                 &entry_id,
                 &outcome.tree,
                 reflection,
-                &outcome.chosen,
-                &outcome.selection_why,
+                harness_library::LessonSelection {
+                    chosen: &outcome.chosen,
+                    why: &outcome.selection_why,
+                },
+                outcome.validation.as_ref(),
             )?,
             None => None,
         };

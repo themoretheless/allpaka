@@ -101,14 +101,24 @@ pub(crate) fn prefix_key(namespace: u32, tokens: &[u32]) -> Vec<u32> {
     key
 }
 
+/// Find a snapshot whose recurrent state can be paired with the KV already
+/// resident in this session. Callers pass only tokens confirmed resident.
+pub(crate) fn resident_prefix_snapshot(
+    cache: &mut PrefixCache<PrefixSnap>,
+    namespace: u32,
+    tokens: &[u32],
+) -> Option<Arc<PrefixSnap>> {
+    let hit = cache.longest_prefix(&prefix_key(namespace, tokens))?;
+    let matched = hit.matched_tokens.checked_sub(1)?;
+    (matched > 0 && hit.value.tokens == matched).then_some(hit.value)
+}
+
 pub(crate) fn exact_prefix_snapshot(
     cache: &mut PrefixCache<PrefixSnap>,
     namespace: u32,
     tokens: &[u32],
 ) -> Option<Arc<PrefixSnap>> {
-    let key = prefix_key(namespace, tokens);
-    let hit = cache.longest_prefix(&key)?;
-    (hit.matched_tokens == key.len() && hit.value.tokens == tokens.len()).then_some(hit.value)
+    resident_prefix_snapshot(cache, namespace, tokens).filter(|snap| snap.tokens == tokens.len())
 }
 
 /// Parked named sessions (`session_id`) and when each was last used. A
@@ -223,6 +233,14 @@ mod tests {
                 .logits,
             &[4.0]
         );
+        assert_eq!(
+            resident_prefix_snapshot(&mut cache, first, &[1, 2, 3, 7])
+                .unwrap()
+                .tokens,
+            3
+        );
+        assert!(resident_prefix_snapshot(&mut cache, first, &[1, 2, 7]).is_none());
+        assert!(resident_prefix_snapshot(&mut cache, second, &[1, 2, 3, 7]).is_none());
         assert!(exact_prefix_snapshot(&mut cache, first, &[1, 2]).is_none());
         assert!(exact_prefix_snapshot(&mut cache, second, &[1, 2, 3]).is_none());
     }

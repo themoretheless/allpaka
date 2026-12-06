@@ -70,8 +70,7 @@
   <header>
     <button id="menu-toggle" aria-label="Проекты и чаты">☰</button>
     <div class="header-title">
-      <span class="eyebrow">Рабочее пространство</span>
-      <h1 id="title">Новый разговор</h1>
+      <h1 id="title">Новый разговор</h1><span id="header-mode" class="muted">Chat</span>
     </div>
     <div class="header-actions">
       <button id="file-toggle" title="Файлы проекта (⌘P / Ctrl+P)" aria-label="Файлы проекта"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5a1 1 0 0 1 1-1h3l1.5 1.5h4.5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1z"/></svg><span class="hb-label">Файлы</span></button>
@@ -100,6 +99,15 @@
       </details>
     </div>
   </header>
+  <nav class="conversation-tabs" aria-label="Вид разговора">
+    <button id="chat-view" aria-pressed="true">Чат</button>
+    <button id="trajectory-view" aria-pressed="false">Траектория</button>
+  </nav>
+  <section id="trajectory" hidden aria-label="Траектория">
+    <div class="trajectory-toolbar"><span id="trajectory-counts" class="muted"></span><input type="search" id="trajectory-search" aria-label="Поиск по траектории" placeholder="Поиск по траектории"></div>
+    <div id="trajectory-map" aria-label="Последовательность событий"></div>
+    <div id="trajectory-events"></div>
+  </section>
 
   <div id="model-info" class="muted" hidden></div>
   <div id="branch-origin" hidden></div>
@@ -218,6 +226,11 @@
       </div>
     </div>
 
+    <div class="composer-readings muted">
+      <span title="Средняя скорость за время запроса">◴ <b id="turn-reading">0 turns</b> <b id="step-reading" title="Завершённые запросы к модели за разговор">0 steps</b> · <b id="rate-reading">—</b> tok/s</span>
+      <span title="Доля входных токенов из кэша">▤ <b id="total-reading" title="Входные и выходные токены за разговор">0</b> tok · Cache hit <b id="cache-reading">—</b></span>
+      <span title="Заполнение окна контекста"><i id="context-gauge"></i> <b id="context-reading">—</b></span>
+    </div>
     <div class="composer-foot"><span id="mode-help">Chat · чтение контекста и ответы</span>
         <span class="composer-hint">⌘ ↵</span></div>
 
@@ -399,25 +412,34 @@
     <label>Содержимое<textarea id="harness-text" rows="16" spellcheck="false"></textarea></label>
   </div>
   <ul id="harness-errors"></ul>
+  <p id="harness-dirty" class="muted" role="status"></p>
+  <p class="error">Внимание: <code>scripts/*</code> и команды в <code>hooks.json</code> исполняемы. Перед активацией проверьте diff; Studio отдельно спросит подтверждение при их наличии.</p>
   <label>Комментарий к ревизии<input id="harness-note" maxlength="4000"></label>
-  <button id="harness-save" type="button">Сохранить и включить</button>
+  <button id="harness-check" type="button">Проверить и показать diff</button>
+  <button id="harness-save" type="button">Сохранить ревизию, не включать</button>
+  <button id="harness-activate" type="button" disabled>Активировать сохранённую</button>
+  <details><summary>Diff черновика или выбранной ревизии</summary><pre id="harness-diff">Нажмите «Проверить» или выберите diff ревизии.</pre></details>
   <details><summary>Итоговая часть системного промпта</summary><pre id="harness-preview"></pre></details>
-  <details><summary>Ревизии</summary><div id="harness-revisions"></div></details>
-  <details><summary>Импорт навыка (SKILL.md)</summary><textarea id="harness-import-text" rows="6" spellcheck="false" placeholder="---&#10;name: имя&#10;description: когда применять&#10;---&#10;Инструкции"></textarea><button id="harness-import" type="button">Импортировать навык</button></details>
+  <details><summary>Ревизии и откат</summary><div id="harness-revisions"></div></details>
+  <details><summary>Импорт навыка (SKILL.md)</summary><textarea id="harness-import-text" rows="6" spellcheck="false" placeholder="---&#10;name: имя&#10;description: когда применять&#10;---&#10;Инструкции"></textarea><button id="harness-import" type="button">Сохранить навык новой ревизией</button></details>
   <h3>Улучшить на задаче этого разговора</h3>
-  <p>Propose → Probe → Compose без эталонных ответов: k базовых прогонов, кандидаты INV (как агент работает) и DOM (что знает практик), каждый проверяется одним прогоном, затем композиция и слепой выбор по результату. Прогоны идут на копиях записываемых папок и стоят 4k ходов агента и 3k вызовов модели. После выбора свежие пары Base/Champion независимо проверяют результат; они не входят в поисковый бюджет. Результат не включается сам — его нужно принять.</p>
+  <p>Propose → Probe → Compose: k базовых прогонов, кандидаты INV (как агент работает) и DOM (что знает практик), каждый проверяется одним прогоном, затем композиция и слепой выбор по результату. В режиме fit кандидаты обучаются только на train; после выбора свежие пары Base/Champion проверяются на holdout. Результат не включается сам — его нужно принять.</p>
+  <label>Режим задачи<select id="harness-job-mode"><option value="stream">Поток независимых задач</option><option value="fit">Dataset fit: train → holdout</option></select></label>
   <label>Бюджет k<input id="harness-k" type="number" min="1" max="4" value="1"></label>
-  <label>Пары независимой проверки<input id="harness-validation-runs" type="number" min="0" max="4" step="1" value="1"><span class="muted">0 отключает проверку; каждая пара добавляет два свежих прогона</span></label>
-  <label>Режим<select id="harness-mode"><option value="parallel">Параллельный: шире</option><option value="sequential">Последовательный: глубже</option></select></label>
-  <label>Исполнение проб<select id="harness-execution"><option value="files_only">Только файлы (по умолчанию)</option><option value="trusted_unsandboxed">Доверенные команды без песочницы</option></select></label>
-  <p class="muted">Копия рабочей папки не изолирует команды: доверенный режим и внешний CLI получают доступ к системе и сети с правами Studio. Внешний CLI требует явно выбрать доверенный режим.</p>
+  <label>Пары независимой проверки<input id="harness-validation-runs" type="number" min="0" max="4" step="1" value="1"><span class="muted">0 отключает проверку; каждая пара добавляет два свежих прогона на holdout</span></label>
+  <label>Режим поиска<select id="harness-mode"><option value="parallel">Параллельный: шире</option><option value="sequential">Последовательный: глубже</option></select></label>
+  <label>Исполнение проб<select id="harness-execution"><option value="files_only">Только файлы (по умолчанию)</option><option value="sandboxed">Команды в строгой песочнице</option><option value="trusted_unsandboxed">Доверенные команды без песочницы</option></select></label>
+  <p class="muted">Песочница ограничивает чтение, запись и сеть. Доверенный режим получает доступ к системе и сети с правами Studio. Внешний CLI требует явно выбрать песочницу или доверенный режим.</p>
   <label>Модель предложений, необязательно<input id="harness-model" maxlength="200" placeholder="Как в разговоре"></label>
   <label><input id="harness-agentic" type="checkbox" checked> Предлагающие работают как агенты с файлами (как в Harness²); без галочки — один JSON-ответ модели</label>
   <label>Рубрика для отчёта, необязательно<textarea id="harness-rubric" rows="2" maxlength="16000" placeholder="Оценки базы и выбранного результата попадут в отчёт; на выбор не влияют"></textarea></label>
-  <label>Датасет как серия задач, необязательно<input id="harness-dataset" maxlength="80" placeholder="ID набора примеров проекта; эталон уйдёт только в оценку по рубрике"></label>
+  <label>Датасет<input id="harness-dataset" maxlength="80" placeholder="ID набора примеров проекта; обязателен для dataset fit"></label>
+  <button id="harness-fit-preview-button" type="button">Показать Train / Holdout и бюджет</button>
+  <div id="harness-fit-preview" class="muted">Для fit предпросмотр обязателен перед запуском; эталонные ответы в него не входят.</div>
   <label>Внешний исполнитель, необязательно<input id="harness-external" maxlength="2000" placeholder="Например: codex exec --json -  (задача на stdin, ответ — stdout)"></label>
   <label>Раскладка харнесса для него<select id="harness-layout"><option value="codex">Codex: AGENTS.md, .agents/skills</option><option value="opencode">OpenCode: AGENTS.md, .opencode/skills, .opencode/agent</option></select></label>
-  <label>Серия задач, необязательно<textarea id="harness-tasks" rows="3" placeholder="По умолчанию — задача разговора. Несколько задач разделяйте строкой ---; каждая следующая видит уроки предыдущих"></textarea></label>
+  <label><input id="harness-external-network" type="checkbox"> Явно разрешить внешнему CLI обращаться к модельному API по сети в песочнице</label>
+  <label>Серия задач, необязательно<textarea id="harness-tasks" rows="3" placeholder="По умолчанию — задача разговора. Несколько задач разделяйте строкой ---; в режиме потока каждая следующая видит уроки предыдущих"></textarea></label>
   <button id="harness-refine" type="button">Запустить улучшение</button>
   <div id="harness-jobs"></div>
   <div id="harness-job"></div>

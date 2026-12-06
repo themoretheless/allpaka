@@ -63,6 +63,241 @@ pub fn valid_sha256_hex(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// Read an on-disk JSON snapshot with the common file and size checks.
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &Path, limit: usize) -> Result<T> {
+    Ok(serde_json::from_slice(&read_bounded_bytes(path, limit)?)?)
+}
+
+/// Share verified small revisions between callers without trusting file metadata
+/// for content integrity. Large snapshots remain on the uncached path.
+type VerifiedSnapshots<T> = std::collections::HashMap<std::path::PathBuf, (Vec<u8>, T)>;
+
+pub(crate) struct VerifiedStore<T> {
+    cache: std::sync::Mutex<VerifiedSnapshots<T>>,
+    strict: bool,
+    capacity: usize,
+}
+
+impl<T> Default for VerifiedStore<T> {
+    fn default() -> Self {
+        Self {
+            cache: Default::default(),
+            strict: false,
+            capacity: 32,
+        }
+    }
+}
+
+impl<T: Clone + serde::de::DeserializeOwned> VerifiedStore<T> {
+    pub(crate) fn strict(capacity: usize) -> Self {
+        Self {
+            cache: Default::default(),
+            strict: true,
+            capacity,
+        }
+    }
+
+    pub(crate) fn load(
+        &self,
+        path: std::path::PathBuf,
+        limit: usize,
+        check: impl FnOnce(&T) -> Result<()>,
+    ) -> Result<T> {
+        let bytes = read_bounded_bytes(&path, limit)?;
+        if let Some(value) = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&path)
+            .filter(|(stored, _)| *stored == bytes)
+            .map(|(_, value)| value.clone())
+        {
+            return Ok(value);
+        }
+        let value = if self.strict {
+            serde_json::from_value(crate::strict_json::parse(std::str::from_utf8(&bytes)?)?)?
+        } else {
+            serde_json::from_slice(&bytes)?
+        };
+        check(&value)?;
+        if bytes.len() <= 64 * 1024 {
+            let mut cache = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.len() >= self.capacity && !cache.contains_key(&path) {
+                cache.clear();
+            }
+            cache.insert(path, (bytes, value.clone()));
+        }
+        Ok(value)
+    }
+}
+
+#[cfg(unix)]
+type DirectoryStamp = (u64, u64, i64, i64, i64, i64);
+
+#[cfg(unix)]
+fn directory_stamp(directory: &Path) -> Option<DirectoryStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(directory).ok()?;
+    meta.is_dir().then(|| {
+        (
+            meta.dev(),
+            meta.ino(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        )
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum CatalogKind {
+    RevisionDirectories,
+    RuleFiles,
+}
+
+type CatalogNames = std::sync::Arc<[std::ffi::OsString]>;
+
+/// Cache discovery, not trust: callers still open and verify each selected file.
+pub(crate) fn catalog_names(
+    directory: &Path,
+    kind: CatalogKind,
+    label: &str,
+) -> Result<CatalogNames> {
+    #[cfg(unix)]
+    {
+        type Index = std::collections::HashMap<
+            (std::path::PathBuf, CatalogKind),
+            (DirectoryStamp, CatalogNames),
+        >;
+        static INDEX: std::sync::LazyLock<std::sync::Mutex<Index>> =
+            std::sync::LazyLock::new(Default::default);
+        if let Some(before) = directory_stamp(directory) {
+            let key = (directory.to_path_buf(), kind);
+            if let Some(names) = INDEX
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+                .filter(|(stamp, _)| *stamp == before)
+                .map(|(_, names)| names.clone())
+            {
+                return Ok(names);
+            }
+            let names = scan_catalog_names(directory, kind, label)?;
+            if directory_stamp(directory) == Some(before) {
+                let mut index = INDEX
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if index.len() >= 16 && !index.contains_key(&key) {
+                    index.clear();
+                }
+                index.insert(key, (before, names.clone()));
+            }
+            return Ok(names);
+        }
+    }
+    scan_catalog_names(directory, kind, label)
+}
+
+fn scan_catalog_names(directory: &Path, kind: CatalogKind, label: &str) -> Result<CatalogNames> {
+    let mut names = Vec::new();
+    for (visited, entry) in std::fs::read_dir(directory)?.enumerate() {
+        let entry = entry?;
+        match kind {
+            CatalogKind::RevisionDirectories => {
+                if visited >= 2000 {
+                    bail!("{label} catalog scan limit reached");
+                }
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+            }
+            CatalogKind::RuleFiles => {
+                if entry.path().extension().and_then(|ext| ext.to_str()) != Some("json") {
+                    continue;
+                }
+                if names.len() >= 1000 || !entry.file_type()?.is_file() {
+                    bail!("Online rule catalog exceeds scan limit");
+                }
+            }
+        }
+        names.push(entry.file_name());
+    }
+    Ok(names.into())
+}
+
+pub(crate) fn latest_revision(directory: &Path, label: &str, scan_limit: usize) -> Result<u64> {
+    // Directory metadata is an index hint only. Each selected revision is
+    // still opened and its bytes checked by VerifiedStore.
+    #[cfg(unix)]
+    {
+        type Index = std::collections::HashMap<(std::path::PathBuf, usize), (DirectoryStamp, u64)>;
+        static INDEX: std::sync::LazyLock<std::sync::Mutex<Index>> =
+            std::sync::LazyLock::new(Default::default);
+        if let Some(before) = directory_stamp(directory) {
+            let key = (directory.to_path_buf(), scan_limit);
+            if let Some(latest) = INDEX
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+                .filter(|(saved, _)| *saved == before)
+                .map(|(_, latest)| *latest)
+            {
+                return Ok(latest);
+            }
+            let latest = scan_latest_revision(directory, label, scan_limit)?;
+            if directory_stamp(directory) == Some(before) {
+                let mut index = INDEX
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if index.len() == 2048 && !index.contains_key(&key) {
+                    index.clear();
+                }
+                index.insert(key, (before, latest));
+            }
+            return Ok(latest);
+        }
+    }
+    scan_latest_revision(directory, label, scan_limit)
+}
+
+fn scan_latest_revision(directory: &Path, label: &str, scan_limit: usize) -> Result<u64> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    let mut latest = 0;
+    let mut count = 0;
+    for (visited, entry) in entries.enumerate() {
+        if visited >= scan_limit {
+            bail!("{label} revision scan limit reached");
+        }
+        let path = entry?.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            let version = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| stem.parse::<u64>().ok())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Invalid {} revision filename", label.to_lowercase())
+                })?;
+            latest = latest.max(version);
+            count += 1;
+            if count > 1000 {
+                bail!("{label} revision limit reached");
+            }
+        }
+    }
+    Ok(latest)
+}
+
 pub fn read_bounded_bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -248,6 +483,28 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_index_reflects_replacements_without_growing_the_catalog() {
+        let root =
+            std::env::temp_dir().join(format!("allpaka-catalog-{}", crate::evaluation::new_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..500 {
+            std::fs::create_dir(root.join(format!("item-{i}"))).unwrap();
+        }
+        let list = || catalog_names(&root, CatalogKind::RevisionDirectories, "Test").unwrap();
+        let initial = list();
+        assert_eq!(initial.len(), 500);
+        assert_eq!(list().len(), 500);
+
+        std::fs::remove_dir(root.join("item-0")).unwrap();
+        std::fs::create_dir(root.join("replacement")).unwrap();
+        let changed = list();
+        assert_eq!(changed.len(), 500);
+        assert!(changed.iter().any(|name| name == "replacement"));
+        assert!(!changed.iter().any(|name| name == "item-0"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     /// A reader that briefly holds the destination open must not lose the write.
     #[cfg(windows)]

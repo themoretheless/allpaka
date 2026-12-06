@@ -1,6 +1,7 @@
 //! HMAC-SHA256 authenticated inbound webhooks (`POST /api/webhooks/trigger/:id`)
 //! spawning isolated `scheduled_origin` sessions.
 
+use crate::credentials::{SystemVault, Vault};
 use crate::ext::{default_settings, random_hex_token, spawn_scheduled_session};
 use crate::{bad_request, not_found, state_file, storage, unauthorized, ApiResult, App};
 use anyhow::{bail, Result};
@@ -20,7 +21,8 @@ pub(crate) struct WebhookEntry {
     pub id: String,
     pub name: String,
     pub project_id: String,
-    pub secret: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "secret")]
+    pub legacy_secret: Option<String>,
     pub prompt_template: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
@@ -105,7 +107,10 @@ fn validate_webhook(w: &WebhookEntry) -> Result<()> {
     if w.name.trim().is_empty() || w.name.chars().count() > 120 {
         bail!("Webhook name must be 1-120 characters");
     }
-    if w.secret.len() < 16 {
+    if w.legacy_secret
+        .as_ref()
+        .is_some_and(|secret| secret.len() < 16)
+    {
         bail!("Webhook secret must be at least 16 characters");
     }
     if w.prompt_template.trim().is_empty() || w.prompt_template.len() > 16_000 {
@@ -114,8 +119,35 @@ fn validate_webhook(w: &WebhookEntry) -> Result<()> {
     Ok(())
 }
 
+fn vault_service(data: &std::path::Path) -> String {
+    format!("allpaka.studio.webhooks:{}", data.display())
+}
+
 fn load_webhooks(app: &App) -> Result<Vec<WebhookEntry>> {
-    state_file::load_list(app.data.as_path(), "webhooks", "webhook", validate_webhook)
+    load_and_migrate(&app.data, &SystemVault)
+}
+
+fn load_and_migrate(data: &std::path::Path, vault: &dyn Vault) -> Result<Vec<WebhookEntry>> {
+    let entries: Vec<WebhookEntry> =
+        state_file::load_list(data, "webhooks", "webhook", validate_webhook)?;
+    if entries.iter().all(|entry| entry.legacy_secret.is_none()) {
+        return Ok(entries);
+    }
+    let service = vault_service(data);
+    state_file::modify_list(
+        data,
+        "webhooks",
+        "webhook",
+        validate_webhook,
+        |entries| -> Result<_> {
+            for entry in entries.iter_mut() {
+                if let Some(secret) = entry.legacy_secret.take() {
+                    vault.set(&service, &entry.id, &secret)?;
+                }
+            }
+            Ok(entries.clone())
+        },
+    )?
 }
 
 fn redacted(w: &WebhookEntry) -> Value {
@@ -134,11 +166,11 @@ fn redacted(w: &WebhookEntry) -> Value {
 }
 
 pub(crate) async fn list_api(State(app): State<App>) -> ApiResult<Value> {
-    let items: Vec<Value> = load_webhooks(&app)
+    let entries = tokio::task::spawn_blocking(move || load_webhooks(&app))
+        .await
         .map_err(crate::internal)?
-        .iter()
-        .map(redacted)
-        .collect();
+        .map_err(crate::internal)?;
+    let items: Vec<Value> = entries.iter().map(redacted).collect();
     Ok(Json(json!({ "webhooks": items })))
 }
 
@@ -146,6 +178,17 @@ pub(crate) async fn create_api(
     State(app): State<App>,
     Json(body): Json<Value>,
 ) -> ApiResult<Value> {
+    tokio::task::spawn_blocking(move || create_webhook(&app, body))
+        .await
+        .map_err(crate::internal)?
+}
+
+fn create_webhook(app: &App, body: Value) -> ApiResult<Value> {
+    if !crate::credentials::AVAILABLE {
+        return Err(bad_request(
+            "System credential storage is unavailable on this platform",
+        ));
+    }
     let name = body["name"]
         .as_str()
         .map(str::trim)
@@ -163,7 +206,7 @@ pub(crate) async fn create_api(
         id: format!("whk-{}", crate::evaluation::new_id()),
         name,
         project_id,
-        secret: secret.clone(),
+        legacy_secret: None,
         prompt_template,
         profile: body["profile"].as_str().map(str::to_owned),
         enabled: body["enabled"].as_bool().unwrap_or(true),
@@ -172,6 +215,7 @@ pub(crate) async fn create_api(
         trigger_count: 0,
     };
     validate_webhook(&entry).map_err(bad_request)?;
+    let service = vault_service(&app.data);
     state_file::modify_list::<WebhookEntry, _, crate::ApiError>(
         app.data.as_path(),
         "webhooks",
@@ -183,11 +227,17 @@ pub(crate) async fn create_api(
                     "Maximum {MAX_WEBHOOKS} webhooks allowed"
                 )));
             }
+            SystemVault
+                .set(&service, &entry.id, &secret)
+                .map_err(crate::internal)?;
             list.push(entry.clone());
             Ok(())
         },
     )
-    .map_err(crate::internal)??;
+    .map_err(|err| {
+        let _ = SystemVault.delete(&service, &entry.id);
+        crate::internal(err)
+    })??;
     Ok(Json(json!({
         "webhook": redacted(&entry),
         "secret": secret,
@@ -198,6 +248,12 @@ pub(crate) async fn delete_api(
     State(app): State<App>,
     AxumPath(wid): AxumPath<String>,
 ) -> ApiResult<Value> {
+    tokio::task::spawn_blocking(move || delete_webhook(&app, wid))
+        .await
+        .map_err(crate::internal)?
+}
+
+fn delete_webhook(app: &App, wid: String) -> ApiResult<Value> {
     state_file::modify_list::<WebhookEntry, _, crate::ApiError>(
         app.data.as_path(),
         "webhooks",
@@ -213,6 +269,9 @@ pub(crate) async fn delete_api(
         },
     )
     .map_err(crate::internal)??;
+    SystemVault
+        .delete(&vault_service(&app.data), &wid)
+        .map_err(crate::internal)?;
     Ok(Json(json!({ "deleted": wid })))
 }
 
@@ -230,15 +289,13 @@ pub(crate) async fn trigger_api(
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| unauthorized("Missing X-Allpaka-Signature-256 header"))?;
 
-    let list = load_webhooks(&app).map_err(crate::internal)?;
-    let webhook = list
-        .iter()
-        .find(|w| w.id == wid)
-        .ok_or_else(|| not_found("Webhook not found"))?;
-    if !webhook.enabled {
-        return Err(unauthorized("Webhook is disabled"));
-    }
-    if !verify_signature(&webhook.secret, &body, sig) {
+    let lookup_app = app.clone();
+    let lookup_id = wid.clone();
+    let (webhook, secret) =
+        tokio::task::spawn_blocking(move || webhook_credentials(&lookup_app, &lookup_id))
+            .await
+            .map_err(crate::internal)??;
+    if !verify_signature(&secret, &body, sig) {
         return Err(unauthorized("Invalid X-Allpaka-Signature-256 signature"));
     }
 
@@ -286,9 +343,81 @@ pub(crate) async fn trigger_api(
     })))
 }
 
+fn webhook_credentials(app: &App, wid: &str) -> Result<(WebhookEntry, String), crate::ApiError> {
+    let list = load_webhooks(app).map_err(crate::internal)?;
+    let webhook = list
+        .into_iter()
+        .find(|w| w.id == wid)
+        .ok_or_else(|| not_found("Webhook not found"))?;
+    if !webhook.enabled {
+        return Err(unauthorized("Webhook is disabled"));
+    }
+    let secret = SystemVault
+        .get(&vault_service(&app.data), wid)
+        .map_err(crate::internal)?
+        .ok_or_else(|| unauthorized("Webhook secret is unavailable"))?;
+    Ok((webhook, secret))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct TestVault(std::cell::RefCell<std::collections::HashMap<String, String>>);
+
+    impl Vault for TestVault {
+        fn get(&self, _: &str, account: &str) -> Result<Option<String>> {
+            Ok(self.0.borrow().get(account).cloned())
+        }
+
+        fn set(&self, _: &str, account: &str, secret: &str) -> Result<()> {
+            self.0
+                .borrow_mut()
+                .insert(account.to_owned(), secret.to_owned());
+            Ok(())
+        }
+
+        fn delete(&self, _: &str, account: &str) -> Result<()> {
+            self.0.borrow_mut().remove(account);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn legacy_webhook_migration_preserves_signatures_and_removes_plaintext() {
+        let dir =
+            std::env::temp_dir().join(format!("allpaka-webhook-{}", crate::evaluation::new_id()));
+        let legacy = "fixture-secret-at-least-16";
+        state_file::save_list(
+            &dir,
+            "webhooks",
+            &json!([{
+                "id": "whk-fixture", "name": "fixture", "project_id": "default",
+                "secret": legacy, "prompt_template": "{{payload}}", "created_at_ms": 1
+            }]),
+        )
+        .unwrap();
+        let vault = TestVault::default();
+        let payload = b"legacy payload";
+        let signature: String = hmac_sha256(legacy.as_bytes(), payload)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        for _ in 0..2 {
+            let entries = load_and_migrate(&dir, &vault).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert!(entries[0].legacy_secret.is_none());
+            let secret = vault
+                .get(&vault_service(&dir), &entries[0].id)
+                .unwrap()
+                .unwrap();
+            assert!(verify_signature(&secret, payload, &signature));
+            let disk = std::fs::read_to_string(dir.join("webhooks.state")).unwrap();
+            assert!(!disk.contains(legacy));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn hmac_sha256_matches_rfc4231_test_case_2() {

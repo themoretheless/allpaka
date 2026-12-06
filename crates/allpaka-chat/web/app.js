@@ -405,7 +405,7 @@ async function refreshFolderCounts(){
   for(const [f,n] of results)folderCounts[f]=n;
   updateFolderOptions();
 }
-function resetChat() {if(typeof StudioHarnessExt!=='undefined')StudioHarnessExt.reset();renderContextRing(null);renderPlanCheckpoints(null);renderBackgroundLauncher(null);$('background-tasks').hidden=true;$('conversation-bookmarks').replaceChildren();$('context-statistics-title').textContent=contextHeadline(null);$('context-statistics-body').replaceChildren();$('usage').textContent='';$('compact-summary').textContent='Контекст ещё не сжат.';$('branch-origin').hidden=true;active=null;current=null;lastMessages='';messageCache=[];lastPlan='';pendingSend=null;pendingRev++;$('plan-add').hidden=true;$('messages').innerHTML=welcome;$('title').textContent='Новый разговор';$('error').hidden=true;$('notice').hidden=true;$('queue').replaceChildren();$('plan').replaceChildren(node('li','План появится во время работы','muted'));$('history-folder').value='active';renderStatus('idle');listChats().catch(fail);refreshFolderCounts().catch(()=>{});bindSuggestions();}
+function resetChat() {setConversationView(false);renderReadings({});if(typeof StudioHarnessExt!=='undefined')StudioHarnessExt.reset();renderContextRing(null);renderPlanCheckpoints(null);renderBackgroundLauncher(null);$('background-tasks').hidden=true;$('conversation-bookmarks').replaceChildren();$('context-statistics-title').textContent=contextHeadline(null);$('context-statistics-body').replaceChildren();$('usage').textContent='';$('compact-summary').textContent='Контекст ещё не сжат.';$('branch-origin').hidden=true;active=null;current=null;lastMessages='';messageCache=[];lastPlan='';pendingSend=null;pendingRev++;$('plan-add').hidden=true;$('messages').innerHTML=welcome;$('title').textContent='Новый разговор';$('error').hidden=true;$('notice').hidden=true;$('queue').replaceChildren();$('plan').replaceChildren(node('li','План появится во время работы','muted'));$('history-folder').value='active';renderStatus('idle');listChats().catch(fail);refreshFolderCounts().catch(()=>{});bindSuggestions();}
 function bindSuggestions() {document.querySelectorAll('[data-prompt]').forEach(b=>b.onclick=()=>{$('prompt').value=b.dataset.prompt;$('mode').value=b.dataset.mode;modeHelp();$('prompt').focus();});}
 function renderStatus(status) {
   $('manage-chat').disabled=!active;const archived=!!(current&&current.folder&&current.folder!=='active');$('send').disabled=archived;$('resume').disabled=archived;
@@ -419,6 +419,65 @@ async function openChat(id) {
   renderModelInfo();renderContext();modeHelp();render(s);await listChats();
 }
 // Кольцо заполнения контекста в шапке: доля окна модели, занятая историей.
+const compactTokens=new Intl.NumberFormat('en',{notation:'compact',maximumFractionDigits:1});
+function renderReadings(s){
+  const turns=(s.messages||[]).filter(message=>message.role==='user').length;
+  const totals=s.usage_total;
+  const steps=totals?.requests??(turns?null:0);
+  const tokens=totals?totals.input_tokens+totals.output_tokens:(turns?null:0);
+  $('turn-reading').textContent=turns+(turns===1?' turn':' turns');
+  $('step-reading').textContent=(steps??'—')+(steps===1?' step':' steps');
+  $('total-reading').textContent=tokens==null?'—':compactTokens.format(tokens);
+  $('header-mode').textContent=$('mode').value||s.settings?.mode||'chat';
+  const u=s.usage||{}, stats=s.context_stats;
+  const output=u.completion_tokens??u.output_tokens;
+  const cached=u.prompt_tokens_details?.cached_tokens??u.prompt_cache_hit_tokens??u.cache_read_input_tokens;
+  const input=u.prompt_tokens??(u.input_tokens==null?null:u.input_tokens+(u.cache_read_input_tokens||0)+(u.cache_creation_input_tokens||0));
+  const pct=stats?.context_window?Math.min(100,Math.round(100*stats.estimated_history_tokens/stats.context_window)):null;
+  $('rate-reading').textContent=output!=null&&u.request_seconds>0?(output/u.request_seconds).toFixed(1):'—';
+  $('cache-reading').textContent=cached!=null&&input>0?Number((100*cached/input).toFixed(1))+'%':'—';
+  $('context-reading').textContent=pct==null?'—':pct+'%';
+  $('context-gauge').style.setProperty('--used',(pct||0)+'%');
+}
+function setConversationView(show){
+  $('trajectory').hidden=!show;
+  $('messages').hidden=show;
+  $('chat-view').setAttribute('aria-pressed',String(!show));
+  $('trajectory-view').setAttribute('aria-pressed',String(show));
+  if(show)renderTrajectory(current);
+}
+function renderTrajectory(session){
+  const query=$('trajectory-search').value.trim().toLowerCase();
+  const rows=document.createDocumentFragment();
+  const markers=document.createDocumentFragment();
+  let turn=0, calls=0;
+  function add(role,text){
+    if(!text||!(role+' '+text).toLowerCase().includes(query))return;
+    const row=node('div',undefined,'trajectory-event');
+    row.dataset.role=role;
+    row.append(node('small',turn||'·'),node('b',role),node('span',text));
+    const marker=node('i');
+    marker.dataset.role=role;
+    marker.title=role+' · '+text.slice(0,80);
+    markers.append(marker);
+    rows.append(row);
+  }
+  for(const m of session?.messages||[]){
+    if(m.role==='user')turn++;
+    add(m.role,m.content);
+    for(const call of m.tool_calls||[]){
+      calls++;
+      add('tool',toolLabel(call)+' '+(call.function?.arguments||''));
+    }
+  }
+  if(!rows.childNodes.length)rows.append(node('p',query?'Совпадений нет':'В этом разговоре пока нет событий.'));
+  $('trajectory-counts').textContent='Ходов: '+turn+' · Вызовов инструментов: '+calls;
+  $('trajectory-map').replaceChildren(markers);
+  $('trajectory-events').replaceChildren(rows);
+}
+$('chat-view').onclick=()=>setConversationView(false);
+$('trajectory-view').onclick=()=>setConversationView(true);
+$('trajectory-search').oninput=()=>renderTrajectory(current);
 function renderContextRing(stats){
   const fill=$('ctx-ring-fill'),pct=$('ctx-pct');
   const circumference=2*Math.PI*8;
@@ -2638,6 +2697,8 @@ function renderReviewPanel(s){
   $('review-files').replaceChildren(...rows);
 }
 function render(s) {
+  renderReadings(s);
+  if (!$('trajectory').hidden) renderTrajectory(s);
   renderBookmarks(s);
   renderReviewPanel(s);
   renderContextStatistics(s);
@@ -2903,7 +2964,7 @@ function scheduleLayoutFix(){
   clearTimeout(layoutTimer);
   layoutTimer=setTimeout(()=>autoFixField(true),600);
 }
-async function poll(){if(!active||polling)return;polling=true;const id=active;try{const s=await api('sessions/'+id);if(id===active)render(s);}finally{polling=false;}}
+async function poll(){if(!active||polling)return;polling=true;const id=active;try{const s=await api('sessions/'+id);if(id===active){current=s;render(s);}}finally{polling=false;}}
 function renderAttachments(){
   const all=[...draftImages.map((f,i)=>({name:f.name,remove:()=>draftImages.splice(i,1)})),...draftTexts.map((f,i)=>({name:f.name,remove:()=>draftTexts.splice(i,1)}))];
   $('attachments').replaceChildren(...all.map(f=>{const c=node('span',f.name,'chip'),b=node('button','×');b.onclick=()=>{f.remove();renderAttachments();};c.append(b);return c;}));
@@ -3348,52 +3409,91 @@ $('model-search').oninput=renderModelList;
 $('model-pop').addEventListener('toggle',()=>{if($('model-pop').open){renderModelList();$('model-search').focus();}});
 $('provider').addEventListener('change',()=>setTimeout(renderModelList,0));
 // Agent harness: editable files around the model, refinement jobs and the experience library.
-let harnessTree={},harnessFile='',harnessProject='',harnessJob=null,harnessJobTimer=null,harnessEpoch=0;
+let harnessTree={},harnessBaseline={},harnessFile='',harnessProject='',harnessActive=null,harnessSavedRevision=null,harnessJob=null,harnessJobTimer=null,harnessEpoch=0,harnessFitSignature='',harnessFitSpec=null;
 const harnessTemplates={
   'skills':name=>`---\nname: ${name}\ndescription: задача требует ${name}\n---\nШаги навыка.\n`,
   'subagents':()=>'---\ndescription: для какой ограниченной задачи нужен этот агент\nwrites: false\n---\nИнструкции субагента.\n',
   'hooks.json':()=>'{"post_tool":[{"matcher":"write_file","inject":"Перечитай записанный файл."}],"stop":[]}\n',
 };
+function harnessIsDirty(){return JSON.stringify(harnessTree)!==JSON.stringify(harnessBaseline);}
+function harnessSyncDirty(){
+  const dirty=harnessIsDirty();
+  const next=dirty?'Есть несохранённые изменения. Проверка ничего не записывает.':harnessSavedRevision&&harnessSavedRevision!==harnessActive?`Изменения сохранены как ${harnessSavedRevision.slice(0,12)}, но ещё не активированы.`:'Черновик совпадает с активной ревизией; несохранённых изменений нет.';
+  // `harness-dirty` is a live region, so re-assigning identical text would
+  // re-announce it on every keystroke.
+  const label=$('harness-dirty');
+  if(label.textContent!==next)label.textContent=next;
+  $('harness-save').disabled=!dirty;
+  $('harness-activate').disabled=dirty||!harnessSavedRevision||harnessSavedRevision===harnessActive;
+}
 function harnessRenderFiles(){
   const select=$('harness-file');
   select.replaceChildren(...Object.keys(harnessTree).sort().map(path=>{const o=node('option',path);o.value=path;return o;}));
   if(!(harnessFile in harnessTree))harnessFile=Object.keys(harnessTree).sort()[0]||'';
-  select.value=harnessFile;$('harness-text').value=harnessFile?harnessTree[harnessFile]:'';$('harness-text').disabled=!harnessFile;
+  select.value=harnessFile;$('harness-text').value=harnessFile?harnessTree[harnessFile]:'';$('harness-text').disabled=!harnessFile;harnessSyncDirty();
 }
 function harnessRenderCurrent(current){
   $('harness-errors').replaceChildren(...current.errors.map(e=>node('li',e,'error')));
   $('harness-preview').textContent=current.preview||'(пусто: промпт не меняется)';
   $('harness-status').textContent=`Всегда в контексте: ${current.always_on_chars} из ${current.always_on_cap} символов · навыков ${current.skills.length} · субагентов ${current.subagents.length} · скриптов ${current.scripts.length}`;
 }
-async function harnessLoad(){
-  const project=$('project').value,epoch=++harnessEpoch;harnessProject=project;
-  const value=await api('harness?project_id='+encodeURIComponent(project));
-  if(epoch!==harnessEpoch)return;
-  harnessTree={...value.current.tree};harnessRenderFiles();harnessRenderCurrent(value.current);
+function harnessAcceptSaved(value){
+  harnessTree={...value.current.tree};harnessBaseline={...value.current.tree};harnessSavedRevision=value.revision.id;
+  harnessRenderFiles();harnessRenderCurrent(value.current);harnessSyncDirty();
+}
+function harnessExecutableFiles(tree){return Object.keys(tree).filter(path=>path==='hooks.json'||/(^|\/)scripts\//.test(path));}
+function harnessConfirmActivation(tree){
+  const files=harnessExecutableFiles(tree);
+  return !files.length||confirm(`В этой ревизии есть исполняемые scripts/hooks:\n${files.join('\n')}\n\nАктивировать её для будущих запусков?`);
+}
+async function harnessActivateRevision(id,tree=null){
+  if(id&&!tree){const detail=await api('harness/revisions/'+encodeURIComponent(id));tree=detail.current.tree;}
+  if(id&&!harnessConfirmActivation(tree))return;
+  await api('harness/activate',{project_id:harnessProject,revision:id});await harnessLoad();notify(id?'Ревизия активирована':'Харнесс отключён');
+}
+async function harnessShowRevision(id){
+  try{const detail=await api('harness/revisions/'+encodeURIComponent(id));$('harness-diff').textContent=detail.diff_from_origin.text||'Без изменений относительно origin.';}catch(e){notify(e.message);}
+}
+function harnessRenderRevisions(value){
   const none=node('button',value.active?'Отключить харнесс':'Харнесс отключён');none.type='button';none.disabled=!value.active;
-  none.onclick=async()=>{try{await api('harness/activate',{project_id:project,revision:null});await harnessLoad();}catch(e){notify(e.message);}};
+  none.onclick=async()=>{try{await harnessActivateRevision(null);}catch(e){notify(e.message);}};
   $('harness-revisions').replaceChildren(none,...value.revisions.map(r=>{
     const row=node('div','','harness-revision');
     row.append(node('span',`${new Date(r.created_ms).toLocaleString()} · ${r.id.slice(0,12)} · файлов ${r.files} · ${r.note||'без комментария'}`));
-    const b=node('button',r.id===value.active?'Включена':'Включить');b.type='button';b.disabled=r.id===value.active;
-    b.onclick=async()=>{try{await api('harness/activate',{project_id:project,revision:r.id});await harnessLoad();}catch(e){notify(e.message);}};
-    row.append(b);return row;
+    const diffButton=node('button','Diff');diffButton.type='button';diffButton.onclick=()=>harnessShowRevision(r.id);
+    const activate=node('button',r.id===value.active?'Активна':'Активировать / откатить');activate.type='button';activate.disabled=r.id===value.active;
+    activate.onclick=async()=>{try{await harnessActivateRevision(r.id);}catch(e){notify(e.message);}};
+    row.append(diffButton,activate);return row;
   }));
+}
+async function harnessLoad(preserveDraft=false){
+  const project=$('project').value,epoch=++harnessEpoch;harnessProject=project;
+  const value=await api('harness?project_id='+encodeURIComponent(project));
+  if(epoch!==harnessEpoch)return;
+  harnessActive=value.active;
+  if(!preserveDraft){harnessTree={...value.current.tree};harnessBaseline={...value.current.tree};harnessSavedRevision=value.active;harnessRenderFiles();harnessRenderCurrent(value.current);}
+  harnessSyncDirty();harnessRenderRevisions(value);
   await Promise.all([harnessLoadJobs(),harnessLoadLibrary()]);
 }
 async function harnessLoadJobs(){
   const project=harnessProject,value=await api('harness/jobs?project_id='+encodeURIComponent(project));
   if(project!==harnessProject)return;
   $('harness-jobs').replaceChildren(...value.jobs.map(job=>{
-    const b=node('button',`${new Date(job.created_ms).toLocaleString()} · ${job.status} · k=${job.k} ${job.mode}`+(job.tasks>1?` · задач ${job.done}/${job.tasks}`:'')+` · ${job.task}`,'harness-job-link');b.type='button';
+    const b=node('button',`${new Date(job.created_ms).toLocaleString()} · ${job.status} · ${job.job_mode==='fit'?'dataset fit':'stream'} · k=${job.k} ${job.mode}`+(job.tasks>1?` · задач ${job.done}/${job.tasks}`:'')+` · ${job.task}`,'harness-job-link');b.type='button';
     b.onclick=()=>harnessShowJob(job.id);return b;
   }));
 }
 async function harnessLoadLibrary(){
   const project=harnessProject,value=await api('harness/library?project_id='+encodeURIComponent(project));
   if(project!==harnessProject)return;
+  const statuses={unvalidated:'не подтверждён',improvement_observed:'улучшение наблюдалось',questioned:'под вопросом',superseded:'вытеснен'};
   $('harness-library').replaceChildren(...(value.entries.length?value.entries.map(item=>{
-    const d=node('details');d.append(node('summary',`${item.entry.cue} · ${item.entry.confidence}`),node('pre',item.experience));return d;
+    const entry=item.entry,d=node('details'),usable=entry.enabled&&entry.status==='improvement_observed';
+    d.append(node('summary',`${entry.cue} · ${statuses[entry.status]||entry.status} · ${usable?'учитывается при релевантности':'не попадает в proposer'}`),node('pre',item.experience));
+    d.append(node('p',`Регрессий: ${entry.regression_count||0}${entry.superseded_by?` · вытеснен записью ${entry.superseded_by}`:''}. Переключатель не меняет статус валидации.`,'muted'));
+    const toggle=node('button',entry.enabled?'Отключить ошибочную запись':'Разрешить запись');toggle.type='button';
+    toggle.onclick=async()=>{try{await api('harness/library/enabled',{project_id:project,entry_id:entry.job_id,enabled:!entry.enabled});await harnessLoadLibrary();}catch(e){notify(e.message);}};
+    d.append(toggle);return d;
   }):[node('p','Пока пусто.','muted')]));
 }
 function harnessResultView(id,r,diff,active){
@@ -3435,12 +3535,18 @@ function harnessResultView(id,r,diff,active){
       box.append(row);
     }
   }
+  if(o.fit){
+    const fit=node('details');fit.append(node('summary',`Dataset fit · train ${o.fit.train_samples.length} · holdout ${o.fit.holdout.length} · прогоны ${o.fit.search_rollouts}+${o.fit.validation_rollouts}`));
+    fit.append(node('p','Train: '+o.fit.train_samples.join(', ')));
+    for(const sample of o.fit.holdout){fit.append(node('p',`Holdout ${sample.sample_id}: ${sample.report.status} · прогонов ${sample.report.rollout_count} · побед ${sample.report.wins} · поражений ${sample.report.losses} · ничьих ${sample.report.ties}`));}
+    box.append(fit);
+  }
   const notes=node('details');notes.append(node('summary','Заметки этапов'),node('pre',Object.entries(o.stage_notes).map(([k,v])=>`${k}: ${v}`).join('\n\n')));box.append(notes);
   if(diff){const d=node('details');d.append(node('summary','Изменения харнесса'),node('pre',diff.text||'Без изменений'));box.append(d);}
   if(r.revision){
     const regression=v?.status==='regression_observed';
     const b=node('button',active===r.revision?'Принят':regression?'Принять несмотря на регрессию':'Принять результат');b.type='button';b.disabled=active===r.revision;
-    b.onclick=async()=>{const body={task:r.index};if(regression){if(!confirm('Свежая проверка наблюдает регрессию. Принять этот результат несмотря на это?'))return;body.override_regression=true;}try{await api(`harness/jobs/${id}/adopt`,body);await harnessLoad();await harnessShowJob(id);}catch(e){notify(e.message);}};box.append(b);
+    b.onclick=async()=>{const body={task:r.index};if(regression){if(!confirm('Свежая проверка наблюдает регрессию. Принять этот результат несмотря на это?'))return;body.override_regression=true;}try{const detail=await api('harness/revisions/'+encodeURIComponent(r.revision));if(!harnessConfirmActivation(detail.current.tree))return;await api(`harness/jobs/${id}/adopt`,body);await harnessLoad();await harnessShowJob(id);}catch(e){notify(e.message);}};box.append(b);
   }
   return box;
 }
@@ -3449,7 +3555,8 @@ async function harnessShowJob(id){
   let value;try{value=await api('harness/jobs/'+encodeURIComponent(id));}catch(e){$('harness-job').textContent=e.message;return;}
   if(harnessJob!==id||!$('harness-dialog').open)return;
   const job=value.job,box=$('harness-job');
-  const parts=[node('h4',`Запуск ${job.id} · ${job.status} · задач ${job.results.length} из ${job.tasks.length} · ${job.request.agentic?'агентные':'JSON'} предложения`)];
+  const parts=[node('h4',`Запуск ${job.id} · ${job.status} · ${job.request.job_mode==='fit'?'dataset fit':'stream'} · задач ${job.results.length} из ${job.tasks.length} · ${job.request.agentic?'агентные':'JSON'} предложения`)];
+  if(job.fit)parts.push(node('p',`${job.fit.dataset_id}@${job.fit.version} · train ${job.fit.train.length} · holdout ${job.fit.holdout.length} · бюджет ${job.fit.budget.train_rollouts}+${job.fit.budget.holdout_rollouts} прогонов`));
   if(job.error)parts.push(node('p',job.error,'error'));
   for(const w of job.warnings||[])parts.push(node('p','⚠ '+w,'error'));
   job.results.forEach((r,i)=>parts.push(harnessResultView(id,r,value.diffs[i],value.active)));
@@ -3460,26 +3567,50 @@ async function harnessShowJob(id){
   if(['running','queued'].includes(job.status))harnessJobTimer=setTimeout(()=>harnessShowJob(id),2500);
   else if(job.status==='completed')harnessLoadLibrary().catch(()=>{});
 }
-$('harness-open').onclick=async()=>{try{$('harness-job').replaceChildren();$('harness-dialog').showModal();await harnessLoad();}catch(e){notify(e.message);}};
+function harnessFitRequest(){
+  return {session_id:active,job_mode:'fit',k:Number($('harness-k').value)||1,validation:{runs:Number($('harness-validation-runs').value)},dataset:{id:$('harness-dataset').value.trim()}};
+}
+function harnessInvalidateFitPreview(){harnessFitSignature='';harnessFitSpec=null;$('harness-fit-preview').textContent='Параметры изменились. Покажите новый Train / Holdout и бюджет перед запуском.';}
+async function harnessFitPreview(){
+  if(!active)throw new Error('Откройте разговор с задачей');
+  const body=harnessFitRequest();if(!body.dataset.id)throw new Error('Укажите датасет для fit');
+  const value=await api('harness/fit-preview',body),fit=value.fit;harnessFitSignature=JSON.stringify(body);harnessFitSpec=fit;
+  const train=node('details'),holdout=node('details');
+  train.append(node('summary',`Train · ${value.train.length} samples`));holdout.append(node('summary',`Holdout · ${value.holdout.length} samples`));
+  for(const sample of value.train)train.append(node('p',`${sample.sample_id}: ${sample.task}`));
+  for(const sample of value.holdout)holdout.append(node('p',`${sample.sample_id}: ${sample.task}`));
+  $('harness-fit-preview').replaceChildren(node('p',`Бюджет: ${fit.budget.train_rollouts} train rollouts · ${fit.budget.proposer_stages} proposer stages · ${fit.budget.holdout_rollouts} holdout rollouts. Эталонные ответы видны только judge на holdout.`),train,holdout);
+  return value;
+}
+function harnessSyncExecution(){const sandboxed=$('harness-execution').value==='sandboxed';$('harness-external-network').disabled=!sandboxed;if(!sandboxed)$('harness-external-network').checked=false;}
+$('harness-open').onclick=async()=>{try{$('harness-job').replaceChildren();$('harness-dialog').showModal();harnessSyncExecution();await harnessLoad();}catch(e){notify(e.message);}};
 $('harness-close').onclick=()=>$('harness-dialog').close();
 $('harness-dialog').onclose=()=>{clearTimeout(harnessJobTimer);harnessJob=null;harnessEpoch++;};
 $('harness-file').onchange=()=>{harnessFile=$('harness-file').value;harnessRenderFiles();};
-$('harness-text').oninput=()=>{if(harnessFile)harnessTree[harnessFile]=$('harness-text').value;};
+$('harness-text').oninput=()=>{if(harnessFile){harnessTree[harnessFile]=$('harness-text').value;harnessSyncDirty();}};
 $('harness-add').onclick=()=>{
   const path=$('harness-path').value.trim().replace(/^\/+/,'');if(!path)return notify('Укажите путь файла');
   if(!(path in harnessTree)){const [head,name]=path.split('/');harnessTree[path]=path==='hooks.json'?harnessTemplates['hooks.json']():path.endsWith('SKILL.md')&&head==='skills'?harnessTemplates.skills(name):path.endsWith('AGENT.md')&&head==='subagents'?harnessTemplates.subagents():'';}
   harnessFile=path;$('harness-path').value='';harnessRenderFiles();$('harness-text').focus();
 };
 $('harness-delete').onclick=()=>{if(!harnessFile)return;delete harnessTree[harnessFile];harnessFile='';harnessRenderFiles();};
-$('harness-save').onclick=async()=>{try{const value=await api('harness',{project_id:harnessProject,tree:harnessTree,note:$('harness-note').value.trim(),activate:true});$('harness-note').value='';await harnessLoad();harnessRenderCurrent(value.current);notify('Харнесс сохранён и включён');}catch(e){$('harness-errors').replaceChildren(...e.message.split('\n').map(line=>node('li',line,'error')));}};
-$('harness-import').onclick=async()=>{try{await api('harness/import-skill',{project_id:harnessProject,text:$('harness-import-text').value,activate:true});$('harness-import-text').value='';await harnessLoad();notify('Навык импортирован');}catch(e){notify(e.message);}};
+$('harness-check').onclick=async()=>{try{const value=await api('harness/validate',{project_id:harnessProject,tree:harnessTree});harnessRenderCurrent(value.current);$('harness-diff').textContent=value.diff_from_active.text||'Без изменений относительно активной ревизии.';notify(value.current.errors.length?'Проверка нашла ошибки; ничего не записано':'Проверка завершена; ревизия не создана');}catch(e){notify(e.message);}};
+$('harness-save').onclick=async()=>{try{const value=await api('harness',{project_id:harnessProject,tree:harnessTree,note:$('harness-note').value.trim(),activate:false});$('harness-note').value='';harnessAcceptSaved(value);await harnessLoad(true);notify('Ревизия сохранена, но не активирована');}catch(e){$('harness-errors').replaceChildren(...e.message.split('\n').map(line=>node('li',line,'error')));}};
+$('harness-activate').onclick=async()=>{try{await harnessActivateRevision(harnessSavedRevision,harnessTree);}catch(e){notify(e.message);}};
+$('harness-import').onclick=async()=>{if(harnessIsDirty()||harnessSavedRevision!==harnessActive)return notify('Сначала активируйте сохранённую ревизию или верните черновик к активной');try{const value=await api('harness/import-skill',{project_id:harnessProject,text:$('harness-import-text').value,activate:false});$('harness-import-text').value='';harnessAcceptSaved(value);await harnessLoad(true);notify('Навык сохранён новой ревизией, но не активирован');}catch(e){notify(e.message);}};
+for(const id of ['harness-job-mode','harness-k','harness-validation-runs','harness-dataset'])$(id).addEventListener('change',harnessInvalidateFitPreview);
+$('harness-dataset').addEventListener('input',harnessInvalidateFitPreview);
+$('harness-execution').addEventListener('change',harnessSyncExecution);
+$('harness-fit-preview-button').onclick=async()=>{try{await harnessFitPreview();}catch(e){notify(e.message);}};
 $('harness-refine').onclick=async()=>{
   if(!active)return notify('Откройте разговор с задачей');
-  const body={session_id:active,k:Number($('harness-k').value)||1,mode:$('harness-mode').value,agentic:$('harness-agentic').checked,execution:$('harness-execution').value,validation:{runs:Number($('harness-validation-runs').value)}};const model=$('harness-model').value.trim();if(model)body.model=model;
+  const jobMode=$('harness-job-mode').value;
+  if(jobMode==='fit'&&JSON.stringify(harnessFitRequest())!==harnessFitSignature){try{await harnessFitPreview();notify('Проверьте Train / Holdout и бюджет, затем нажмите «Запустить улучшение» ещё раз');}catch(e){notify(e.message);}return;}
+  const body={session_id:active,job_mode:jobMode,k:Number($('harness-k').value)||1,mode:$('harness-mode').value,agentic:$('harness-agentic').checked,execution:$('harness-execution').value,validation:{runs:Number($('harness-validation-runs').value)}};const model=$('harness-model').value.trim();if(model)body.model=model;
   const rubric=$('harness-rubric').value.trim();if(rubric)body.rubric=rubric;
   const tasks=$('harness-tasks').value.split(/^\s*---\s*$/m).map(t=>t.trim()).filter(Boolean);if(tasks.length)body.tasks=tasks;
-  const dataset=$('harness-dataset').value.trim();if(dataset)body.dataset={id:dataset};
-  const external=$('harness-external').value.trim();if(external)body.external={command:external,layout:$('harness-layout').value};
+  const dataset=$('harness-dataset').value.trim();if(dataset)body.dataset=jobMode==='fit'&&harnessFitSpec?{id:dataset,version:harnessFitSpec.version,sha256:harnessFitSpec.sha256}:{id:dataset};
+  const external=$('harness-external').value.trim();if(external)body.external={command:external,layout:$('harness-layout').value,network:$('harness-external-network').checked};
   try{const job=await api('harness/jobs',body);await harnessLoadJobs();await harnessShowJob(job.id);}catch(e){notify(e.message);}
 };
 

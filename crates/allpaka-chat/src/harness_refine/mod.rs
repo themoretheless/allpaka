@@ -40,6 +40,7 @@ use std::{
 };
 
 mod engine;
+mod fit;
 mod http;
 mod store;
 #[cfg(test)]

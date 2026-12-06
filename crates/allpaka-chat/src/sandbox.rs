@@ -260,18 +260,91 @@ pub(crate) fn build_sbpl_profile(
     data_dir: &Path,
     allow_loopback_ipc: bool,
 ) -> Result<String> {
+    build_sbpl_profile_with_policy(
+        mode,
+        writable_roots,
+        data_dir,
+        allow_loopback_ipc,
+        mode != SandboxMode::ReadOnly,
+        None,
+    )
+}
+
+#[cfg(target_os = "macos")]
+const STRICT_READ_SYSTEM_ROOTS: &[&str] = &[
+    "/System",
+    "/bin",
+    "/sbin",
+    "/usr",
+    "/Library",
+    "/etc",
+    "/private/etc",
+    "/dev",
+    "/opt/homebrew",
+    "/usr/local",
+    "/Applications",
+];
+
+fn harness_script_root(data_dir: &Path) -> PathBuf {
+    data_dir.join("harness/run")
+}
+
+fn build_sbpl_profile_with_policy(
+    mode: SandboxMode,
+    writable_roots: &[PathBuf],
+    data_dir: &Path,
+    allow_loopback_ipc: bool,
+    allow_network: bool,
+    readable_roots: Option<&[PathBuf]>,
+) -> Result<String> {
     if mode == SandboxMode::Unsandboxed {
         return Ok("(version 1)\n(allow default)\n".into());
     }
+    let strict_read = readable_roots.is_some();
     let mut lines = vec![
         "(version 1)".to_string(),
         "(allow default)".to_string(),
         "(deny file-write*)".to_string(),
         "(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/ptmx\") (regex #\"^/dev/tty.*\") (regex #\"^/dev/ptys.*\"))".to_string(),
     ];
-    if mode == SandboxMode::ReadOnly {
+    if mode == SandboxMode::ReadOnly || !allow_network {
         lines.push("(deny network-outbound)".to_string());
-    } else {
+    }
+    if strict_read {
+        lines.push("(deny file-read*)".to_string());
+        // dyld reads the root directory itself while starting every process.
+        // This literal does not grant access to any of its children.
+        lines.push("(allow file-read* (literal \"/\"))".to_string());
+    }
+    // Deny Studio data before adding the one deliberate exception for materialized
+    // harness scripts. The write denial is repeated last below.
+    for variant in expand_path_variants(data_dir) {
+        let escaped = sbpl_escape_path(&variant)?;
+        lines.push(format!(
+            "(deny file-read* file-write* (subpath \"{escaped}\"))"
+        ));
+    }
+    if let Some(roots) = readable_roots {
+        #[cfg(target_os = "macos")]
+        for root in STRICT_READ_SYSTEM_ROOTS {
+            lines.push(format!("(allow file-read* (subpath \"{root}\"))"));
+        }
+        for root in roots {
+            // A project root must never widen access to Studio's own data.
+            if root.starts_with(data_dir) {
+                continue;
+            }
+            for variant in expand_path_variants(root) {
+                let escaped = sbpl_escape_path(&variant)?;
+                lines.push(format!("(allow file-read* (subpath \"{escaped}\"))"));
+            }
+        }
+        for variant in expand_path_variants(&harness_script_root(data_dir)) {
+            let escaped = sbpl_escape_path(&variant)?;
+            lines.push(format!("(allow file-read* (subpath \"{escaped}\"))"));
+        }
+    }
+    if mode == SandboxMode::WorkspaceWrite {
         for root in expand_writable_roots(writable_roots, data_dir) {
             for variant in expand_path_variants(&root) {
                 let escaped = sbpl_escape_path(&variant)?;
@@ -285,12 +358,10 @@ pub(crate) fn build_sbpl_profile(
         // Keep sandboxed commands away from local services, the Studio API included.
         lines.push("(deny network-outbound (remote ip \"localhost:*\"))".to_string());
     }
-    // Always protect Studio data directory last so more general rules cannot expose it.
+    // Writes to Studio data stay denied even below an explicitly writable parent.
     for variant in expand_path_variants(data_dir) {
         let escaped = sbpl_escape_path(&variant)?;
-        lines.push(format!(
-            "(deny file-read* file-write* (subpath \"{escaped}\"))"
-        ));
+        lines.push(format!("(deny file-write* (subpath \"{escaped}\"))"));
     }
     Ok(lines.join("\n"))
 }
@@ -337,6 +408,47 @@ pub(crate) fn build_command(
     data_dir: &Path,
     allow_loopback_ipc: bool,
 ) -> Result<tokio::process::Command> {
+    build_command_with_policy(
+        program,
+        args,
+        cwd,
+        mode,
+        writable_roots,
+        data_dir,
+        allow_loopback_ipc,
+        mode != SandboxMode::ReadOnly,
+        None,
+    )
+}
+
+fn configure_strict_temp(
+    cmd: &mut tokio::process::Command,
+    mode: SandboxMode,
+    writable_roots: &[PathBuf],
+    strict_read: bool,
+) -> Result<()> {
+    if strict_read && mode == SandboxMode::WorkspaceWrite {
+        if let Some(root) = writable_roots.first() {
+            let temp = root.join(".allpaka-tmp");
+            std::fs::create_dir_all(&temp)?;
+            cmd.env("TMPDIR", temp);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_command_with_policy(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    mode: SandboxMode,
+    writable_roots: &[PathBuf],
+    data_dir: &Path,
+    allow_loopback_ipc: bool,
+    allow_network: bool,
+    readable_roots: Option<&[PathBuf]>,
+) -> Result<tokio::process::Command> {
     if mode == SandboxMode::Unsandboxed {
         let mut cmd = tokio::process::Command::new(program);
         cmd.args(args)
@@ -352,7 +464,14 @@ pub(crate) fn build_command(
         if !bin.is_file() {
             bail!("Sandbox mode {mode:?} requested, but /usr/bin/sandbox-exec is unavailable");
         }
-        let profile = build_sbpl_profile(mode, writable_roots, data_dir, allow_loopback_ipc)?;
+        let profile = build_sbpl_profile_with_policy(
+            mode,
+            writable_roots,
+            data_dir,
+            allow_loopback_ipc,
+            allow_network,
+            readable_roots,
+        )?;
         let mut cmd = tokio::process::Command::new(bin);
         cmd.arg("-p")
             .arg(profile)
@@ -361,6 +480,7 @@ pub(crate) fn build_command(
             .current_dir(cwd)
             .env_clear()
             .envs(child_env());
+        configure_strict_temp(&mut cmd, mode, writable_roots, readable_roots.is_some())?;
         Ok(cmd)
     }
 
@@ -370,10 +490,30 @@ pub(crate) fn build_command(
             anyhow::anyhow!("Sandbox mode {mode:?} requested, but `bwrap` is not installed on PATH")
         })?;
         let mut cmd = tokio::process::Command::new(bwrap);
+        if readable_roots.is_none() {
+            cmd.arg("--ro-bind").arg("/").arg("/");
+        } else {
+            for root in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt"] {
+                if Path::new(root).exists() {
+                    cmd.arg("--ro-bind").arg(root).arg(root);
+                }
+            }
+            let mut bind_read = |root: &Path| -> Result<()> {
+                if root.starts_with(data_dir) || !root.exists() {
+                    return Ok(());
+                }
+                let canon = root.canonicalize()?;
+                let path = canon
+                    .to_str()
+                    .context("Non-UTF-8 path cannot be used inside Linux sandbox")?;
+                cmd.args(["--ro-bind", path, path]);
+                Ok(())
+            };
+            for root in readable_roots.unwrap_or(&[]) {
+                bind_read(root)?;
+            }
+        }
         cmd.args([
-            "--ro-bind",
-            "/",
-            "/",
             "--dev",
             "/dev",
             "--proc",
@@ -381,11 +521,10 @@ pub(crate) fn build_command(
             "--die-with-parent",
             "--unshare-pid",
         ]);
-        if mode == SandboxMode::ReadOnly {
-            if !allow_loopback_ipc {
-                cmd.arg("--unshare-net");
-            }
-        } else {
+        if !allow_loopback_ipc && (mode == SandboxMode::ReadOnly || !allow_network) {
+            cmd.arg("--unshare-net");
+        }
+        if mode == SandboxMode::WorkspaceWrite {
             for root in expand_writable_roots(writable_roots, data_dir) {
                 if let Ok(canon) = root.canonicalize() {
                     if let Some(s) = canon.to_str() {
@@ -399,12 +538,20 @@ pub(crate) fn build_command(
                 cmd.args(["--tmpfs", s]);
             }
         }
+        if readable_roots.is_some() {
+            if let Ok(scripts) = harness_script_root(data_dir).canonicalize() {
+                if let Some(s) = scripts.to_str() {
+                    cmd.args(["--ro-bind", s, s]);
+                }
+            }
+        }
         cmd.arg("--")
             .arg(program)
             .args(args)
             .current_dir(cwd)
             .env_clear()
             .envs(child_env());
+        configure_strict_temp(&mut cmd, mode, writable_roots, readable_roots.is_some())?;
         return Ok(cmd);
     }
 
@@ -417,6 +564,8 @@ pub(crate) fn build_command(
             writable_roots,
             data_dir,
             allow_loopback_ipc,
+            allow_network,
+            readable_roots,
         );
         bail!(
             "Sandbox mode {mode:?} is not supported on OS `{}` (fail-closed)",
@@ -724,6 +873,126 @@ mod tests {
         let dirs = linked_worktree_git_dirs(&wt_root, &data);
         assert!(dirs.contains(&wt_git.canonicalize().unwrap()), "{dirs:?}");
         assert!(dirs.contains(&common.canonicalize().unwrap()), "{dirs:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn strict_profile_controls_network_and_read_exceptions() {
+        let data = Path::new("/tmp/studio-data");
+        let roots = [PathBuf::from("/tmp/work")];
+        let offline = build_sbpl_profile_with_policy(
+            SandboxMode::WorkspaceWrite,
+            &roots,
+            data,
+            false,
+            false,
+            Some(&roots),
+        )
+        .unwrap();
+        assert!(offline.contains("(deny network-outbound)"));
+        assert!(offline.contains("(deny file-read*)"));
+        assert!(offline.contains("(allow file-read* (subpath \"/tmp/work\"))"));
+        assert!(offline.contains("(allow file-read* (subpath \"/tmp/studio-data/harness/run\"))"));
+        let online = build_sbpl_profile_with_policy(
+            SandboxMode::WorkspaceWrite,
+            &roots,
+            data,
+            false,
+            true,
+            Some(&roots),
+        )
+        .unwrap();
+        assert!(!online.contains("(deny network-outbound)\n"));
+        assert!(online.contains("(deny network-outbound (remote ip \"localhost:*\"))"));
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn strict_command(work: &Path, data: &Path, script: String) -> std::process::Output {
+        let roots = vec![work.to_path_buf()];
+        build_command_with_policy(
+            "/bin/sh",
+            &["-c".into(), script],
+            work,
+            SandboxMode::WorkspaceWrite,
+            &roots,
+            data,
+            false,
+            false,
+            Some(&roots),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn strict_probe_sandbox_denies_host_reads_writes_and_symlink_escapes() {
+        let base =
+            std::env::temp_dir().join(format!("allpaka-strict-{}", crate::evaluation::new_id()));
+        let work = base.join("work");
+        let outside = base.join("outside");
+        let data = base.join("data");
+        let scripts = data.join("harness/run/tree");
+        for dir in [&work, &outside, &scripts] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(outside.join("secret.txt"), "host-secret").unwrap();
+        std::fs::write(data.join("secret.txt"), "studio-secret").unwrap();
+        std::fs::write(scripts.join("ok.sh"), "echo script-ok").unwrap();
+        std::os::unix::fs::symlink(&outside, work.join("escape")).unwrap();
+        let work = work.canonicalize().unwrap();
+        let outside = outside.canonicalize().unwrap();
+        let data = data.canonicalize().unwrap();
+        let scripts = scripts.canonicalize().unwrap();
+
+        let allowed = strict_command(
+            &work,
+            &data,
+            format!(
+                "printf ok > '{}/result' && cat '{}/result' && cat '{}/ok.sh'",
+                work.display(),
+                work.display(),
+                scripts.display()
+            ),
+        )
+        .await;
+        assert!(
+            allowed.status.success(),
+            "status={:?} stdout={} stderr={}",
+            allowed.status.code(),
+            String::from_utf8_lossy(&allowed.stdout),
+            String::from_utf8_lossy(&allowed.stderr)
+        );
+        assert!(String::from_utf8_lossy(&allowed.stdout).contains("script-ok"));
+
+        for script in [
+            format!("cat '{}/secret.txt'", outside.display()),
+            format!("cat '{}/secret.txt'", data.display()),
+            format!("cat '{}/escape/secret.txt'", work.display()),
+            format!("touch '{}/blocked'", outside.display()),
+            format!("touch '{}/blocked'", scripts.display()),
+        ] {
+            let output = strict_command(&work, &data, script).await;
+            assert!(
+                !output.status.success(),
+                "sandbox allowed a forbidden operation"
+            );
+        }
+        assert!(!outside.join("blocked").exists());
+        assert!(!scripts.join("blocked").exists());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let network = strict_command(
+            &work,
+            &data,
+            format!("/usr/bin/nc -z -w 1 127.0.0.1 {port}"),
+        )
+        .await;
+        assert!(!network.status.success());
+        drop(listener);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

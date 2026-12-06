@@ -348,7 +348,7 @@ pub(crate) async fn transform_output(
     exec: &crate::ExecContext<'_>,
 ) -> Result<String> {
     let &(shell, flag) = crate::shell::program();
-    let mut cmd = crate::sandbox::build_command(
+    let mut cmd = crate::sandbox::build_command_with_policy(
         shell,
         &[flag.to_string(), program.to_string()],
         cwd,
@@ -356,6 +356,8 @@ pub(crate) async fn transform_output(
         exec.writable_roots,
         exec.data.unwrap_or(std::path::Path::new("/nonexistent")),
         exec.allow_loopback_ipc,
+        exec.allow_network,
+        exec.readable_roots.as_deref(),
     )?;
     cmd.env("ALLPAKA_TOOL", tool).env("ALLPAKA_TOOL_ARGS", args);
     let output = crate::runtime::exec::run_bounded(

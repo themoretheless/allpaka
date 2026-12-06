@@ -76,6 +76,7 @@ impl<'a> Model<'a> {
     }
 
     pub fn forward_batch(&self, tokens: &[u32], s: &mut Session) -> Result<Vec<f32>> {
+        let _gpu_session = self.gpu_session();
         let m = tokens.len();
         let hidden = self.config.hidden as usize;
         let mut xs = self.forward_batch_activations(tokens, s)?;
@@ -107,6 +108,7 @@ impl<'a> Model<'a> {
         tokens: &[u32],
         s: &mut Session,
     ) -> Result<Activation> {
+        let _gpu_session = self.gpu_session();
         let c = &self.config;
         let m = tokens.len();
         if m == 0 {
@@ -743,6 +745,7 @@ impl<'a> Model<'a> {
         tokens: &[u32],
         s: &mut Session,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let _gpu_session = self.gpu_session();
         let m = tokens.len();
         let hidden = self.config.hidden as usize;
         let mut xs = self.forward_batch_activations(tokens, s)?;
@@ -761,6 +764,7 @@ impl<'a> Model<'a> {
     /// at each of them, not just the last. The cost over `forward_batch` is
     /// m output projections instead of one - noise next to the layers.
     pub fn forward_batch_full(&self, tokens: &[u32], s: &mut Session) -> Result<Vec<f32>> {
+        let _gpu_session = self.gpu_session();
         let m = tokens.len();
         let hidden = self.config.hidden as usize;
         let mut xs = self.forward_batch_activations(tokens, s)?;

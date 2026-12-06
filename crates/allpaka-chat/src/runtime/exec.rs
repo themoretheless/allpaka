@@ -23,6 +23,9 @@ pub(crate) struct ExecContext<'a> {
     pub(crate) sandbox_mode: sandbox::SandboxMode,
     pub(crate) writable_roots: &'a [std::path::PathBuf],
     pub(crate) allow_loopback_ipc: bool,
+    pub(crate) allow_network: bool,
+    /// `Some` enables strict probe reads; `None` preserves normal Studio access.
+    pub(crate) readable_roots: Option<Vec<std::path::PathBuf>>,
 }
 
 impl<'a> Default for ExecContext<'a> {
@@ -33,6 +36,8 @@ impl<'a> Default for ExecContext<'a> {
             sandbox_mode: sandbox::SandboxMode::Unsandboxed,
             writable_roots: &[],
             allow_loopback_ipc: false,
+            allow_network: true,
+            readable_roots: None,
         }
     }
 }
@@ -52,7 +57,7 @@ pub(crate) async fn execute_command_ctx(
 
     let data_fallback = std::path::Path::new("/nonexistent");
     let data_dir = ctx.data.unwrap_or(data_fallback);
-    let cmd = sandbox::build_command(
+    let cmd = sandbox::build_command_with_policy(
         program,
         &prog_args,
         cwd,
@@ -60,6 +65,8 @@ pub(crate) async fn execute_command_ctx(
         ctx.writable_roots,
         data_dir,
         ctx.allow_loopback_ipc,
+        ctx.allow_network,
+        ctx.readable_roots.as_deref(),
     )?;
     let output = run_bounded(cmd, None, std::time::Duration::from_secs(timeout_secs)).await?;
 
@@ -100,6 +107,7 @@ pub(crate) async fn execute_command_ctx(
 /// drained and dropped so the child never blocks on a full pipe.
 const CAPTURE_LIMIT: usize = 8 << 20;
 
+#[derive(Debug)]
 pub(crate) struct BoundedOutput {
     pub(crate) status: std::process::ExitStatus,
     pub(crate) stdout: Vec<u8>,
@@ -138,9 +146,28 @@ fn kill_group(pid: Option<u32>) {
     let _ = pid;
 }
 
+struct ProcessGroupGuard {
+    pid: Option<u32>,
+    armed: bool,
+}
+
+impl ProcessGroupGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            kill_group(self.pid);
+        }
+    }
+}
+
 /// Spawn `cmd` in its own process group, feed `stdin`, keep at most
-/// `CAPTURE_LIMIT` bytes of each output stream, and kill the group when
-/// `timeout` passes.
+/// `CAPTURE_LIMIT` bytes of each output stream, and kill the group on timeout
+/// or cancellation of the future.
 pub(crate) async fn run_bounded(
     mut cmd: tokio::process::Command,
     stdin: Option<Vec<u8>>,
@@ -160,6 +187,7 @@ pub(crate) async fn run_bounded(
     cmd.process_group(0);
     let mut child = cmd.spawn().context("Failed to execute command")?;
     let pid = child.id();
+    let mut group = ProcessGroupGuard { pid, armed: true };
     if let (Some(data), Some(mut writer)) = (stdin, child.stdin.take()) {
         tokio::spawn(async move {
             let _ = writer.write_all(&data).await;
@@ -173,14 +201,23 @@ pub(crate) async fn run_bounded(
         (out, err, t1 || t2, status)
     };
     match tokio::time::timeout(timeout, work).await {
-        Ok((stdout, stderr, truncated, status)) => Ok(BoundedOutput {
-            status: status?,
-            stdout,
-            stderr,
-            truncated,
-        }),
+        Ok((stdout, stderr, truncated, status)) => {
+            // Disarm only once the child is known to be reaped: if `wait`
+            // failed the process group may still be alive, and the guard is
+            // what kills the grandchildren.
+            let status = status?;
+            group.disarm();
+            Ok(BoundedOutput {
+                status,
+                stdout,
+                stderr,
+                truncated,
+            })
+        }
         Err(_) => {
             kill_group(pid);
+            let _ = child.wait().await;
+            group.disarm();
             bail!("Command timed out")
         }
     }
@@ -194,5 +231,61 @@ pub(crate) fn truncate_output(bytes: &[u8]) -> String {
     } else {
         let cut = spill::floor_char_boundary(&text, MAX);
         format!("{}… [truncated {} bytes]", &text[..cut], text.len() - cut)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn delayed_marker(marker: &std::path::Path) -> tokio::process::Command {
+        let &(shell, flag) = crate::shell::program();
+        let mut command = tokio::process::Command::new(shell);
+        command.arg(flag).arg(format!(
+            "(sleep 1; printf survived > '{}') & wait",
+            marker.display()
+        ));
+        command
+    }
+
+    #[tokio::test]
+    async fn timeout_kills_shell_and_grandchildren() {
+        let dir =
+            std::env::temp_dir().join(format!("allpaka-timeout-{}", crate::evaluation::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("marker");
+        let result = run_bounded(
+            delayed_marker(&marker),
+            None,
+            std::time::Duration::from_millis(100),
+        )
+        .await;
+        assert!(result.unwrap_err().to_string().contains("timed out"));
+        tokio::time::sleep(std::time::Duration::from_millis(1_300)).await;
+        assert!(!marker.exists(), "a grandchild survived the timeout");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn cancellation_kills_shell_and_grandchildren() {
+        let dir =
+            std::env::temp_dir().join(format!("allpaka-cancel-{}", crate::evaluation::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("marker");
+        let task = tokio::spawn(run_bounded(
+            delayed_marker(&marker),
+            None,
+            std::time::Duration::from_secs(30),
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !task.is_finished(),
+            "the command exited on its own, so cancelling it proves nothing"
+        );
+        task.abort();
+        let _ = task.await;
+        tokio::time::sleep(std::time::Duration::from_millis(1_300)).await;
+        assert!(!marker.exists(), "a grandchild survived cancellation");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

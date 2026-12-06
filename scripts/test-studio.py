@@ -3113,17 +3113,18 @@ with tempfile.TemporaryDirectory(prefix='allpaka-studio-test-') as tmp:
         assert Studio(base).trigger_schedule(sch['id'])['triggered'] is True
         Studio(base).delete_schedule(sch['id'])
 
-        wh_res=Studio(base).create_webhook('e2e-wh','Handle {{payload}}',project_id='default')
-        wh_id,wh_secret=wh_res['webhook']['id'],wh_res['secret']
-        trig=Studio(base).trigger_webhook(wh_id,wh_secret,{'event':'ping'})
-        assert trig['accepted'] is True and trig['session_id']
-        bad_req=urllib.request.Request(base+'/api/webhooks/trigger/'+wh_id,data=b'{"event":"ping"}',headers={'Content-Type':'application/json','X-Allpaka-Signature-256':'sha256='+'0'*64},method='POST')
-        try:
-            urllib.request.urlopen(bad_req,timeout=5)
-            raise AssertionError('Bad webhook signature accepted')
-        except urllib.error.HTTPError as err:
-            assert err.code==401
-        Studio(base).delete_webhook(wh_id)
+        if os.environ.get('ALLPAKA_TEST_NATIVE_VAULT')=='1':
+            wh_res=Studio(base).create_webhook('e2e-wh','Handle {{payload}}',project_id='default')
+            wh_id,wh_secret=wh_res['webhook']['id'],wh_res['secret']
+            trig=Studio(base).trigger_webhook(wh_id,wh_secret,{'event':'ping'})
+            assert trig['accepted'] is True and trig['session_id']
+            bad_req=urllib.request.Request(base+'/api/webhooks/trigger/'+wh_id,data=b'{"event":"ping"}',headers={'Content-Type':'application/json','X-Allpaka-Signature-256':'sha256='+'0'*64},method='POST')
+            try:
+                urllib.request.urlopen(bad_req,timeout=5)
+                raise AssertionError('Bad webhook signature accepted')
+            except urllib.error.HTTPError as err:
+                assert err.code==401
+            Studio(base).delete_webhook(wh_id)
 
         sh=Studio(base).create_share(parity_s,label='E2E Share')
         pub=Studio(base).get_public_share(sh['token'])

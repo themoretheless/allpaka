@@ -14,6 +14,12 @@ pub struct Session {
 }
 
 impl Session {
+    /// Page-rounded host KV and recurrent state, excluding optional rollback
+    /// slots, RoPE and backend mirrors.
+    pub fn cache_backing_bytes(&self) -> usize {
+        self.kv.backing_bytes() + self.ssm.as_ref().map_or(0, |ssm| ssm.backing_bytes())
+    }
+
     /// Tokens consumed so far; the next token lands at this position.
     pub fn pos(&self) -> usize {
         self.kv.len()

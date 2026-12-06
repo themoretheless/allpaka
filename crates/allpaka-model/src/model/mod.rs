@@ -251,3 +251,179 @@ pub(crate) fn trace(name: &str, li: usize, v: &[f32]) {
         }
     }
 }
+
+type GpuSettings = (Vec<f32>, Vec<f32>, bool);
+
+fn update_gpu_settings(
+    state: &mut Option<GpuSettings>,
+    desired: (&[f32], &[f32], bool),
+    swa_required: bool,
+    setters: impl FnOnce() -> (bool, bool, bool),
+) {
+    if state
+        .as_ref()
+        .map(|(rope, swa, quant)| (rope.as_slice(), swa.as_slice(), *quant))
+        == Some(desired)
+    {
+        return;
+    }
+    *state = None;
+    let (rope_set, swa_set, _quant_set) = setters();
+    if rope_set && (!swa_required || swa_set) {
+        *state = Some((desired.0.to_vec(), desired.1.to_vec(), desired.2));
+    }
+}
+
+#[cfg(test)]
+mod gpu_settings_tests {
+    use super::update_gpu_settings;
+
+    #[test]
+    fn unchanged_settings_skip_setters() {
+        let mut state = Some((vec![1.0], vec![2.0], false));
+        update_gpu_settings(&mut state, (&[1.0], &[2.0], false), true, || {
+            panic!("unchanged settings must not call setters")
+        });
+        assert_eq!(state, Some((vec![1.0], vec![2.0], false)));
+    }
+
+    #[test]
+    fn changed_tuple_reapplies_setters() {
+        let mut state = Some((vec![1.0], vec![2.0], false));
+        let mut calls = 0;
+        for desired in [
+            (&[3.0][..], &[2.0][..], false),
+            (&[3.0][..], &[4.0][..], false),
+            (&[3.0][..], &[4.0][..], true),
+        ] {
+            update_gpu_settings(&mut state, desired, true, || {
+                calls += 1;
+                (true, true, true)
+            });
+            assert_eq!(
+                state,
+                Some((desired.0.to_vec(), desired.1.to_vec(), desired.2))
+            );
+        }
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn main_failure_retries() {
+        for swa_required in [false, true] {
+            let mut state = None;
+            let mut calls = 0;
+            for rope_set in [false, true] {
+                update_gpu_settings(&mut state, (&[1.0], &[], false), swa_required, || {
+                    calls += 1;
+                    (rope_set, true, true)
+                });
+                assert_eq!(state.is_some(), rope_set);
+            }
+            assert_eq!(calls, 2);
+        }
+    }
+
+    #[test]
+    fn cuda_swa_failure_retries() {
+        let mut state = None;
+        let mut calls = 0;
+        for swa_set in [false, true] {
+            update_gpu_settings(&mut state, (&[1.0], &[2.0], false), true, || {
+                calls += 1;
+                (true, swa_set, true)
+            });
+            assert_eq!(state.is_some(), swa_set);
+        }
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn metal_unsupported_swa_and_quant_are_cached() {
+        let mut state = None;
+        let mut calls = 0;
+        for _ in 0..2 {
+            update_gpu_settings(&mut state, (&[1.0], &[], false), false, || {
+                calls += 1;
+                (true, false, false)
+            });
+            assert!(state.is_some());
+        }
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn cuda_absent_quant_bridge_is_cached() {
+        let mut state = None;
+        let mut calls = 0;
+        for _ in 0..2 {
+            update_gpu_settings(&mut state, (&[1.0], &[2.0], true), true, || {
+                calls += 1;
+                (true, true, false)
+            });
+            assert!(state.is_some());
+        }
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn partial_failure_invalidates_old_cache() {
+        for result in [(false, true, true), (true, false, true)] {
+            let mut state = Some((vec![1.0], vec![2.0], false));
+            update_gpu_settings(&mut state, (&[3.0], &[4.0], true), true, || result);
+            assert!(state.is_none());
+            let mut calls = 0;
+            update_gpu_settings(&mut state, (&[1.0], &[2.0], false), true, || {
+                calls += 1;
+                (true, true, true)
+            });
+            assert_eq!(calls, 1);
+            assert_eq!(state, Some((vec![1.0], vec![2.0], false)));
+        }
+    }
+}
+static GPU_SESSION: std::sync::Mutex<Option<GpuSettings>> = std::sync::Mutex::new(None);
+thread_local! {
+    static GPU_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Holds the backend's shared state across a complete model operation.
+/// Nested calls (for example, greedy fallback to forward) share the scope.
+struct GpuSessionGuard {
+    _exclusive: Option<std::sync::MutexGuard<'static, Option<GpuSettings>>>,
+}
+
+impl Drop for GpuSessionGuard {
+    fn drop(&mut self) {
+        GPU_DEPTH.with(|depth| depth.set(depth.get() - 1));
+    }
+}
+
+impl Model<'_> {
+    fn gpu_session(&self) -> GpuSessionGuard {
+        let exclusive = if GPU_DEPTH.with(|depth| depth.get() == 0) {
+            let mut state = GPU_SESSION.lock().unwrap_or_else(|err| err.into_inner());
+            let quant_gemm = self.config.gemma.is_some();
+            let desired = (
+                self.rope_inv_freq.as_slice(),
+                self.rope_inv_freq_swa.as_slice(),
+                quant_gemm,
+            );
+            if allpaka_backend::gpu::is_attached() {
+                update_gpu_settings(&mut state, desired, !cfg!(target_os = "macos"), || {
+                    let rope_set = allpaka_backend::gpu::set_rope_inv_freq(desired.0);
+                    let swa_set = allpaka_backend::gpu::set_rope_inv_freq_swa(desired.1);
+                    let quant_set = allpaka_backend::gpu::set_quant_gemm(desired.2);
+                    (rope_set, swa_set, quant_set)
+                });
+            }
+            Some(state)
+        } else {
+            None
+        };
+        GPU_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        GpuSessionGuard {
+            _exclusive: exclusive,
+        }
+    }
+}

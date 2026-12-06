@@ -287,6 +287,8 @@ pub(crate) async fn execute_ralph(
                 sandbox_mode,
                 writable_roots,
                 allow_loopback_ipc: false,
+                allow_network: true,
+                readable_roots: None,
             };
             let v =
                 crate::execute_command_ctx(cwd, &json!({ "command": cmd, "timeout": 30 }), &ctx)
@@ -456,6 +458,8 @@ pub(crate) async fn execute_workflow(
                         sandbox_mode,
                         writable_roots,
                         allow_loopback_ipc: false,
+                        allow_network: true,
+                        readable_roots: None,
                     };
                     let v = crate::execute_command_ctx(
                         cwd,

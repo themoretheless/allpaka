@@ -86,13 +86,9 @@ pub async fn list(State(app): State<App>, Query(search): Query<Search>) -> ApiRe
         }
         match search.sort.as_deref().unwrap_or("recent") {
             "oldest" => rows.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str())),
-            "title" => rows.sort_by_key(|r| r["title"].as_str().unwrap_or("").to_lowercase()),
-            "title_desc" => rows.sort_by(|a, b| {
-                b["title"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_lowercase()
-                    .cmp(&a["title"].as_str().unwrap_or("").to_lowercase())
+            "title" => rows.sort_by_cached_key(|r| r["title"].as_str().unwrap_or("").to_lowercase()),
+            "title_desc" => rows.sort_by_cached_key(|r| {
+                std::cmp::Reverse(r["title"].as_str().unwrap_or("").to_lowercase())
             }),
             _ => rows.sort_by(|a, b| b["id"].as_str().cmp(&a["id"].as_str())),
         }
