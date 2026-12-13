@@ -4,6 +4,546 @@
 #![cfg(target_os = "macos")]
 use metal::*;
 
+fn run_activation(
+    name: &str,
+    device: &DeviceRef,
+    queue: &CommandQueueRef,
+    lib: &LibraryRef,
+    gate_buf: &BufferRef,
+    up_buf: &BufferRef,
+    len: u32,
+) {
+    let f = lib.get_function(name, None).unwrap();
+    let p = device.new_compute_pipeline_state_with_function(&f).unwrap();
+    let cmd = queue.new_command_buffer();
+    let enc = cmd.compute_command_encoder_with_dispatch_type(MTLDispatchType::Serial);
+    enc.set_compute_pipeline_state(&p);
+    enc.set_buffer(0, Some(gate_buf), 0);
+    enc.set_buffer(1, Some(up_buf), 0);
+    enc.set_bytes(2, 4, (&len as *const u32).cast());
+    enc.dispatch_thread_groups(
+        MTLSize::new(len.div_ceil(256) as u64, 1, 1),
+        MTLSize::new(256, 1, 1),
+    );
+    enc.end_encoding();
+    cmd.commit();
+    cmd.wait_until_completed();
+    assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
+}
+
+#[test]
+fn gemma_geglu_preserves_saturated_outputs() {
+    let Some(device) = Device::system_default() else {
+        return;
+    };
+    let queue = device.new_command_queue();
+    let lib = device
+        .new_library_with_source(allpaka_backend::gpu::KERNELS, &CompileOptions::new())
+        .unwrap();
+    // Span the fast tanh overflow point and a partial threadgroup.
+    let mut gate: Vec<f32> = (-4096..=4096).map(|i| i as f32 / 32.).collect();
+    let up: Vec<f32> = (0..gate.len())
+        .map(|i| (i % 17) as f32 * 0.25 - 1.)
+        .collect();
+    let buffer = |data: &[f32]| {
+        device.new_buffer_with_data(
+            data.as_ptr().cast(),
+            std::mem::size_of_val(data) as u64,
+            MTLResourceOptions::StorageModeShared,
+        )
+    };
+    let actual = buffer(&gate);
+    run_activation(
+        "geglu_tanh",
+        &device,
+        &queue,
+        &lib,
+        &actual,
+        &buffer(&up),
+        gate.len() as u32,
+    );
+    allpaka_backend::ops::geglu_tanh(&mut gate, &up);
+    // SAFETY: the completed command wrote gate.len() shared float values.
+    let out = unsafe { std::slice::from_raw_parts(actual.contents().cast::<f32>(), gate.len()) };
+    for (i, (&g, &r)) in out.iter().zip(&gate).enumerate() {
+        assert!(
+            (g - r).abs() < 3e-6 + 1e-6 * r.abs(),
+            "GeGLU[{i}]: {g} vs {r}"
+        );
+    }
+}
+
+#[test]
+fn gemma_q5_0_gate_up_matches_independent_projections() {
+    use allpaka_backend::{ops, QuantMat};
+    use allpaka_dtype::GgmlType;
+    let Some(device) = Device::system_default() else {
+        return;
+    };
+    let queue = device.new_command_queue();
+    let lib = device
+        .new_library_with_source(allpaka_backend::gpu::KERNELS, &CompileOptions::new())
+        .unwrap();
+    // The 36 blocks leave a tail in the last SIMD stripe. Both
+    // matrices start at a two-byte offset from a 32-bit boundary.
+    let (ni, no) = (1152usize, 65usize);
+    let bytes = ni / 32 * 22 * no;
+    let gate_off = 2usize;
+    let up_off = gate_off + bytes;
+    let mut data = vec![0u8; up_off + bytes];
+    for (b, block) in data[gate_off..].chunks_exact_mut(22).enumerate() {
+        block[..2].copy_from_slice(&0x2400u16.to_le_bytes());
+        for (i, v) in block[2..].iter_mut().enumerate() {
+            *v = (i * 79 + b * 29 + b / 11) as u8;
+        }
+    }
+    let x: Vec<_> = (0..ni).map(|i| ((i * 7 % 67) as f32 - 33.) / 32.).collect();
+    let project = |start| {
+        let w = QuantMat::new(&data[start..start + bytes], GgmlType::Q5_0, no, ni).unwrap();
+        (0..no)
+            .map(|i| {
+                w.row(i)
+                    .unwrap()
+                    .iter()
+                    .zip(&x)
+                    .map(|(a, b)| a * b)
+                    .sum::<f32>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut reference = project(gate_off);
+    ops::geglu_tanh(&mut reference, &project(up_off));
+    let opts = MTLResourceOptions::StorageModeShared;
+    let w = device.new_buffer_with_data(data.as_ptr().cast(), data.len() as u64, opts);
+    let inputs = device.new_buffer_with_data(x.as_ptr().cast(), (ni * 4) as u64, opts);
+    let guard = vec![u32::MAX; no + 2];
+    for lanes in [8u32, 16, 32] {
+        let consts = FunctionConstantValues::new();
+        for i in [2, 6] {
+            consts.set_constant_value_at_index(
+                (&false as *const bool).cast(),
+                MTLDataType::Bool,
+                i,
+            );
+        }
+        consts.set_constant_value_at_index((&lanes as *const u32).cast(), MTLDataType::UInt, 1);
+        let f = lib.get_function("matvec_geglu_q5_0", Some(consts)).unwrap();
+        let pipeline = device.new_compute_pipeline_state_with_function(&f).unwrap();
+        let y = device.new_buffer_with_data(guard.as_ptr().cast(), (guard.len() * 4) as u64, opts);
+        let cmd = queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&pipeline);
+        enc.set_buffer(0, Some(&w), 0);
+        enc.set_buffer(1, Some(&inputs), 0);
+        enc.set_buffer(2, Some(&y), 0);
+        enc.set_bytes(3, 4, (&(ni as u32) as *const u32).cast());
+        enc.set_bytes(4, 4, (&(no as u32) as *const u32).cast());
+        enc.set_bytes(5, 8, (&(gate_off as u64) as *const u64).cast());
+        enc.set_buffer(7, Some(&w), 0);
+        enc.set_bytes(8, 8, (&(up_off as u64) as *const u64).cast());
+        enc.dispatch_thread_groups(
+            MTLSize::new(no.div_ceil(64 / lanes as usize) as u64, 1, 1),
+            MTLSize::new(64, 1, 1),
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+        assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
+        // SAFETY: y is shared, initialized from guard and no longer in flight.
+        let out = unsafe { std::slice::from_raw_parts(y.contents().cast::<u32>(), guard.len()) };
+        assert_eq!(&out[no..], &guard[no..]);
+        for (i, (&v, r)) in out.iter().zip(&reference).enumerate() {
+            let a = f32::from_bits(v);
+            assert!(
+                (a - r).abs() < 1e-5 + 1e-6 * r.abs(),
+                "lanes={lanes} row {i}: {a} vs {r}"
+            );
+        }
+    }
+}
+
+#[test]
+fn dense_split_k_preserves_uneven_superblocks_and_output_guards() {
+    let Some(device) = Device::system_default() else {
+        return;
+    };
+    let queue = device.new_command_queue();
+    let lib = device
+        .new_library_with_source(allpaka_backend::gpu::KERNELS, &CompileOptions::new())
+        .unwrap();
+    let pipeline = |name: &str| {
+        let function = lib.get_function(name, None).unwrap();
+        device
+            .new_compute_pipeline_state_with_function(&function)
+            .unwrap()
+    };
+    let sum = pipeline("dense_sum_parts");
+    let buffer = |p, n| device.new_buffer_with_data(p, n, MTLResourceOptions::StorageModeShared);
+    for (ty, bytes, scales) in [
+        ("q4_k", 144, &[0, 2][..]),
+        ("q5_k", 176, &[0, 2][..]),
+        ("q6_k", 210, &[208][..]),
+        ("q2_k", 84, &[80, 82][..]),
+        ("q3_k", 110, &[108][..]),
+        ("iq4_nl", 18, &[0][..]),
+    ] {
+        let ordinary = pipeline(&format!("mmllp_{ty}"));
+        let split = pipeline(&format!("dense_split_{ty}"));
+        for (m, parts) in [
+            (17u32, 4u32),
+            (24, 8),
+            (25, 4),
+            (32, 8),
+            (33, 2),
+            (40, 4),
+            (41, 2),
+            (48, 4),
+            (49, 2),
+            (56, 4),
+            (57, 2),
+            (64, 4),
+        ] {
+            // One more superblock than fits evenly, and a four-channel
+            // tail in the final 64-column group. Sparse unit activations
+            // and power-of-two scales make all fp32 partial sums exact.
+            let blocks = parts * 4 + 1;
+            let (ni, no) = (blocks * 256, 68u32);
+            let offset = 32u64;
+            let nblocks = if ty == "iq4_nl" { blocks * 8 } else { blocks };
+            let mut weights = vec![0u8; offset as usize + (nblocks * no) as usize * bytes];
+            for (i, block) in weights[offset as usize..]
+                .chunks_exact_mut(bytes)
+                .enumerate()
+            {
+                for (j, value) in block.iter_mut().enumerate() {
+                    *value = (i * 19 + j * 37 + i / 7) as u8;
+                }
+                for &s in scales {
+                    block[s..s + 2].copy_from_slice(&0x1400u16.to_le_bytes());
+                }
+            }
+            let padded = m.next_multiple_of(32);
+            let x: Vec<f32> = (0..padded * ni)
+                .map(|i| match i % 13 {
+                    1 => 1.,
+                    7 => -1.,
+                    _ => 0.,
+                })
+                .collect();
+            let w = buffer(weights.as_ptr().cast(), weights.len() as u64);
+            let input = buffer(x.as_ptr().cast(), (x.len() * 4) as u64);
+            let run = |state: &ComputePipelineStateRef, count: u32, m: u32| {
+                let n = (m * no) as usize;
+                let guard = 32usize;
+                let end = guard + count as usize * n;
+                let init = vec![u32::MAX; end + guard];
+                let y = buffer(init.as_ptr().cast(), (init.len() * 4) as u64);
+                let start = (guard * 4) as u64;
+                let cmd = queue.new_command_buffer();
+                let enc =
+                    cmd.compute_command_encoder_with_dispatch_type(MTLDispatchType::Concurrent);
+                enc.set_compute_pipeline_state(state);
+                enc.set_buffer(0, Some(&w), 0);
+                enc.set_buffer(1, Some(&input), 0);
+                enc.set_buffer(2, Some(&y), start);
+                enc.set_bytes(3, 4, (&ni as *const u32).cast());
+                enc.set_bytes(4, 4, (&no as *const u32).cast());
+                enc.set_bytes(5, 8, (&offset as *const u64).cast());
+                enc.set_bytes(6, 4, (&m as *const u32).cast());
+                enc.dispatch_thread_groups(
+                    MTLSize::new(no.div_ceil(64) as u64, m.div_ceil(32) as u64, count as u64),
+                    MTLSize::new(128, 1, 1),
+                );
+                if count > 1 {
+                    enc.memory_barrier_with_resources(&[&y]);
+                    enc.set_compute_pipeline_state(&sum);
+                    let stride = m * no / 4;
+                    enc.set_buffer(0, Some(&y), start);
+                    enc.set_bytes(1, 4, (&stride as *const u32).cast());
+                    enc.set_bytes(2, 4, (&count as *const u32).cast());
+                    enc.dispatch_thread_groups(
+                        MTLSize::new(stride.div_ceil(128) as u64, 1, 1),
+                        MTLSize::new(128, 1, 1),
+                    );
+                }
+                enc.end_encoding();
+                cmd.commit();
+                cmd.wait_until_completed();
+                assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
+                // SAFETY: the shared buffer has init.len() words and all
+                // GPU writers completed before the host reads the buffer.
+                let words =
+                    unsafe { std::slice::from_raw_parts(y.contents().cast::<u32>(), init.len()) };
+                assert_eq!(&words[..guard], &init[..guard]);
+                assert_eq!(&words[end..], &init[end..]);
+                assert!(words[guard..end]
+                    .iter()
+                    .all(|&v| f32::from_bits(v).is_finite()));
+                words[guard..guard + n].to_vec()
+            };
+            // The full tile is an independent reference for every smaller
+            // tail shape. Padding tokens cannot affect an earlier row.
+            let expected = run(&ordinary, 1, padded);
+            let got = run(&split, parts, m);
+            for (i, (a, b)) in got.iter().zip(expected).enumerate() {
+                assert_eq!(f32::from_bits(*a), f32::from_bits(b), "{ty} m={m} at {i}");
+            }
+        }
+    }
+}
+
+#[test]
+fn dense_tiles_match_independent_projections_across_superblocks_and_tails() {
+    let Some(device) = Device::system_default() else {
+        return;
+    };
+    let queue = device.new_command_queue();
+    let lib = device
+        .new_library_with_source(allpaka_backend::gpu::KERNELS, &CompileOptions::new())
+        .unwrap();
+    // Three superblocks exercise cache reloads, including the unaligned
+    // second Q6_K block. Leave a tail on both grid axes and guard its store.
+    use allpaka_backend::ops::f16;
+    for m in [
+        2u32, 3, 8, 9, 15, 16, 17, 24, 25, 32, 37, 48, 64, 65, 71, 96, 113, 128, 129, 136, 137,
+        144, 145, 152, 153, 160, 161, 176, 177, 192, 193,
+    ] {
+        let (ni, no) = (768u32, 145u32);
+        let x: Vec<f32> = (0..ni * m).map(|i| (i % 127) as f32 / 64.0 - 1.0).collect();
+        let buffer =
+            |p, n| device.new_buffer_with_data(p, n, MTLResourceOptions::StorageModeShared);
+        let xb = buffer(x.as_ptr().cast(), (x.len() * 4) as u64);
+        let hx: Vec<u16> = x.iter().copied().map(f16::scalar_from_f32).collect();
+        let hxb = buffer(hx.as_ptr().cast(), (hx.len() * 2) as u64);
+        for (ty, size, scales) in [
+            ("q4_k", 144, &[0, 2][..]),
+            ("q5_k", 176, &[0, 2][..]),
+            ("q6_k", 210, &[208][..]),
+            ("q2_k", 84, &[80, 82][..]),
+            ("q3_k", 110, &[108][..]),
+            ("q5_0", 22, &[0][..]),
+            ("iq4_nl", 18, &[0][..]),
+            ("q8_0", 34, &[0][..]),
+        ] {
+            let register = ty == "q8_0";
+            let short = m <= 16;
+            let offset = 32u64;
+            let blocks = ni
+                / if matches!(ty, "q8_0" | "iq4_nl" | "q5_0") {
+                    32
+                } else {
+                    256
+                };
+            let projection = no as usize * blocks as usize * size;
+            let up_offset = offset + projection as u64;
+            let mut w = vec![0u8; offset as usize + 2 * projection];
+            for (i, v) in w.iter_mut().enumerate() {
+                *v = (i.wrapping_mul(73) + i / 59) as u8;
+            }
+            for (i, block) in w[offset as usize..].chunks_exact_mut(size).enumerate() {
+                for &s in scales {
+                    block[s..s + 2].copy_from_slice(&(0x1c00 + (i % 1024) as u16).to_le_bytes());
+                }
+            }
+            let wb = buffer(w.as_ptr().cast(), w.len() as u64);
+            let n = (no * m) as usize;
+            let guard = vec![u32::MAX; n + 64];
+            let dispatch = |name: &str, offset: u64, gate_up: bool, threads: u64| {
+                let half_input = name.starts_with("mmllp_down_");
+                let half_output =
+                    name.starts_with("mmllp_product_") || name.starts_with("mmllp_geglu_product_");
+                let rows = if short {
+                    16
+                } else if name.starts_with("mm_register_") {
+                    if m <= 24 {
+                        8
+                    } else {
+                        16
+                    }
+                } else if half_input || half_output {
+                    64
+                } else {
+                    32
+                };
+                let f = lib.get_function(name, None).unwrap();
+                let p = device.new_compute_pipeline_state_with_function(&f).unwrap();
+                let y = buffer(guard.as_ptr().cast(), (guard.len() * 4) as u64);
+                let cmd = queue.new_command_buffer();
+                let enc = cmd.compute_command_encoder_with_dispatch_type(MTLDispatchType::Serial);
+                enc.set_compute_pipeline_state(&p);
+                enc.set_buffer(0, Some(&wb), 0);
+                enc.set_buffer(1, Some(if half_input { &hxb } else { &xb }), 0);
+                enc.set_buffer(2, Some(&y), 0);
+                enc.set_bytes(3, 4, (&ni as *const u32).cast());
+                enc.set_bytes(4, 4, (&no as *const u32).cast());
+                enc.set_bytes(5, 8, (&offset as *const u64).cast());
+                enc.set_bytes(6, 4, (&m as *const u32).cast());
+                let width = if gate_up {
+                    enc.set_buffer(7, Some(&wb), 0);
+                    enc.set_bytes(8, 8, (&up_offset as *const u64).cast());
+                    if name == "short_gate_up_q4_k_wide" {
+                        16
+                    } else if short {
+                        8
+                    } else if name.starts_with("mm_register_") {
+                        64
+                    } else {
+                        32
+                    }
+                } else if name == "short_pair_q5_0" {
+                    8
+                } else if short {
+                    16
+                } else {
+                    64
+                };
+                enc.dispatch_thread_groups(
+                    MTLSize::new(no.div_ceil(width) as u64, m.div_ceil(rows) as u64, 1),
+                    MTLSize::new(threads, 1, 1),
+                );
+                enc.end_encoding();
+                cmd.commit();
+                cmd.wait_until_completed();
+                assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
+                // SAFETY: the shared allocation is initialized with guard.len()
+                // words and the GPU has completed its writes.
+                let data =
+                    unsafe { std::slice::from_raw_parts(y.contents().cast::<u32>(), guard.len()) };
+                if half_output {
+                    // SAFETY: same shared buffer, two half elements per word.
+                    let halves = unsafe {
+                        std::slice::from_raw_parts(data.as_ptr().cast::<u16>(), 2 * data.len())
+                    };
+                    assert!(halves[n..].iter().all(|&v| v == u16::MAX), "{name} guard");
+                    return halves[..n]
+                        .iter()
+                        .map(|&v| f16::to_f32(v).to_bits())
+                        .collect::<Vec<_>>();
+                }
+                assert_eq!(&data[n..], &guard[n..], "{name} wrote beyond the last row");
+                assert!(data[..n].iter().all(|&v| f32::from_bits(v).is_finite()));
+                data[..n].to_vec()
+            };
+            let run = |name: &str, offset, fused| {
+                dispatch(name, offset, fused, if short { 512 } else { 128 })
+            };
+            if short && ty == "q5_0" {
+                // Exercise each deployed SIMD geometry, including the two-row
+                // prompt kernel. Both projections must use the same reduction.
+                let (mm, fused, threads) = if m == 2 {
+                    ("short_pair_q5_0", "short_pair_geglu_q5_0", 128)
+                } else {
+                    ("short_mm_q5_0", "short_geglu_q5_0", 256)
+                };
+                let gate = dispatch(mm, offset, false, threads);
+                let up = dispatch(mm, up_offset, false, threads);
+                let a = buffer(gate.as_ptr().cast(), (n * 4) as u64);
+                let b = buffer(up.as_ptr().cast(), (n * 4) as u64);
+                run_activation("geglu_tanh", &device, &queue, &lib, &a, &b, no * m);
+                // SAFETY: a holds n initialized shared words and the GPU has finished.
+                let expected = unsafe { std::slice::from_raw_parts(a.contents().cast::<u32>(), n) };
+                assert_eq!(
+                    expected,
+                    dispatch(fused, offset, true, threads),
+                    "{fused} m={m}"
+                );
+            }
+            // Short tiles accumulate in float. Compare fused SwiGLU
+            // with two separate float projections and one activation.
+            if ty == "q4_k" && m <= 8 {
+                let narrow = run("short_gate_up_q4_k_prompt", offset, true);
+                let wide = run("short_gate_up_q4_k_wide", offset, true);
+                assert_eq!(narrow, wide, "gate/up reduction changed at m={m}");
+            }
+            let reference = if short { "short_mm" } else { "mmll" };
+            let expected = run(&format!("{reference}_{ty}"), offset, false);
+            if ty == "q8_0" && m <= 8 {
+                let gate = run("short_q8_block", offset, false);
+                let up = run("short_q8_block", up_offset, false);
+                for (&before, &after) in expected.iter().zip(&gate) {
+                    let (a, b) = (f32::from_bits(before), f32::from_bits(after));
+                    assert!(
+                        (a - b).abs() < 0.0001 * a.abs().max(1.0),
+                        "block Q8_0 m={m} got {b} vs {a}"
+                    );
+                }
+                for (act, kernel) in [
+                    ("swiglu", "short_q8_block_swiglu"),
+                    ("geglu_tanh", "short_q8_block_geglu"),
+                ] {
+                    let a = buffer(gate.as_ptr().cast(), (n * 4) as u64);
+                    let b = buffer(up.as_ptr().cast(), (n * 4) as u64);
+                    run_activation(act, &device, &queue, &lib, &a, &b, no * m);
+                    // SAFETY: the shared buffer owns n words and the commands completed.
+                    let product =
+                        unsafe { std::slice::from_raw_parts(a.contents().cast::<u32>(), n) };
+                    let actual = run(kernel, offset, true);
+                    assert_eq!(product, actual, "{kernel} m={m}");
+                }
+            }
+            let prefix = if short {
+                "short"
+            } else if register {
+                "mm_register"
+            } else {
+                "mmllp"
+            };
+            if !short && ty != "q5_0" {
+                let actual = run(&format!("{prefix}_{ty}"), offset, false);
+                for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+                    assert_eq!(a, b, "{ty} mismatch at {i}");
+                }
+                let down = run(&format!("mmllp_down_{ty}"), offset, false);
+                for (i, (a, b)) in down.iter().zip(&expected).enumerate() {
+                    assert_eq!(a, b, "{ty} half input m={m} at {i}");
+                }
+            }
+            {
+                let up = run(&format!("{reference}_{ty}"), up_offset, false);
+                let activate = |name| {
+                    let gate_buf = buffer(expected.as_ptr().cast(), (n * 4) as u64);
+                    let up_buf = buffer(up.as_ptr().cast(), (n * 4) as u64);
+                    run_activation(name, &device, &queue, &lib, &gate_buf, &up_buf, no * m);
+                    // SAFETY: gate_buf owns n initialized words and the command completed.
+                    let products =
+                        unsafe { std::slice::from_raw_parts(gate_buf.contents().cast::<u32>(), n) };
+                    products.to_vec()
+                };
+                if !short && ty == "q5_0" {
+                    let reference = activate("geglu_tanh");
+                    let fused = run("mmllp_geglu_gate_up_q5_0", offset, true);
+                    assert_eq!(reference, fused, "dense GeGLU {ty} m={m}");
+                } else {
+                    let products = activate("swiglu");
+                    let fused = run(&format!("{prefix}_gate_up_{ty}"), offset, true);
+                    let packed =
+                        (!short).then(|| run(&format!("mmllp_product_{ty}"), offset, true));
+                    for (i, (a, b)) in fused.iter().zip(&products).enumerate() {
+                        assert_eq!(a, b, "{ty} fused SwiGLU m={m} at {i}");
+                        if let Some(packed) = &packed {
+                            let rounded = f16::to_f32(f16::scalar_from_f32(f32::from_bits(*b)));
+                            assert_eq!(packed[i], rounded.to_bits(), "half product m={m} at {i}");
+                        }
+                    }
+                }
+                if short && matches!(ty, "q4_k" | "q5_0" | "q6_k" | "q8_0") {
+                    let reference = activate("geglu_tanh");
+                    let fused = run(&format!("short_geglu_{ty}"), offset, true);
+                    assert_eq!(reference, fused, "short GeGLU {ty} m={m}");
+                }
+                if !short && matches!(ty, "q4_k" | "q5_0") {
+                    let reference = activate("geglu_tanh");
+                    let actual = run(&format!("mmllp_geglu_product_{ty}"), offset, true);
+                    for (i, (a, b)) in actual.iter().zip(reference).enumerate() {
+                        let rounded = f16::to_f32(f16::scalar_from_f32(f32::from_bits(b)));
+                        assert_eq!(*a, rounded.to_bits(), "half GeGLU m={m} at {i}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn grouped_tail_stores_match_conservative_barriers() {
     let Some(device) = Device::system_default() else {
@@ -21,9 +561,17 @@ fn grouped_tail_stores_match_conservative_barriers() {
             .new_library_with_source(s, &CompileOptions::new())
             .unwrap()
     });
-    let groups: [[u32; 3]; 5] = [[0, 0, 0], [1, 0, 1], [2, 1, 31], [3, 32, 33], [4, 65, 65]];
-    let rows = 130usize;
-    let ni = 256u32;
+    // Exercise every specialization boundary, empty and strided groups
+    // and the output-channel tail of the final tile.
+    let mut rows = 0usize;
+    let mut expert = 0;
+    let groups = [0, 1, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 56, 65].map(|hits| {
+        let group = [expert, rows as u32, hits];
+        rows += hits as usize;
+        expert += 1;
+        group
+    });
+    let ni = 768u32;
     let no = 65u32;
     let x: Vec<f32> = (0..rows * ni as usize)
         .map(|i| (i % 97) as f32 * 0.003 - 0.1)
@@ -46,15 +594,22 @@ fn grouped_tail_stores_match_conservative_barriers() {
     };
     for (suffix, block_bytes, scales) in [
         ("q8_0", 34, vec![0]),
+        ("q5_0", 22, vec![0]),
+        ("iq4_nl", 18, vec![0]),
         ("q2_k", 84, vec![80, 82]),
         ("q3_k", 110, vec![108]),
         ("q4_k", 144, vec![0, 2]),
         ("q5_k", 176, vec![0, 2]),
         ("q6_k", 210, vec![208]),
     ] {
-        let blocks = if suffix == "q8_0" { 8 } else { 1 };
+        let blocks = if matches!(suffix, "q8_0" | "q5_0" | "iq4_nl") {
+            ni as usize / 32
+        } else {
+            ni as usize / 256
+        };
         let stride = no as usize * blocks * block_bytes;
-        let mut weights = vec![0u8; stride * groups.len()];
+        let up_offset = (stride * groups.len()) as u64;
+        let mut weights = vec![0u8; 2 * stride * groups.len()];
         for (i, v) in weights.iter_mut().enumerate() {
             *v = (i.wrapping_mul(73) + i / 127) as u8;
         }
@@ -64,18 +619,22 @@ fn grouped_tail_stores_match_conservative_barriers() {
             }
         }
         let wb = buffer(weights.as_ptr().cast(), weights.len() as u64);
-        let kernels = vec![
-            format!("mmll_id_{suffix}"),
-            format!("mmllg_id_{suffix}"),
-            format!("mmlls_id_{suffix}"),
-            format!("mmllpg_id_{suffix}"),
-            format!("mmllps_id_{suffix}"),
-            format!("mmll_id_{suffix}_bn16"),
-            format!("mmllg_id_{suffix}_bn16"),
-            format!("mmlls_id_{suffix}_bn16"),
-            format!("mmllpg_id_{suffix}_bn16"),
-            format!("mmllps_id_{suffix}_bn16"),
-        ];
+        let kernels = if matches!(suffix, "q5_0" | "iq4_nl") {
+            vec![format!("mmllp_id_{suffix}")]
+        } else {
+            vec![
+                format!("mmll_id_{suffix}"),
+                format!("mmllg_id_{suffix}"),
+                format!("mmlls_id_{suffix}"),
+                format!("mmllpg_id_{suffix}"),
+                format!("mmllps_id_{suffix}"),
+                format!("mmll_id_{suffix}_bn16"),
+                format!("mmllg_id_{suffix}_bn16"),
+                format!("mmlls_id_{suffix}_bn16"),
+                format!("mmllpg_id_{suffix}_bn16"),
+                format!("mmllps_id_{suffix}_bn16"),
+            ]
+        };
         for narrow in [false, true] {
             for name in &kernels {
                 let outputs = libs.each_ref().map(|_| {
@@ -135,6 +694,37 @@ fn grouped_tail_stores_match_conservative_barriers() {
                     )
                 };
                 let (reference, actual) = (output(0), output(1));
+                if suffix == "iq4_nl" {
+                    use allpaka_backend::ops::f16;
+                    use allpaka_dtype::{dequant::dequant, GgmlType};
+                    let half = |v| f16::to_f32(f16::scalar_from_f32(v));
+                    for &[expert, first, hits] in &groups {
+                        if hits == 0 {
+                            continue;
+                        }
+                        let row = (first + hits - 1) as usize;
+                        let src = row * ni as usize;
+                        for col in [0, no as usize - 1] {
+                            let at = expert as usize * stride + col * blocks * block_bytes;
+                            let w = dequant(
+                                GgmlType::Iq4Nl,
+                                &weights[at..at + blocks * block_bytes],
+                                ni as usize,
+                            )
+                            .unwrap();
+                            let expected: f32 = w
+                                .into_iter()
+                                .zip(&x[src..])
+                                .map(|(a, &v)| half(a) * half(v))
+                                .sum();
+                            let got = actual[row * no as usize + col];
+                            assert!(
+                                (got - expected).abs() < 1e-3 + 1e-4 * expected.abs(),
+                                "{name} expert {expert} col {col}: {got} vs {expected}"
+                            );
+                        }
+                    }
+                }
                 for (i, (&a, &b)) in reference.iter().zip(actual).enumerate() {
                     assert!(
                         a.is_finite() && b.is_finite() && a.to_bits() == b.to_bits(),
@@ -148,96 +738,125 @@ fn grouped_tail_stores_match_conservative_barriers() {
                 }
             }
 
-            // Verify BN=16 kernels match BN=32 kernels bit-for-bit across all
-            // full-tile (m=16, m=32) and tail-tile (m=1, m=31, m=33, m=65) groups.
-            let bn16_pairs = vec![
-                (
-                    format!("mmll_id_{suffix}"),
+            // Compare the adaptive tile with the independent 16-row kernels.
+            let mut bn16_pairs = if matches!(suffix, "q5_0" | "iq4_nl") {
+                vec![(
+                    format!("mmllp_id_{suffix}"),
                     format!("mmll_id_{suffix}_bn16"),
-                ),
-                (
-                    format!("mmllg_id_{suffix}"),
-                    format!("mmllg_id_{suffix}_bn16"),
-                ),
-                (
-                    format!("mmlls_id_{suffix}"),
-                    format!("mmlls_id_{suffix}_bn16"),
-                ),
-                (
-                    format!("mmllpg_id_{suffix}"),
-                    format!("mmllpg_id_{suffix}_bn16"),
-                ),
-                (
-                    format!("mmllps_id_{suffix}"),
-                    format!("mmllps_id_{suffix}_bn16"),
-                ),
-            ];
-            for (k32, k16) in &bn16_pairs {
-                let outputs = [k32, k16].map(|kname| {
-                    let out = device.new_buffer(
-                        ((rows * no as usize + 64) * 4) as u64,
-                        MTLResourceOptions::StorageModeShared,
-                    );
-                    // SAFETY: `out` is newly allocated and not yet queued on any command buffer.
-                    unsafe {
-                        std::slice::from_raw_parts_mut(
-                            out.contents().cast::<f32>(),
-                            rows * no as usize + 64,
-                        )
-                        .fill(-12345.0);
-                    }
-                    let fun = get_mmid(&libs[1], kname, narrow);
-                    let pipe = device
-                        .new_compute_pipeline_state_with_function(&fun)
-                        .unwrap();
-                    let cmd = queue.new_command_buffer();
-                    let enc =
-                        cmd.compute_command_encoder_with_dispatch_type(MTLDispatchType::Serial);
-                    enc.set_compute_pipeline_state(&pipe);
-                    enc.set_buffer(0, Some(&wb), 0);
-                    enc.set_buffer(1, Some(&xb), 0);
-                    enc.set_buffer(2, Some(&out), 0);
-                    enc.set_bytes(3, 4, (&ni as *const u32).cast());
-                    enc.set_bytes(4, 4, (&no as *const u32).cast());
-                    enc.set_bytes(5, 8, (&zero as *const u64).cast());
-                    enc.set_buffer(6, Some(&tb), 0);
-                    let stride = stride as u64;
-                    enc.set_bytes(7, 8, (&stride as *const u64).cast());
-                    enc.set_buffer(8, Some(&ib), 0);
-                    enc.set_buffer(9, Some(&xb), 0);
-                    enc.set_buffer(10, Some(&wb), 0);
-                    enc.set_bytes(11, 8, (&zero as *const u64).cast());
-                    enc.set_bytes(12, 4, (&ni as *const u32).cast());
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(2, 2, groups.len() as u64),
-                        MTLSize::new(128, 1, 1),
-                    );
-                    enc.end_encoding();
-                    cmd.commit();
-                    cmd.wait_until_completed();
-                    assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed, "{kname}");
-                    out
-                });
-                // SAFETY: `outputs` are settled StorageModeShared buffers of `rows * no + 64` f32s.
-                let out32 = unsafe {
-                    std::slice::from_raw_parts(
-                        outputs[0].contents().cast::<f32>(),
+                )]
+            } else {
+                vec![
+                    (
+                        format!("mmll_id_{suffix}"),
+                        format!("mmll_id_{suffix}_bn16"),
+                    ),
+                    (
+                        format!("mmllg_id_{suffix}"),
+                        format!("mmllg_id_{suffix}_bn16"),
+                    ),
+                    (
+                        format!("mmlls_id_{suffix}"),
+                        format!("mmlls_id_{suffix}_bn16"),
+                    ),
+                    (
+                        format!("mmllpg_id_{suffix}"),
+                        format!("mmllpg_id_{suffix}_bn16"),
+                    ),
+                    (
+                        format!("mmllps_id_{suffix}"),
+                        format!("mmllps_id_{suffix}_bn16"),
+                    ),
+                ]
+            };
+            if !matches!(suffix, "q5_0" | "iq4_nl" | "q2_k") {
+                bn16_pairs.push((
+                    format!("mmllp_id_{suffix}"),
+                    format!("mmll_id_{suffix}_bn16"),
+                ));
+            }
+            let run = |kname: &str, offset: u64, tile: u32| {
+                let out = device.new_buffer(
+                    ((rows * no as usize + 64) * 4) as u64,
+                    MTLResourceOptions::StorageModeShared,
+                );
+                // SAFETY: `out` is newly allocated and not yet queued on any command buffer.
+                unsafe {
+                    std::slice::from_raw_parts_mut(
+                        out.contents().cast::<f32>(),
                         rows * no as usize + 64,
                     )
-                };
-                // SAFETY: as for `out32` above.
-                let out16 = unsafe {
-                    std::slice::from_raw_parts(
-                        outputs[1].contents().cast::<f32>(),
-                        rows * no as usize + 64,
-                    )
-                };
-                for (i, (&a, &b)) in out32.iter().zip(out16).enumerate() {
-                    assert!(
-                        a.is_finite() && b.is_finite() && a.to_bits() == b.to_bits(),
-                        "{k16} vs {k32} (narrow={narrow})[{i}]: {b} != {a}"
-                    );
+                    .fill(-12345.0);
                 }
+                let fun = get_mmid(&libs[1], kname, narrow);
+                let pipe = device
+                    .new_compute_pipeline_state_with_function(&fun)
+                    .unwrap();
+                let cmd = queue.new_command_buffer();
+                let enc = cmd.compute_command_encoder_with_dispatch_type(MTLDispatchType::Serial);
+                enc.set_compute_pipeline_state(&pipe);
+                enc.set_buffer(0, Some(&wb), 0);
+                enc.set_buffer(1, Some(&xb), 0);
+                enc.set_buffer(2, Some(&out), 0);
+                enc.set_bytes(3, 4, (&ni as *const u32).cast());
+                enc.set_bytes(4, 4, (&no as *const u32).cast());
+                enc.set_bytes(5, 8, (&offset as *const u64).cast());
+                enc.set_buffer(6, Some(&tb), 0);
+                let stride = stride as u64;
+                enc.set_bytes(7, 8, (&stride as *const u64).cast());
+                enc.set_buffer(8, Some(&ib), 0);
+                enc.set_buffer(9, Some(&xb), 0);
+                enc.set_buffer(10, Some(&wb), 0);
+                enc.set_bytes(11, 8, (&up_offset as *const u64).cast());
+                enc.set_bytes(12, 4, (&ni as *const u32).cast());
+                enc.dispatch_thread_groups(
+                    MTLSize::new(u64::from(no.div_ceil(tile)), 2, groups.len() as u64),
+                    MTLSize::new(128, 1, 1),
+                );
+                enc.end_encoding();
+                cmd.commit();
+                cmd.wait_until_completed();
+                assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed, "{kname}");
+                out
+            };
+            let compare = |label: &str, actual: &BufferRef, expected: &BufferRef| {
+                // SAFETY: both commands completed and each output includes 64 guard words.
+                let words = rows * no as usize + 64;
+                let a =
+                    unsafe { std::slice::from_raw_parts(actual.contents().cast::<f32>(), words) };
+                let b =
+                    unsafe { std::slice::from_raw_parts(expected.contents().cast::<f32>(), words) };
+                for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
+                    assert!(
+                        x.is_finite() && x.to_bits() == y.to_bits(),
+                        "{label} (narrow={narrow})[{i}]: {x} != {y}"
+                    );
+                    if i >= words - 64 {
+                        assert_eq!(x, -12345.0, "{label} overran output at {i}");
+                    } else {
+                        assert_ne!(x, -12345.0, "{label} missed output {i}");
+                    }
+                }
+            };
+            for (k32, k16) in &bn16_pairs {
+                compare(k32, &run(k32, zero, 64), &run(k16, zero, 64));
+            }
+            if matches!(suffix, "q2_k" | "q4_k") {
+                // Distinct matrices and a permuted gather. Compare every product,
+                // including the last neuron and the third tile of a hot expert.
+                let separate = format!("mmllg_id_{suffix}_bn16");
+                let gate = run(&separate, zero, 64);
+                let up = run(&separate, up_offset, 64);
+                run_activation(
+                    "swiglu",
+                    &device,
+                    &queue,
+                    &libs[1],
+                    &gate,
+                    &up,
+                    rows as u32 * no,
+                );
+                let fused = format!("mmllp_gate_up_id_{suffix}");
+                compare(&fused, &run(&fused, zero, 32), &gate);
             }
         }
     }
@@ -283,6 +902,7 @@ fn fused_qkv_kernels_match_separate_dispatches() {
     for (single_name, qkv_name, block_bytes, blocks, scales) in [
         ("mmll_q8_0", "mmll_qkv_q8_0", 34usize, 8usize, vec![0usize]),
         ("mmllp_q8_0", "mmllp_qkv_q8_0", 34, 8, vec![0]),
+        ("mmllp_q8_0", "mm_register_qkv_q8_0", 34, 8, vec![0]),
         ("mmll_q2_k", "mmll_qkv_q2_k", 84, 1, vec![80, 82]),
         ("mmll_q2_k", "mmllp_qkv_q2_k", 84, 1, vec![80, 82]),
         ("mmllp_q2_k", "mmllp_qkv_q2_k", 84, 1, vec![80, 82]),
@@ -386,7 +1006,11 @@ fn fused_qkv_kernels_match_separate_dispatches() {
         enc.dispatch_thread_groups(
             MTLSize::new(
                 ((n_q + n_k + n_v) as u64).div_ceil(64),
-                (m as u64).div_ceil(32),
+                (m as u64).div_ceil(if qkv_name.starts_with("mm_register_") {
+                    16
+                } else {
+                    32
+                }),
                 1,
             ),
             MTLSize::new(128, 1, 1),
@@ -594,7 +1218,172 @@ struct RouteParams {
 }
 
 #[test]
+fn shared_gate_scales_only_the_last_hit_before_the_residual() {
+    let Some(device) = Device::system_default() else {
+        return;
+    };
+    let lib = device
+        .new_library_with_source(allpaka_backend::gpu::KERNELS, &CompileOptions::new())
+        .unwrap();
+    let queue = device.new_command_queue();
+    let buffer = |values: &[f32]| {
+        device.new_buffer_with_data(
+            values.as_ptr().cast(),
+            std::mem::size_of_val(values) as u64,
+            MTLResourceOptions::StorageModeShared,
+        )
+    };
+    // Two routed experts plus a shared one. Token order and flat expert
+    // order differ, and a non-gated shared expert retains its CSR weight.
+    let offsets = [0u32, 3, 6];
+    let rows = [2u32, 0, 4, 1, 3, 5];
+    let weights = [0.25f32, 0.75, 1., 0.625, 0.375, 1.];
+    let logits = [-1.25f32, 1.5];
+    for name in ["combine_rows", "combine_rows_resnorm"] {
+        let f = lib.get_function(name, None).unwrap();
+        let pipeline = device.new_compute_pipeline_state_with_function(&f).unwrap();
+        for hidden in [257u32, 2048] {
+            let n = hidden as usize;
+            let flat: Vec<f32> = (0..6 * n)
+                .map(|i| ((i * 71 % 257) as f32 - 128.) / 256.)
+                .collect();
+            let down = buffer(&flat);
+            let norm = buffer(&vec![1.; n]);
+            let normalized = buffer(&vec![0.; 2 * n]);
+            for gated in [0u32, 1] {
+                let residual = buffer(&vec![0.25; 2 * n]);
+                let cmd = queue.new_command_buffer();
+                let enc = cmd.new_compute_command_encoder();
+                enc.set_compute_pipeline_state(&pipeline);
+                enc.set_buffer(0, Some(&residual), 0);
+                enc.set_buffer(1, Some(&down), 0);
+                enc.set_bytes(2, 12, offsets.as_ptr().cast());
+                enc.set_bytes(3, 24, rows.as_ptr().cast());
+                enc.set_bytes(4, 24, weights.as_ptr().cast());
+                enc.set_bytes(5, 4, (&hidden as *const u32).cast());
+                if name == "combine_rows_resnorm" {
+                    let eps = 1e-6f32;
+                    enc.set_buffer(6, Some(&normalized), 0);
+                    enc.set_buffer(7, Some(&norm), 0);
+                    enc.set_bytes(8, 4, (&eps as *const f32).cast());
+                }
+                enc.set_bytes(9, 8, logits.as_ptr().cast());
+                enc.set_bytes(10, 4, (&gated as *const u32).cast());
+                enc.dispatch_thread_groups(MTLSize::new(2, 1, 1), MTLSize::new(256, 1, 1));
+                enc.end_encoding();
+                cmd.commit();
+                cmd.wait_until_completed();
+                assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
+                // SAFETY: the command completed and the buffer owns 2*n shared floats.
+                let result =
+                    unsafe { std::slice::from_raw_parts(residual.contents().cast::<f32>(), 2 * n) };
+                for (t, &logit) in logits.iter().enumerate() {
+                    let sw = if gated == 0 {
+                        1.
+                    } else {
+                        1. / (1. + (-logit).exp())
+                    };
+                    for i in 0..n {
+                        let j = 3 * t;
+                        let value = |hit: usize| flat[rows[hit] as usize * n + i];
+                        let routed = weights[j] * value(j) + weights[j + 1] * value(j + 1);
+                        let expected = (routed + sw * value(j + 2)) + 0.25;
+                        assert!(
+                            (result[t * n + i] - expected).abs() < 2e-7,
+                            "{name} width {n}, gated {gated}, token {t}, channel {i}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn decode_combine_resnorm_adds_experts_once_to_the_post_attention_residual() {
+    let Some(device) = Device::system_default() else {
+        return;
+    };
+    let lib = device
+        .new_library_with_source(allpaka_backend::gpu::KERNELS, &CompileOptions::new())
+        .unwrap();
+    let f = lib.get_function("combine_resnorm", None).unwrap();
+    let pipeline = device.new_compute_pipeline_state_with_function(&f).unwrap();
+    let queue = device.new_command_queue();
+    let buffer = |values: &[f32]| {
+        device.new_buffer_with_data(
+            values.as_ptr().cast(),
+            std::mem::size_of_val(values) as u64,
+            MTLResourceOptions::StorageModeShared,
+        )
+    };
+    let hidden = 1027u32;
+    let n = hidden as usize;
+    let eps = 1e-6f32;
+    let weights = [0.25f32, 0.75, -1.25];
+    let slots = weights.len() as u32;
+    let flat: Vec<f32> = (0..weights.len() * n)
+        .map(|i| ((i * 71 % 257) as f32 - 128.) / 256.)
+        .collect();
+    let down = buffer(&flat);
+    let norm = buffer(&vec![1.125; n]);
+    // The FFN norm has already consumed this projection. Leaving a nonzero
+    // value bound here catches reuse of the old attention delta.
+    let stale = buffer(&vec![0.125; n]);
+    for mode in [0u32, 1, 2] {
+        let residual = buffer(&vec![0.25; n]);
+        let normalized = buffer(&vec![0.; n]);
+        let cmd = queue.new_command_buffer();
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&pipeline);
+        enc.set_buffer(0, Some(&residual), 0);
+        enc.set_buffer(1, Some(&stale), 0);
+        enc.set_buffer(2, Some(&normalized), 0);
+        enc.set_buffer(3, Some(&norm), 0);
+        enc.set_bytes(4, 4, (&hidden as *const u32).cast());
+        enc.set_bytes(5, 4, (&eps as *const f32).cast());
+        enc.set_buffer(6, Some(&down), 0);
+        enc.set_bytes(7, 12, weights.as_ptr().cast());
+        enc.set_bytes(8, 4, (&slots as *const u32).cast());
+        enc.set_bytes(9, 4, (&mode as *const u32).cast());
+        enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+        assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
+        let last = match mode {
+            0 => weights[2],
+            1 => 1. / (1. + (-weights[2]).exp()),
+            _ => 1.,
+        };
+        let expected: Vec<f32> = (0..n)
+            .map(|i| {
+                0.25 + weights[0] * flat[i] + weights[1] * flat[n + i] + last * flat[2 * n + i]
+            })
+            .collect();
+        let rms = (expected.iter().map(|x| x * x).sum::<f32>() / hidden as f32 + eps).sqrt();
+        for (buf, scale) in [(&residual, 1.), (&normalized, 1.125 / rms)] {
+            // SAFETY: the command completed and each buffer owns n shared floats.
+            let got = unsafe { std::slice::from_raw_parts(buf.contents().cast::<f32>(), n) };
+            for (i, (&a, &b)) in got.iter().zip(&expected).enumerate() {
+                assert!((a - b * scale).abs() < 1e-5, "mode {mode}, channel {i}");
+            }
+        }
+    }
+}
+
+#[test]
 fn route_fused_matches_three_stage_router() {
+    // Token tails, partial SIMD groups, rank ties, bias, both activations
+    // and both normalization modes. Include the largest fused router.
+    check_route(480, 128, 8, true, false, false);
+    check_route(259, 256, 8, true, true, true);
+    check_route(33, 65, 3, true, true, false);
+    check_route(5, 17, 1, false, false, false);
+    check_route(1, 8, 8, false, true, true);
+}
+
+fn check_route(m: u32, n_expert: u32, n_used: u32, norm: bool, has_bias: bool, sigmoid: bool) {
     let Some(device) = Device::system_default() else {
         return;
     };
@@ -626,11 +1415,8 @@ fn route_fused_matches_three_stage_router() {
     let p_pick = pipeline("route_pick");
     let p_scan = pipeline("route_scan");
     let p_scat = pipeline("route_scatter");
+    let p_select = pipeline("route_select");
     let p_fused = pipeline("route_fused");
-
-    let m = 480u32;
-    let n_expert = 128u32;
-    let n_used = 8u32;
     let shared = 1u32;
     let total_rows = m * n_used;
     let stride = n_used + shared;
@@ -640,14 +1426,15 @@ fn route_fused_matches_three_stage_router() {
     for (i, v) in logits.iter_mut().enumerate() {
         *v = (((i * 73 + 19) % 997) as f32 - 498.0) * 0.01;
     }
-    let bias = vec![0.0f32; n_expert as usize];
+    logits[..n_expert as usize].fill(-0.5);
+    let bias: Vec<_> = (0..n_expert).map(|e| (e % 5) as f32 * 0.01).collect();
     let params = RouteParams {
         m,
         n_expert,
         n_used,
-        norm: 1,
-        has_bias: 0,
-        sigmoid: 0,
+        norm: u32::from(norm),
+        has_bias: u32::from(has_bias),
+        sigmoid: u32::from(sigmoid),
         shared,
         scale: 1.0,
         total_rows,
@@ -691,7 +1478,10 @@ fn route_fused_matches_three_stage_router() {
     enc.set_buffer(3, Some(&picks_a), 0);
     enc.set_buffer(4, Some(&pickw_a), 0);
     enc.set_bytes(5, psz, pp);
-    enc.dispatch_thread_groups(MTLSize::new(tgs, 1, 1), MTLSize::new(256, 1, 1));
+    enc.dispatch_thread_groups(
+        MTLSize::new(u64::from(m.div_ceil(8)), 1, 1),
+        MTLSize::new(256, 1, 1),
+    );
     enc.memory_barrier_with_resources(&[&counts_a, &picks_a, &pickw_a]);
 
     enc.set_compute_pipeline_state(&p_scan);
@@ -714,17 +1504,22 @@ fn route_fused_matches_three_stage_router() {
     enc.set_bytes(8, psz, pp);
     enc.dispatch_thread_groups(MTLSize::new(tgs, 1, 1), MTLSize::new(256, 1, 1));
 
-    enc.set_compute_pipeline_state(&p_fused);
+    enc.set_compute_pipeline_state(&p_select);
     enc.set_buffer(0, Some(&lg_b), 0);
     enc.set_buffer(1, Some(&bias_b), 0);
     enc.set_buffer(2, Some(&picks_b), 0);
     enc.set_buffer(3, Some(&pickw_b), 0);
+    enc.set_bytes(9, psz, pp);
+    enc.dispatch_thread_groups(
+        MTLSize::new(u64::from(m.div_ceil(4)), 1, 1),
+        MTLSize::new(128, 1, 1),
+    );
+    enc.set_compute_pipeline_state(&p_fused);
     enc.set_buffer(4, Some(&table_b), 0);
     enc.set_buffer(5, Some(&tok_b), 0);
     enc.set_buffer(6, Some(&hit_row_b), 0);
     enc.set_buffer(7, Some(&hit_w_b), 0);
     enc.set_buffer(8, Some(&tok_off_b), 0);
-    enc.set_bytes(9, psz, pp);
     enc.set_buffer(10, Some(&tiles_b), 0);
     enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
 
@@ -746,6 +1541,15 @@ fn route_fused_matches_three_stage_router() {
         std::slice::from_raw_parts(table_b.contents().cast::<[u32; 3]>(), n_expert as usize)
     };
     assert_eq!(tab_a, tab_b, "group tables differ");
+    // SAFETY: Both shared buffers contain total_rows u32s. The command
+    // buffer has completed and both allocations remain alive.
+    let (ids_a, ids_b) = unsafe {
+        (
+            std::slice::from_raw_parts(picks_a.contents().cast::<u32>(), total_rows as usize),
+            std::slice::from_raw_parts(picks_b.contents().cast::<u32>(), total_rows as usize),
+        )
+    };
+    assert_eq!(ids_a, ids_b, "expert ranks differ");
 
     // SAFETY: `tok_off_a` and `tok_off_b` are StorageModeShared buffers allocated above with room
     // for exactly `m + 1` u32s; `contents()` is page-aligned, so the cast is aligned. The command
@@ -769,6 +1573,49 @@ fn route_fused_matches_three_stage_router() {
     let hw_b = unsafe { std::slice::from_raw_parts(hit_w_b.contents().cast::<f32>(), hit_len) };
     for (i, (&a, &b)) in hw_a.iter().zip(hw_b).enumerate() {
         assert_eq!(a.to_bits(), b.to_bits(), "hit_w[{i}] differs");
+    }
+    // Both dispatch paths use the SIMD selector. Independently verify
+    // the ranks and unbiased probabilities with a scalar f64 softmax.
+    for (token, row) in logits.chunks_exact(n_expert as usize).enumerate() {
+        let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut probabilities: Vec<_> = row
+            .iter()
+            .map(|&v| {
+                if sigmoid {
+                    1.0 / (1.0 + (-f64::from(v)).exp())
+                } else {
+                    (f64::from(v) - f64::from(max)).exp()
+                }
+            })
+            .collect();
+        if !sigmoid {
+            let denominator: f64 = probabilities.iter().sum();
+            for v in &mut probabilities {
+                *v /= denominator;
+            }
+        }
+        let score = |e: usize| probabilities[e] + if has_bias { f64::from(bias[e]) } else { 0.0 };
+        let mut experts: Vec<_> = (0..n_expert as usize).collect();
+        experts.sort_by(|&a, &b| score(b).total_cmp(&score(a)));
+        experts.truncate(n_used as usize);
+        let norm_factor = if norm {
+            experts.iter().map(|&e| probabilities[e]).sum()
+        } else {
+            1.0
+        };
+        for (rank, &e) in experts.iter().enumerate() {
+            assert_eq!(
+                ids_b[token * n_used as usize + rank],
+                e as u32,
+                "token {token} rank {rank}"
+            );
+            let actual = f64::from(hw_b[token * stride as usize + rank]);
+            let expected = probabilities[e] / norm_factor * f64::from(params.scale);
+            assert!(
+                (actual - expected).abs() < 1e-6,
+                "token {token} expert {e}: {actual} vs {expected}"
+            );
+        }
     }
 
     // SAFETY: `tok_a` and `tok_b` are StorageModeShared buffers allocated above with room for
@@ -903,7 +1750,11 @@ fn matvec_q6k_swiglu_fold_matches_separate() {
         device.new_compute_pipeline_state_with_function(&f).unwrap()
     };
 
-    for (name, lpr) in [("matvec_q6_k_mv", 16u32), ("matvec_q6_k", 2u32)] {
+    for (name, lpr) in [
+        ("matvec_q6_k_mv", 16u32),
+        ("matvec_ffn_q6_k", 16),
+        ("matvec_q6_k", 2),
+    ] {
         // swiglu works in place: each iteration gets a fresh gate copy.
         let act = buffer(gate.as_ptr().cast(), (n_in * 4) as u64);
         let cmd = queue.new_command_buffer();
@@ -1183,16 +2034,17 @@ fn attend_mm_db_variants_are_bit_identical() {
     let buffer = |p, n| device.new_buffer_with_data(p, n, MTLResourceOptions::StorageModeShared);
 
     // 1. attend_mm vs attend_mm_db (hd=128) and attend_mm256 vs attend_mm256_db (hd=256)
-    for (hd, k0, k1) in [
-        (128usize, "attend_mm", "attend_mm_db"),
-        (256usize, "attend_mm256", "attend_mm256_db"),
+    for (hd, k0, k1, base, n_rows) in [
+        (128usize, "attend_mm", "attend_mm_db", 19usize, 77usize),
+        (256, "attend_mm256", "attend_mm256_db", 19, 77),
+        (128, "attend_mm", "attend_mm16", 19, 77),
+        (128, "attend_mm", "attend_mm16", 7, 67),
+        (128, "attend_mm", "attend_mm16", 513, 128),
     ] {
         let n_q_heads = 8usize;
         let n_kv_heads = 2usize;
         let group = (n_q_heads / n_kv_heads) as u32;
-        let base = 19usize;
-        let n_rows = 77usize; // spans >1 64-position tile + partial tail row
-        let total_pos = base + n_rows;
+        let total_pos = (base + n_rows).next_multiple_of(8);
         let kv_dim = n_kv_heads * hd;
         let q_dim = n_q_heads * hd;
         let scale = 1.0f32 / (hd as f32).sqrt();
@@ -1238,8 +2090,9 @@ fn attend_mm_db_variants_are_bit_identical() {
             enc.set_bytes(10, 8, (&v_base as *const u64).cast());
             enc.set_bytes(11, 4, (&heads32 as *const u32).cast());
             enc.set_bytes(12, 4, (&rows32 as *const u32).cast());
+            let tile = if kname == "attend_mm16" { 16 } else { 8 };
             enc.dispatch_thread_groups(
-                MTLSize::new(n_q_heads as u64, (n_rows as u64).div_ceil(8), 1),
+                MTLSize::new(n_q_heads as u64, (n_rows as u64).div_ceil(tile), 1),
                 MTLSize::new(128, 1, 1),
             );
             enc.end_encoding();
@@ -1553,20 +2406,144 @@ fn fused_qkv_mixed_any_formats_match_separate() {
     }
 }
 
-/// Verify vectorized `matvec_q2_k_mv` (indexed + `SWIGLU_X` + `MV_ID_GRID`)
-/// matches `matvec_q2_k` within float reassociation tolerance and benchmark
-/// both on 235B MoE shapes (`[1536, 4096]` and `[4096, 1536] × 8` slots).
+/// Compare the packed kernels against independent scalar GPU kernels on
+/// eight experts, including the last partial SIMD group and folded SwiGLU.
 #[test]
 fn matvec_q2_k_mv_matches_reference_and_swiglu_fold() {
+    check_indexed_matvec("matvec_q2_k", 84, &[(16, true), (8, true), (16, false)]);
+}
+
+#[test]
+fn packed_indexed_matvecs_match_reference_and_swiglu_fold() {
+    check_indexed_matvec("matvec_q3_k", 110, &[(8, true), (8, false)]);
+    for (name, bytes) in [("matvec_q4_k", 144), ("matvec_q5_k", 176)] {
+        check_indexed_matvec(
+            name,
+            bytes,
+            &[(8, true), (16, true), (16, false), (32, true)],
+        );
+    }
+    check_indexed_matvec("matvec_q6_k", 210, &[(16, true), (16, false)]);
+}
+
+fn check_indexed_matvec(reference: &str, block_bytes: usize, grids: &[(u32, bool)]) {
+    let kernel = format!("{reference}_mv");
+    check_packed_matvec(
+        reference,
+        &kernel,
+        block_bytes,
+        grids,
+        MatvecLayout::Indexed,
+    );
+}
+
+#[test]
+fn packed_dense_ffn_matches_reference_including_partial_rows() {
+    check_packed_matvec(
+        "matvec_q4_k",
+        "matvec_q4_k_mv",
+        144,
+        &[(8, false), (16, false), (32, false)],
+        MatvecLayout::Dense,
+    );
+    check_packed_matvec(
+        "matvec_q6_k",
+        "matvec_ffn_q6_k",
+        210,
+        &[(16, false)],
+        MatvecLayout::Dense,
+    );
+}
+
+#[test]
+fn batched_experts_match_independent_rows_with_odd_output_widths() {
+    // Three tokens have disjoint expert IDs. For the packed kernels the grid
+    // covers (output, token, slot) even with the single-token ID grid disabled.
+    for (reference, bytes) in [("matvec_q4_k", 144), ("matvec_q6_k", 210)] {
+        let grids: &[(u32, bool)] = if bytes == 144 {
+            &[(8, true), (16, false), (32, true)]
+        } else {
+            &[(16, false)]
+        };
+        let ordered = reference.replace("matvec_", "matvec_expert_");
+        for name in [reference, &ordered] {
+            check_packed_matvec(
+                reference,
+                &format!("{name}_mv"),
+                bytes,
+                grids,
+                MatvecLayout::Rows,
+            );
+        }
+    }
+    for (name, bytes) in [("matvec_q5_k", 176), ("matvec_q6_k", 210)] {
+        check_packed_matvec(name, name, bytes, &[(8, false)], MatvecLayout::Rows);
+    }
+}
+
+#[test]
+fn iq4_pairs_respect_expert_and_token_boundaries() {
+    for layout in [
+        MatvecLayout::Indexed,
+        MatvecLayout::Rows,
+        MatvecLayout::Dense,
+    ] {
+        check_packed_matvec("matvec_iq4_nl", "matvec_iq4_nl", 18, &[(16, false)], layout);
+    }
+}
+
+#[test]
+fn dense_verification_matches_independent_rows() {
+    // Three independent inputs and odd output widths. A tail group
+    // writing its inactive rows would overwrite the next token.
+    for (reference, kernel, bytes, lpr) in [
+        ("matvec_q2_k", "matvec_q2_k_mv", 84, 8),
+        ("matvec_q3_k", "matvec_q3_k_mv", 110, 8),
+        ("matvec_q4_k", "matvec_q4_k_mv", 144, 16),
+        ("matvec_q5_k", "matvec_q5_k_mv", 176, 16),
+        ("matvec_q6_k", "matvec_q6_k_mv", 210, 16),
+        ("matvec_q6_k", "matvec_ffn_q6_k", 210, 16),
+        ("matvec_q8_0", "matvec_q8_0_mv", 34, 16),
+        ("matvec_q5_0", "matvec_q5_0", 22, 32),
+        ("matvec_iq4_nl", "matvec_iq4_nl", 18, 16),
+    ] {
+        check_packed_matvec(
+            reference,
+            kernel,
+            bytes,
+            &[(lpr, false)],
+            MatvecLayout::DenseRows,
+        );
+    }
+}
+
+#[derive(PartialEq)]
+enum MatvecLayout {
+    Dense,
+    DenseRows,
+    Indexed,
+    Rows,
+}
+
+fn check_packed_matvec(
+    reference: &str,
+    kernel: &str,
+    block_bytes: usize,
+    grids: &[(u32, bool)],
+    layout: MatvecLayout,
+) {
+    let dense_rows = layout == MatvecLayout::DenseRows;
+    let indexed = matches!(layout, MatvecLayout::Indexed | MatvecLayout::Rows);
+    let batched = dense_rows || layout == MatvecLayout::Rows;
     #[repr(C)]
     struct IdxArgs {
         stride: u64,
         slots: u32,
         x_stride: u32,
-        n_rows: u32,
+        ids_stride: u32,
         x_row_stride: u32,
         y_row_stride: u32,
-        ids_stride: u32,
+        n_rows: u32,
     }
 
     let Some(device) = Device::system_default() else {
@@ -1577,7 +2554,12 @@ fn matvec_q2_k_mv_matches_reference_and_swiglu_fold() {
         .new_library_with_source(allpaka_backend::gpu::KERNELS, &CompileOptions::new())
         .unwrap();
 
-    let make_pipe = |name: &str, lpr: u32, indexed: bool, swiglu: bool, id_grid: bool| {
+    let make_pipe = |name: &str,
+                     lpr: u32,
+                     indexed: bool,
+                     swiglu: bool,
+                     id_grid: bool,
+                     rows: bool| {
         let consts = FunctionConstantValues::new();
         let tile = 1u32;
         consts.set_constant_value_at_index((&tile as *const u32).cast(), MTLDataType::UInt, 0);
@@ -1585,7 +2567,8 @@ fn matvec_q2_k_mv_matches_reference_and_swiglu_fold() {
         consts.set_constant_value_at_index((&indexed as *const bool).cast(), MTLDataType::Bool, 2);
         consts.set_constant_value_at_index((&swiglu as *const bool).cast(), MTLDataType::Bool, 3);
         let f_false = false;
-        for idx in [4u64, 5, 6, 7] {
+        consts.set_constant_value_at_index((&rows as *const bool).cast(), MTLDataType::Bool, 6);
+        for idx in [4u64, 5, 7] {
             consts.set_constant_value_at_index(
                 (&f_false as *const bool).cast(),
                 MTLDataType::Bool,
@@ -1599,48 +2582,144 @@ fn matvec_q2_k_mv_matches_reference_and_swiglu_fold() {
             .unwrap()
     };
 
-    let n_in = 1536usize;
-    let n_out = 514usize; // non-multiple of 4 exercises NR0=4 tail handling
-    let slots = 8usize;
-    let n_experts = 12usize;
-    let row_bytes = (n_in / 256) * 84;
+    let n_in = if block_bytes == 18 {
+        1408usize
+    } else {
+        1536usize
+    };
+    let (rows, slots, n_out): (usize, usize, usize) = match layout {
+        MatvecLayout::Dense => (1, 1, 514),
+        MatvecLayout::DenseRows => (3, 1, 513),
+        MatvecLayout::Indexed => (1, 8, 514),
+        MatvecLayout::Rows if block_bytes == 18 => (3, 3, 514),
+        MatvecLayout::Rows => (3, 3, 513),
+    };
+    let x_stride = slots * n_in + if dense_rows { 0 } else { 4 };
+    let y_stride = slots * n_out + if dense_rows { 0 } else { 5 };
+    let id_stride = slots + 1;
+    let n_experts = if dense_rows { 1 } else { 12 };
+    let block_size = if block_bytes <= 34 { 32 } else { 256 };
+    let row_bytes = (n_in / block_size) * block_bytes;
     let estride = n_out * row_bytes;
     let mut weights = vec![0u8; n_experts * estride];
     for (i, v) in weights.iter_mut().enumerate() {
         *v = (i.wrapping_mul(43) + i / 113) as u8;
     }
-    for b in weights.chunks_exact_mut(84) {
-        b[80..82].copy_from_slice(&0x211fu16.to_le_bytes());
-        b[82..84].copy_from_slice(&0x2010u16.to_le_bytes());
+    for b in weights.chunks_exact_mut(block_bytes) {
+        // Keep scales finite and the dequantized magnitudes comparable.
+        match block_bytes {
+            18 | 22 | 34 => b[..2].copy_from_slice(&0x0c1fu16.to_le_bytes()),
+            84 => {
+                b[80..82].copy_from_slice(&0x211fu16.to_le_bytes());
+                b[82..84].copy_from_slice(&0x2010u16.to_le_bytes());
+            }
+            110 => b[108..110].copy_from_slice(&0x101fu16.to_le_bytes()),
+            144 | 176 => {
+                b[..2].copy_from_slice(&0x081fu16.to_le_bytes());
+                b[2..4].copy_from_slice(&0x1010u16.to_le_bytes());
+            }
+            210 => b[208..210].copy_from_slice(&0x041fu16.to_le_bytes()),
+            _ => unreachable!(),
+        }
     }
-    let xg: Vec<f32> = (0..slots * n_in)
+    let xg: Vec<f32> = (0..rows * x_stride)
         .map(|i| ((i * 31 + 7) % 101) as f32 * 0.02 - 1.0)
         .collect();
-    let xu: Vec<f32> = (0..slots * n_in)
+    let xu: Vec<f32> = (0..rows * x_stride)
         .map(|i| ((i * 53 + 11) % 97) as f32 * 0.02 - 0.95)
         .collect();
-    let ids: Vec<u32> = [2, 0, 11, 5, 7, 3, 9, 1].to_vec();
+    // Leave no padding after the final ID. Inactive SIMD lanes must never
+    // use their out-of-range slot to look up weights or activations.
+    let mut ids = vec![u32::MAX; rows * id_stride - 1];
+    for (row, dst) in ids.chunks_mut(id_stride).enumerate() {
+        let start = row * slots;
+        dst[..slots].copy_from_slice(&[2, 0, 11, 5, 7, 3, 9, 1, 4][start..start + slots]);
+    }
 
     let buffer = |p, n| device.new_buffer_with_data(p, n, MTLResourceOptions::StorageModeShared);
     let wb = buffer(weights.as_ptr().cast(), weights.len() as u64);
     let xgb = buffer(xg.as_ptr().cast(), (xg.len() * 4) as u64);
     let xub = buffer(xu.as_ptr().cast(), (xu.len() * 4) as u64);
     let idsb = buffer(ids.as_ptr().cast(), (ids.len() * 4) as u64);
+    if layout == MatvecLayout::Dense && kernel == "matvec_q4_k_mv" {
+        // Use different buffers and nonzero offsets. The final SIMD group
+        // must write only one of the two rows it computes.
+        let rows = n_out as u32 - 1;
+        let ni = n_in as u32;
+        let gate_off = estride as u64;
+        let up_off = (2 * estride) as u64;
+        let up_weights = &weights[estride..];
+        let up_buf = buffer(up_weights.as_ptr().cast(), up_weights.len() as u64);
+        let project = |weights: &BufferRef, offset: u64, fused: bool| {
+            let name = if fused { "matvec_gate_up_q4_k" } else { kernel };
+            let state = make_pipe(name, 16, false, false, false, false);
+            let sentinel = vec![f32::NAN; n_out];
+            let result = buffer(sentinel.as_ptr().cast(), (n_out * 4) as u64);
+            let cmd = queue.new_command_buffer();
+            let enc = cmd.compute_command_encoder_with_dispatch_type(MTLDispatchType::Serial);
+            enc.set_compute_pipeline_state(&state);
+            enc.set_buffer(0, Some(weights), 0);
+            enc.set_buffer(1, Some(&xgb), 0);
+            enc.set_buffer(2, Some(&result), 0);
+            enc.set_bytes(3, 4, (&ni as *const u32).cast());
+            enc.set_bytes(4, 4, (&rows as *const u32).cast());
+            enc.set_bytes(5, 8, (&offset as *const u64).cast());
+            if fused {
+                enc.set_buffer(7, Some(&up_buf), 0);
+                enc.set_bytes(8, 8, (&up_off as *const u64).cast());
+            } else {
+                enc.set_buffer(8, Some(&xgb), 0);
+            }
+            enc.dispatch_thread_groups(
+                MTLSize::new((rows as u64 * 16).div_ceil(128), 1, 1),
+                MTLSize::new(128, 1, 1),
+            );
+            enc.end_encoding();
+            cmd.commit();
+            cmd.wait_until_completed();
+            assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
+            assert!(unsafe { *result.contents().cast::<f32>().add(rows as usize) }.is_nan());
+            result
+        };
+        let gate = project(&wb, gate_off, false);
+        let up = project(&up_buf, up_off, false);
+        run_activation("swiglu", &device, &queue, &lib, &gate, &up, rows);
+        let fused = project(&wb, gate_off, true);
+        for i in 0..rows as usize {
+            let a = unsafe { *gate.contents().cast::<f32>().add(i) };
+            let b = unsafe { *fused.contents().cast::<f32>().add(i) };
+            assert!(a.is_finite() && b.is_finite());
+            assert_eq!(a.to_bits(), b.to_bits(), "gate/up row {i}: {a} vs {b}");
+        }
+    }
 
     for swiglu in [false, true] {
-        let p_ref = make_pipe("matvec_q2_k", 8, true, swiglu, false);
+        if swiglu && (kernel == "matvec_q5_k" || matches!(block_bytes, 18 | 22)) {
+            continue;
+        }
+        // Q3, Q4 and Q5 reference kernels only accept plain activations.
+        let cpu_fold = swiglu && matches!(block_bytes, 110 | 144 | 176);
+        let folded = cpu_fold.then(|| {
+            let values: Vec<_> = xg
+                .iter()
+                .zip(&xu)
+                .map(|(&g, &u)| g / (1.0 + (-g).exp()) * u)
+                .collect();
+            buffer(values.as_ptr().cast(), (values.len() * 4) as u64)
+        });
+        let p_ref = make_pipe(reference, 8, indexed, swiglu && !cpu_fold, false, false);
         let y_ref = device.new_buffer(
-            (slots * n_out * 4) as u64,
+            (rows * y_stride * 4) as u64,
             MTLResourceOptions::StorageModeShared,
         );
         let idx = IdxArgs {
             slots: slots as u32,
             stride: estride as u64,
             x_stride: n_in as u32,
-            n_rows: 1,
-            x_row_stride: 0,
-            y_row_stride: 0,
-            ids_stride: 0,
+            n_rows: rows as u32,
+            x_row_stride: x_stride as u32,
+            y_row_stride: y_stride as u32,
+            ids_stride: id_stride as u32,
         };
         let ni32 = n_in as u32;
         let no32 = n_out as u32;
@@ -1650,36 +2729,40 @@ fn matvec_q2_k_mv_matches_reference_and_swiglu_fold() {
         let enc = cmd.compute_command_encoder_with_dispatch_type(MTLDispatchType::Serial);
         enc.set_compute_pipeline_state(&p_ref);
         enc.set_buffer(0, Some(&wb), 0);
-        enc.set_buffer(1, Some(&xgb), 0);
-        enc.set_buffer(2, Some(&y_ref), 0);
-        enc.set_bytes(3, 4, (&ni32 as *const u32).cast());
-        enc.set_bytes(4, 4, (&no32 as *const u32).cast());
-        enc.set_bytes(5, 8, (&zero64 as *const u64).cast());
-        enc.set_buffer(6, Some(&idsb), 0);
-        enc.set_bytes(
-            7,
-            std::mem::size_of::<IdxArgs>() as u64,
-            (&idx as *const IdxArgs).cast(),
-        );
-        enc.set_buffer(8, Some(&xub), 0);
-        enc.dispatch_thread_groups(
-            MTLSize::new(((n_out * slots * 8) as u64).div_ceil(128), 1, 1),
-            MTLSize::new(128, 1, 1),
-        );
+        for row in 0..rows {
+            enc.set_buffer(
+                1,
+                Some(folded.as_ref().unwrap_or(&xgb)),
+                (row * x_stride * 4) as u64,
+            );
+            enc.set_buffer(2, Some(&y_ref), (row * y_stride * 4) as u64);
+            enc.set_bytes(3, 4, (&ni32 as *const u32).cast());
+            enc.set_bytes(4, 4, (&no32 as *const u32).cast());
+            enc.set_bytes(5, 8, (&zero64 as *const u64).cast());
+            enc.set_buffer(6, Some(&idsb), (row * id_stride * 4) as u64);
+            enc.set_bytes(
+                7,
+                std::mem::size_of::<IdxArgs>() as u64,
+                (&idx as *const IdxArgs).cast(),
+            );
+            enc.set_buffer(8, Some(&xub), (row * x_stride * 4) as u64);
+            enc.dispatch_thread_groups(
+                MTLSize::new(((n_out * slots * 8) as u64).div_ceil(128), 1, 1),
+                MTLSize::new(128, 1, 1),
+            );
+        }
         enc.end_encoding();
         cmd.commit();
         cmd.wait_until_completed();
         assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
 
         let ref_s =
-            unsafe { std::slice::from_raw_parts(y_ref.contents().cast::<f32>(), slots * n_out) };
+            unsafe { std::slice::from_raw_parts(y_ref.contents().cast::<f32>(), rows * y_stride) };
 
-        for (lpr, id_grid) in [(16u32, true), (8u32, true)] {
-            let p_mv = make_pipe("matvec_q2_k_mv", lpr, true, swiglu, id_grid);
-            let y_mv = device.new_buffer(
-                (slots * n_out * 4) as u64,
-                MTLResourceOptions::StorageModeShared,
-            );
+        for &(lpr, id_grid) in grids {
+            let p_mv = make_pipe(kernel, lpr, indexed, swiglu, id_grid, batched);
+            let sentinel = vec![f32::NAN; rows * y_stride];
+            let y_mv = buffer(sentinel.as_ptr().cast(), (sentinel.len() * 4) as u64);
             let cmd = queue.new_command_buffer();
             let enc = cmd.compute_command_encoder_with_dispatch_type(MTLDispatchType::Serial);
             enc.set_compute_pipeline_state(&p_mv);
@@ -1696,14 +2779,22 @@ fn matvec_q2_k_mv_matches_reference_and_swiglu_fold() {
                 (&idx as *const IdxArgs).cast(),
             );
             enc.set_buffer(8, Some(&xub), 0);
-            if id_grid {
+            if dense_rows || id_grid || (batched && kernel.ends_with("_mv")) {
                 enc.dispatch_thread_groups(
-                    MTLSize::new((n_out as u64 * lpr as u64).div_ceil(128), 1, slots as u64),
+                    MTLSize::new(
+                        (n_out as u64 * lpr as u64).div_ceil(128),
+                        rows as u64,
+                        slots as u64,
+                    ),
                     MTLSize::new(128, 1, 1),
                 );
             } else {
                 enc.dispatch_thread_groups(
-                    MTLSize::new(((n_out * slots) as u64 * lpr as u64).div_ceil(128), 1, 1),
+                    MTLSize::new(
+                        ((rows * n_out * slots) as u64 * lpr as u64).div_ceil(128),
+                        1,
+                        1,
+                    ),
                     MTLSize::new(128, 1, 1),
                 );
             }
@@ -1712,16 +2803,21 @@ fn matvec_q2_k_mv_matches_reference_and_swiglu_fold() {
             cmd.wait_until_completed();
             assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
 
-            let mv_s =
-                unsafe { std::slice::from_raw_parts(y_mv.contents().cast::<f32>(), slots * n_out) };
+            let mv_s = unsafe {
+                std::slice::from_raw_parts(y_mv.contents().cast::<f32>(), rows * y_stride)
+            };
             let mut max_rel = 0.0f32;
             for (i, (&a, &b)) in ref_s.iter().zip(mv_s).enumerate() {
+                if i % y_stride >= slots * n_out {
+                    assert!(b.is_nan(), "{kernel} wrote into row padding at {i}");
+                    continue;
+                }
                 let err = (a - b).abs();
                 let rel = err / a.abs().max(1.0);
                 max_rel = max_rel.max(rel);
                 assert!(
                     a.is_finite() && b.is_finite() && rel < 1e-5,
-                    "q2_k_mv(lpr={lpr},swiglu={swiglu},idg={id_grid})[{i}]: {b} vs {a} (err {err}, rel {rel})"
+                    "{kernel}(lpr={lpr},swiglu={swiglu},idg={id_grid})[{i}]: {b} vs {a} (err {err}, rel {rel})"
                 );
             }
             assert!(max_rel < 1e-5);
@@ -1813,15 +2909,13 @@ fn rope_norm_metal_kernels_match_cpu_reference() {
 
     use allpaka_backend::ops::{self, f16};
 
-    // 1. hd=128: qk_prep, qk_prep_batch, attend_mm_fq, attend_mm_fq_db.
+    // 1. hd=64 and 128: qk_prep, qk_prep_batch, attend_mm_fq, attend_mm_fq_db.
     let n_heads = 8usize;
     let n_kv_heads = 2usize;
-    let hd = 128usize;
-    let q_dim = n_heads * hd;
-    let kv_dim = n_kv_heads * hd;
     let eps = 1e-6f32;
-
-    for rot_dim in [128usize, 64usize] {
+    for (hd, rot_dim) in [(128usize, 128usize), (128, 64), (64, 64)] {
+        let q_dim = n_heads * hd;
+        let kv_dim = n_kv_heads * hd;
         let rot_h = rot_dim / 2;
         let qw: Vec<f32> = (0..hd).map(|i| 0.8 + (i as f32) * 0.003).collect();
         let kw: Vec<f32> = (0..hd).map(|i| 0.9 + (i as f32) * 0.002).collect();
@@ -2070,7 +3164,11 @@ fn rope_norm_metal_kernels_match_cpu_reference() {
             rope_norm: 1,
         };
         let p_qkb = pipe("qk_prep_batch");
-        let p_amm = pipe("attend_mm_db");
+        let p_amm = pipe(if hd == 64 {
+            "attend_mm64"
+        } else {
+            "attend_mm_db"
+        });
         let k_base = 0u64;
         let v_base = (kv_cap * kv_dim) as u64;
         let kv_dim32 = kv_dim as u32;
@@ -2134,6 +3232,9 @@ fn rope_norm_metal_kernels_match_cpu_reference() {
             );
         }
 
+        if hd == 64 {
+            continue;
+        }
         // Fused `attend_mm_fq` and `attend_mm_fq_db` must match `sep_s` and CPU!
         let qm_raw_b = buffer(qm.as_ptr().cast(), (qm.len() * 4) as u64);
         let km_raw_b = buffer(km.as_ptr().cast(), (km.len() * 4) as u64);
@@ -2214,200 +3315,215 @@ fn rope_norm_metal_kernels_match_cpu_reference() {
         }
     }
 
-    // 2. hd=256 (`qk_prep256` & `qk_prep_batch256`, rot_dim=64, gate_in_q=1, rope_norm=1).
-    let hd256 = 256usize;
-    let rot256 = 64usize;
-    let rot_h256 = rot256 / 2;
-    let n_h256 = 4usize;
-    let n_kv256 = 2usize;
-    let q_dim256 = n_h256 * hd256;
-    let kv_dim256 = n_kv256 * hd256;
-    let m256 = 5usize;
-    let cap256 = 16usize;
-    let qw256: Vec<f32> = (0..hd256).map(|i| 0.85 + (i as f32) * 0.001).collect();
-    let kw256: Vec<f32> = (0..hd256).map(|i| 0.92 + (i as f32) * 0.001).collect();
-    let qg_in: Vec<f32> = (0..m256 * n_h256 * 2 * hd256)
-        .map(|i| ((i * 43 + 5) % 97) as f32 * 0.02 - 0.95)
-        .collect();
-    let k256_in: Vec<f32> = (0..m256 * kv_dim256)
-        .map(|i| ((i * 31 + 11) % 89) as f32 * 0.02 - 0.88)
-        .collect();
-    let v256_in: Vec<f32> = (0..m256 * kv_dim256)
-        .map(|i| ((i * 29 + 3) % 83) as f32 * 0.02 - 0.82)
-        .collect();
-    let ropes256: Vec<[f32; 2]> = (0..m256 * rot_h256)
-        .map(|i| {
-            let ang = 0.023 * (i as f32 + 1.0);
-            [ang.sin(), ang.cos()]
-        })
-        .collect();
+    // Wide heads use partial adjacent pairs for Qwen and full split
+    // halves for Gemma. Exercise the one-row and batched encoders.
+    for rot256 in [64usize, 256] {
+        let norm = rot256 == 64;
+        let hd256 = 256usize;
+        let rot_h256 = rot256 / 2;
+        let n_h256 = 4usize;
+        let n_kv256 = 2usize;
+        let q_dim256 = n_h256 * hd256;
+        let kv_dim256 = n_kv256 * hd256;
+        let m256 = 5usize;
+        let cap256 = 16usize;
+        let qw256: Vec<f32> = (0..hd256).map(|i| 0.85 + (i as f32) * 0.001).collect();
+        let kw256: Vec<f32> = (0..hd256).map(|i| 0.92 + (i as f32) * 0.001).collect();
+        let qg_in: Vec<f32> = (0..m256 * n_h256 * 2 * hd256)
+            .map(|i| ((i * 43 + 5) % 97) as f32 * 0.02 - 0.95)
+            .collect();
+        let k256_in: Vec<f32> = (0..m256 * kv_dim256)
+            .map(|i| ((i * 31 + 11) % 89) as f32 * 0.02 - 0.88)
+            .collect();
+        let v256_in: Vec<f32> = (0..m256 * kv_dim256)
+            .map(|i| ((i * 29 + 3) % 83) as f32 * 0.02 - 0.82)
+            .collect();
+        let ropes256: Vec<[f32; 2]> = (0..m256 * rot_h256)
+            .map(|i| {
+                let ang = 0.023 * (i as f32 + 1.0);
+                [ang.sin(), ang.cos()]
+            })
+            .collect();
 
-    // Compare single-token `qk_prep256` on row 0 and batched `qk_prep_batch256` on all m256 rows.
-    let qg_b0 = buffer(qg_in.as_ptr().cast(), (n_h256 * 2 * hd256 * 4) as u64);
-    let k_b0 = buffer(k256_in.as_ptr().cast(), (kv_dim256 * 4) as u64);
-    let v_b0 = buffer(v256_in.as_ptr().cast(), (kv_dim256 * 4) as u64);
-    let cache256_0 = device.new_buffer(
-        (2 * cap256 * kv_dim256 * 2) as u64,
-        MTLResourceOptions::StorageModeShared,
-    );
-    let q_out0 = device.new_buffer((q_dim256 * 4) as u64, MTLResourceOptions::StorageModeShared);
-    let g_out0 = device.new_buffer((q_dim256 * 4) as u64, MTLResourceOptions::StorageModeShared);
-    let a256_0 = QkPrep256Args {
-        n_heads: n_h256 as u32,
-        n_kv_heads: n_kv256 as u32,
-        kv_dim: kv_dim256 as u32,
-        eps,
-        pos: 3,
-        has_qk_norm: 1,
-        rot_dim: rot256 as u32,
-        gate_in_q: 1,
-        k_base: 0,
-        v_base: (cap256 * kv_dim256) as u64,
-        rope_norm: 1,
-        pad0: 0,
-    };
+        // Compare single-token `qk_prep256` on row 0 and batched `qk_prep_batch256` on all m256 rows.
+        let qg_b0 = buffer(qg_in.as_ptr().cast(), (n_h256 * 2 * hd256 * 4) as u64);
+        let k_b0 = buffer(k256_in.as_ptr().cast(), (kv_dim256 * 4) as u64);
+        let v_b0 = buffer(v256_in.as_ptr().cast(), (kv_dim256 * 4) as u64);
+        let cache256_0 = device.new_buffer(
+            (2 * cap256 * kv_dim256 * 2) as u64,
+            MTLResourceOptions::StorageModeShared,
+        );
+        let q_out0 =
+            device.new_buffer((q_dim256 * 4) as u64, MTLResourceOptions::StorageModeShared);
+        let g_out0 =
+            device.new_buffer((q_dim256 * 4) as u64, MTLResourceOptions::StorageModeShared);
+        let a256_0 = QkPrep256Args {
+            n_heads: n_h256 as u32,
+            n_kv_heads: n_kv256 as u32,
+            kv_dim: kv_dim256 as u32,
+            eps,
+            pos: 3,
+            has_qk_norm: 1,
+            rot_dim: rot256 as u32,
+            gate_in_q: 1,
+            k_base: 0,
+            v_base: (cap256 * kv_dim256) as u64,
+            rope_norm: u32::from(norm),
+            pad0: 0,
+        };
 
-    let qg_bm = buffer(qg_in.as_ptr().cast(), (qg_in.len() * 4) as u64);
-    let k_bm = buffer(k256_in.as_ptr().cast(), (k256_in.len() * 4) as u64);
-    let v_bm = buffer(v256_in.as_ptr().cast(), (v256_in.len() * 4) as u64);
-    let ropes256_b = buffer(ropes256.as_ptr().cast(), (ropes256.len() * 8) as u64);
-    let cache256_m = device.new_buffer(
-        (2 * cap256 * kv_dim256 * 2) as u64,
-        MTLResourceOptions::StorageModeShared,
-    );
-    let q_outm = device.new_buffer(
-        (m256 * q_dim256 * 4) as u64,
-        MTLResourceOptions::StorageModeShared,
-    );
-    let g_outm = device.new_buffer(
-        (m256 * q_dim256 * 4) as u64,
-        MTLResourceOptions::StorageModeShared,
-    );
-    let a256_m = QkPrepBatch256Args {
-        n_heads: n_h256 as u32,
-        n_kv_heads: n_kv256 as u32,
-        kv_dim: kv_dim256 as u32,
-        eps,
-        base: 3,
-        has_qk_norm: 1,
-        rot_dim: rot256 as u32,
-        gate_in_q: 1,
-        k_base: 0,
-        v_base: (cap256 * kv_dim256) as u64,
-        rope_norm: 1,
-        pad0: 0,
-    };
+        let qg_bm = buffer(qg_in.as_ptr().cast(), (qg_in.len() * 4) as u64);
+        let k_bm = buffer(k256_in.as_ptr().cast(), (k256_in.len() * 4) as u64);
+        let v_bm = buffer(v256_in.as_ptr().cast(), (v256_in.len() * 4) as u64);
+        let ropes256_b = buffer(ropes256.as_ptr().cast(), (ropes256.len() * 8) as u64);
+        let cache256_m = device.new_buffer(
+            (2 * cap256 * kv_dim256 * 2) as u64,
+            MTLResourceOptions::StorageModeShared,
+        );
+        let q_outm = device.new_buffer(
+            (m256 * q_dim256 * 4) as u64,
+            MTLResourceOptions::StorageModeShared,
+        );
+        let g_outm = device.new_buffer(
+            (m256 * q_dim256 * 4) as u64,
+            MTLResourceOptions::StorageModeShared,
+        );
+        let a256_m = QkPrepBatch256Args {
+            n_heads: n_h256 as u32,
+            n_kv_heads: n_kv256 as u32,
+            kv_dim: kv_dim256 as u32,
+            eps,
+            base: 3,
+            has_qk_norm: 1,
+            rot_dim: rot256 as u32,
+            gate_in_q: 1,
+            k_base: 0,
+            v_base: (cap256 * kv_dim256) as u64,
+            rope_norm: u32::from(norm),
+            pad0: 0,
+        };
 
-    let p256 = pipe("qk_prep256");
-    let pb256 = pipe("qk_prep_batch256");
-    let cmd = queue.new_command_buffer();
-    let enc = cmd.compute_command_encoder_with_dispatch_type(MTLDispatchType::Serial);
-    enc.set_compute_pipeline_state(&p256);
-    enc.set_buffer(0, Some(&qg_b0), 0);
-    enc.set_buffer(1, Some(&k_b0), 0);
-    enc.set_buffer(2, Some(&v_b0), 0);
-    enc.set_buffer(3, Some(&cache256_0), 0);
-    enc.set_bytes(
-        4,
-        std::mem::size_of::<QkPrep256Args>() as u64,
-        (&a256_0 as *const QkPrep256Args).cast(),
-    );
-    enc.set_bytes(5, (hd256 * 4) as u64, qw256.as_ptr().cast());
-    enc.set_bytes(6, (hd256 * 4) as u64, kw256.as_ptr().cast());
-    enc.set_bytes(7, (rot_h256 * 8) as u64, ropes256.as_ptr().cast());
-    enc.set_buffer(8, Some(&q_out0), 0);
-    enc.set_buffer(9, Some(&g_out0), 0);
-    enc.dispatch_thread_groups(
-        MTLSize::new((n_h256 + 2 * n_kv256) as u64, 1, 1),
-        MTLSize::new(32, 1, 1),
-    );
+        let p256 = pipe("qk_prep256");
+        let pb256 = pipe("qk_prep_batch256");
+        let cmd = queue.new_command_buffer();
+        let enc = cmd.compute_command_encoder_with_dispatch_type(MTLDispatchType::Serial);
+        enc.set_compute_pipeline_state(&p256);
+        enc.set_buffer(0, Some(&qg_b0), 0);
+        enc.set_buffer(1, Some(&k_b0), 0);
+        enc.set_buffer(2, Some(&v_b0), 0);
+        enc.set_buffer(3, Some(&cache256_0), 0);
+        enc.set_bytes(
+            4,
+            std::mem::size_of::<QkPrep256Args>() as u64,
+            (&a256_0 as *const QkPrep256Args).cast(),
+        );
+        enc.set_bytes(5, (hd256 * 4) as u64, qw256.as_ptr().cast());
+        enc.set_bytes(6, (hd256 * 4) as u64, kw256.as_ptr().cast());
+        enc.set_bytes(7, (rot_h256 * 8) as u64, ropes256.as_ptr().cast());
+        enc.set_buffer(8, Some(&q_out0), 0);
+        enc.set_buffer(9, Some(&g_out0), 0);
+        enc.dispatch_thread_groups(
+            MTLSize::new((n_h256 + 2 * n_kv256) as u64, 1, 1),
+            MTLSize::new(32, 1, 1),
+        );
 
-    enc.set_compute_pipeline_state(&pb256);
-    enc.set_buffer(0, Some(&qg_bm), 0);
-    enc.set_buffer(1, Some(&k_bm), 0);
-    enc.set_buffer(2, Some(&v_bm), 0);
-    enc.set_buffer(3, Some(&cache256_m), 0);
-    enc.set_bytes(
-        4,
-        std::mem::size_of::<QkPrepBatch256Args>() as u64,
-        (&a256_m as *const QkPrepBatch256Args).cast(),
-    );
-    enc.set_bytes(5, (hd256 * 4) as u64, qw256.as_ptr().cast());
-    enc.set_bytes(6, (hd256 * 4) as u64, kw256.as_ptr().cast());
-    enc.set_buffer(7, Some(&ropes256_b), 0);
-    enc.set_buffer(8, Some(&q_outm), 0);
-    enc.set_buffer(9, Some(&g_outm), 0);
-    enc.dispatch_thread_groups(
-        MTLSize::new((n_h256 + 2 * n_kv256) as u64, m256 as u64, 1),
-        MTLSize::new(32, 1, 1),
-    );
-    enc.end_encoding();
-    cmd.commit();
-    cmd.wait_until_completed();
-    assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
+        enc.set_compute_pipeline_state(&pb256);
+        enc.set_buffer(0, Some(&qg_bm), 0);
+        enc.set_buffer(1, Some(&k_bm), 0);
+        enc.set_buffer(2, Some(&v_bm), 0);
+        enc.set_buffer(3, Some(&cache256_m), 0);
+        enc.set_bytes(
+            4,
+            std::mem::size_of::<QkPrepBatch256Args>() as u64,
+            (&a256_m as *const QkPrepBatch256Args).cast(),
+        );
+        enc.set_bytes(5, (hd256 * 4) as u64, qw256.as_ptr().cast());
+        enc.set_bytes(6, (hd256 * 4) as u64, kw256.as_ptr().cast());
+        enc.set_buffer(7, Some(&ropes256_b), 0);
+        enc.set_buffer(8, Some(&q_outm), 0);
+        enc.set_buffer(9, Some(&g_outm), 0);
+        enc.dispatch_thread_groups(
+            MTLSize::new((n_h256 + 2 * n_kv256) as u64, m256 as u64, 1),
+            MTLSize::new(32, 1, 1),
+        );
+        enc.end_encoding();
+        cmd.commit();
+        cmd.wait_until_completed();
+        assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
 
-    let q0_s = unsafe { std::slice::from_raw_parts(q_out0.contents().cast::<f32>(), q_dim256) };
-    let g0_s = unsafe { std::slice::from_raw_parts(g_out0.contents().cast::<f32>(), q_dim256) };
-    let qm_s =
-        unsafe { std::slice::from_raw_parts(q_outm.contents().cast::<f32>(), m256 * q_dim256) };
-    let gm_s =
-        unsafe { std::slice::from_raw_parts(g_outm.contents().cast::<f32>(), m256 * q_dim256) };
-    let c0_s = unsafe {
-        std::slice::from_raw_parts(cache256_0.contents().cast::<u16>(), 2 * cap256 * kv_dim256)
-    };
-    let cm_s = unsafe {
-        std::slice::from_raw_parts(cache256_m.contents().cast::<u16>(), 2 * cap256 * kv_dim256)
-    };
+        let q0_s = unsafe { std::slice::from_raw_parts(q_out0.contents().cast::<f32>(), q_dim256) };
+        let g0_s = unsafe { std::slice::from_raw_parts(g_out0.contents().cast::<f32>(), q_dim256) };
+        let qm_s =
+            unsafe { std::slice::from_raw_parts(q_outm.contents().cast::<f32>(), m256 * q_dim256) };
+        let gm_s =
+            unsafe { std::slice::from_raw_parts(g_outm.contents().cast::<f32>(), m256 * q_dim256) };
+        let c0_s = unsafe {
+            std::slice::from_raw_parts(cache256_0.contents().cast::<u16>(), 2 * cap256 * kv_dim256)
+        };
+        let cm_s = unsafe {
+            std::slice::from_raw_parts(cache256_m.contents().cast::<u16>(), 2 * cap256 * kv_dim256)
+        };
 
-    for r in 0..m256 {
-        let rope_r = &ropes256[r * rot_h256..(r + 1) * rot_h256];
-        for h in 0..n_h256 {
-            let src = &qg_in[(r * n_h256 + h) * 2 * hd256..];
-            let mut q_ref = src[..hd256].to_vec();
-            ops::rmsnorm(&mut q_ref, &qw256, eps);
-            ops::rope_norm_cached_from_array(&mut q_ref, rope_r);
-            let g_ref = &src[hd256..2 * hd256];
-            let q_got = &qm_s[r * q_dim256 + h * hd256..r * q_dim256 + (h + 1) * hd256];
-            let g_got = &gm_s[r * q_dim256 + h * hd256..r * q_dim256 + (h + 1) * hd256];
-            for d in 0..hd256 {
-                assert!(
-                    (q_got[d] - q_ref[d]).abs() < 2e-5,
-                    "qk_prep_batch256 r={r} h={h} d={d}: {} vs {}",
-                    q_got[d],
-                    q_ref[d]
-                );
-                assert_eq!(g_got[d].to_bits(), g_ref[d].to_bits());
-            }
-            if r == 0 {
+        for r in 0..m256 {
+            let rope_r = &ropes256[r * rot_h256..(r + 1) * rot_h256];
+            for h in 0..n_h256 {
+                let src = &qg_in[(r * n_h256 + h) * 2 * hd256..];
+                let mut q_ref = src[..hd256].to_vec();
+                ops::rmsnorm(&mut q_ref, &qw256, eps);
+                if norm {
+                    ops::rope_norm_cached_from_array(&mut q_ref, rope_r);
+                } else {
+                    ops::rope_neox_cached_from_array(&mut q_ref, rope_r);
+                }
+                // Non-interleaved Q is rounded to half before attention.
+                let q_tol = if norm { 2e-5 } else { 1e-3 };
+                let g_ref = &src[hd256..2 * hd256];
+                let q_got = &qm_s[r * q_dim256 + h * hd256..r * q_dim256 + (h + 1) * hd256];
+                let g_got = &gm_s[r * q_dim256 + h * hd256..r * q_dim256 + (h + 1) * hd256];
                 for d in 0..hd256 {
-                    assert_eq!(q0_s[h * hd256 + d].to_bits(), q_got[d].to_bits());
-                    assert_eq!(g0_s[h * hd256 + d].to_bits(), g_got[d].to_bits());
+                    assert!(
+                        (q_got[d] - q_ref[d]).abs() < q_tol,
+                        "qk_prep_batch256 r={r} h={h} d={d}: {} vs {}",
+                        q_got[d],
+                        q_ref[d]
+                    );
+                    assert_eq!(g_got[d].to_bits(), g_ref[d].to_bits());
+                }
+                if r == 0 {
+                    for d in 0..hd256 {
+                        assert_eq!(q0_s[h * hd256 + d].to_bits(), q_got[d].to_bits());
+                        assert_eq!(g0_s[h * hd256 + d].to_bits(), g_got[d].to_bits());
+                    }
                 }
             }
-        }
-        let pos = 3 + r;
-        for kh in 0..n_kv256 {
-            let src = &k256_in[r * kv_dim256 + kh * hd256..r * kv_dim256 + (kh + 1) * hd256];
-            let mut k_ref = src.to_vec();
-            ops::rmsnorm(&mut k_ref, &kw256, eps);
-            ops::rope_norm_cached_from_array(&mut k_ref, rope_r);
-            for d in 0..hd256 {
-                let got_u16 = cm_s[pos * kv_dim256 + kh * hd256 + d];
-                let got = f16::to_f32(got_u16);
-                let want = f16::to_f32(f16::scalar_from_f32(k_ref[d]));
-                assert!(
-                    (got - want).abs() < 2e-3,
-                    "qk_prep_batch256 K r={r} kh={kh} d={d}: {got} vs {want}"
-                );
-                if r == 0 {
-                    assert_eq!(c0_s[pos * kv_dim256 + kh * hd256 + d], got_u16);
+            let pos = 3 + r;
+            for kh in 0..n_kv256 {
+                let src = &k256_in[r * kv_dim256 + kh * hd256..r * kv_dim256 + (kh + 1) * hd256];
+                let mut k_ref = src.to_vec();
+                ops::rmsnorm(&mut k_ref, &kw256, eps);
+                if norm {
+                    ops::rope_norm_cached_from_array(&mut k_ref, rope_r);
+                } else {
+                    ops::rope_neox_cached_from_array(&mut k_ref, rope_r);
+                }
+                for d in 0..hd256 {
+                    let got_u16 = cm_s[pos * kv_dim256 + kh * hd256 + d];
+                    let got = f16::to_f32(got_u16);
+                    let want = f16::to_f32(f16::scalar_from_f32(k_ref[d]));
+                    assert!(
+                        (got - want).abs() < 2e-3,
+                        "qk_prep_batch256 K r={r} kh={kh} d={d}: {got} vs {want}"
+                    );
+                    if r == 0 {
+                        assert_eq!(c0_s[pos * kv_dim256 + kh * hd256 + d], got_u16);
+                    }
                 }
             }
         }
     }
 }
 
-/// Characterization test for the unified `dq_fmt` ABI codes (`0..=9`) shared
+/// Characterization test for the unified `dq_fmt` ABI codes (`0..=10`) shared
 /// between Rust (`gpu/common.rs::dq_fmt`) and Metal (`embed_row_f32_dtoken` /
 /// `mmllp_qkv_mixed`) against CPU `QuantMat::row`.
 #[test]
@@ -2434,7 +3550,7 @@ fn embed_row_f32_dtoken_all_formats_match_cpu_dequant() {
     let picked_row = tok_hist[tok_idx as usize] as usize;
     let w_base: u64 = 64; // non-zero offset to verify w_base pointer math
 
-    let formats: [(u32, GgmlType, &[usize]); 10] = [
+    let formats: [(u32, GgmlType, &[usize]); 11] = [
         (0, GgmlType::Q4K, &[0, 2]),
         (1, GgmlType::Q5K, &[0, 2]),
         (2, GgmlType::Q6K, &[208]),
@@ -2445,6 +3561,7 @@ fn embed_row_f32_dtoken_all_formats_match_cpu_dequant() {
         (7, GgmlType::F16, &[]),
         (8, GgmlType::F32, &[]),
         (9, GgmlType::BF16, &[]),
+        (10, GgmlType::Iq4Nl, &[0]),
     ];
 
     let tok_buf = device.new_buffer_with_data(

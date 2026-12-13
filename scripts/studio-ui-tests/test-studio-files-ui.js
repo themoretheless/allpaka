@@ -31,13 +31,36 @@ const flush=()=>new Promise(r=>setImmediate(r));
  // Verify the actual composer integration sends selected contents and drops
  // project-scoped attachments after a project change; no provider is called.
  const app=appSource(),sent=[];
- const fields={error:{},prompt:{value:'Проверь строки'},project:{value:'p'}};
+ const fields={error:{},messages:{scrollTop:0,scrollHeight:350},prompt:{value:'Проверь строки'},project:{value:'p'}};
  const composer={filePanel:null,StudioFiles:{create:opts=>{composer.attach=opts.attach;return {}; }},config:{projects:[]},$:id=>fields[id],api:async(path,body)=>{sent.push({path,body});return {};},project:()=>project,TextEncoder,renderAttachments:()=>{},draftTexts:[],draftImages:[],current:null,layoutFix:false,settings:()=>({project_id:'p',model:'mock'}),active:'chat',pendingRev:0,poll:async()=>{},listChats:async()=>{}};
  vm.createContext(composer);vm.runInContext(app.slice(app.lastIndexOf('filePanel = StudioFiles.create({')),composer);
  composer.attach(attached[0]);assert.throws(()=>composer.attach(attached[0]),/уже добавлен/);
  composer.draftTexts.push({name:'old',text:'DO_NOT_SEND',projectId:'other'});
- vm.runInContext(app.slice(app.indexOf('async function control('),app.indexOf('function modeHelp()',app.indexOf('async function control('))),composer);
+ composer.updatePromptGhost=()=>{};
+ vm.runInContext(app.slice(app.indexOf('let submitError='),app.indexOf('function modeHelp()',app.indexOf('async function control('))),composer);
  await composer.control('send');const body=sent[0].body;
+ assert.equal(fields.messages.scrollTop,fields.messages.scrollHeight);
  assert(body.text.includes('src/unsafe.html:L2-L3'));assert(body.text.includes('two\nthree\n'));assert(!body.text.includes('DO_NOT_SEND'));assert(!body.text.includes('<script>'));assert.equal(composer.draftTexts.length,0);
- console.log('PASS files: line boundaries, literal preview, scoped attachments, cancellation, stale project/close and partial-search status and composer payload');
+ // A new chat waits on one POST before sending. Preserve anything added
+ // during that gap, and never post one chat's prompt to another chat.
+ composer.active=null;composer.savePrefs=()=>{};fields.prompt.value='original';
+ const first={name:'original.png'},nextImage={name:'next.png'};
+ composer.draftImages=[first];let created;
+ composer.api=(path,body)=>path==='sessions'?new Promise(r=>{created=r;}):sent.push({path,body});
+ const pendingSend=composer.control('send');
+ fields.prompt.value='still editing';composer.draftImages.push(nextImage);
+ composer.draftTexts.push({name:'later',text:'later'});
+ created({id:'created'});await pendingSend;
+ assert.equal(sent.at(-1).path,'sessions/created/actions');
+ assert.equal(sent.at(-1).body.text,'original');
+ assert.deepEqual(sent.at(-1).body.images,[first]);
+ assert.equal(fields.prompt.value,'still editing');
+ assert.deepEqual(composer.draftImages,[nextImage]);
+ assert.equal(composer.draftTexts.length,1);
+ composer.active=null;const switching=composer.control('send');
+ composer.active='another';fields.prompt.value='different draft';created({id:'own'});
+ await switching;
+ assert.equal(sent.at(-1).path,'sessions/own/actions');
+ assert.equal(composer.active,'another');assert.equal(fields.prompt.value,'different draft');
+ console.log('PASS files: line boundaries, literal preview, scoped attachments, cancellation, stale project/close, partial-search status and delayed submit');
 })().catch(e=>{console.error(e);process.exitCode=1;});

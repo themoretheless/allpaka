@@ -5,37 +5,37 @@ use super::blas::dot;
 #[inline]
 pub(crate) fn sum_sq_f64(x: &[f32]) -> f64 {
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: loads read 8 f32 at `i` only while `i + 8 <= n = x.len()`; the tail
-    // below uses safe indexing. `x` is a typed slice, so `xp` is f32-aligned.
-    unsafe {
-        use std::arch::aarch64::*;
-        let mut acc0 = vdupq_n_f64(0.0);
-        let mut acc1 = vdupq_n_f64(0.0);
-        let mut acc2 = vdupq_n_f64(0.0);
-        let mut acc3 = vdupq_n_f64(0.0);
-        let mut i = 0usize;
-        let n = x.len();
-        let xp = x.as_ptr();
-        while i + 8 <= n {
-            let v0 = vld1q_f32(xp.add(i));
-            let v1 = vld1q_f32(xp.add(i + 4));
-            let d0 = vcvt_f64_f32(vget_low_f32(v0));
-            let d1 = vcvt_high_f64_f32(v0);
-            let d2 = vcvt_f64_f32(vget_low_f32(v1));
-            let d3 = vcvt_high_f64_f32(v1);
-            acc0 = vfmaq_f64(acc0, d0, d0);
-            acc1 = vfmaq_f64(acc1, d1, d1);
-            acc2 = vfmaq_f64(acc2, d2, d2);
-            acc3 = vfmaq_f64(acc3, d3, d3);
-            i += 8;
+    {
+        // Use binary32 products and a wide sum. Widening only after
+        // multiplication also matches ggml's AArch64 RMS reduction.
+        let mut chunks = x.chunks_exact(8);
+        // SAFETY: every iteration reads exactly two four-float vectors
+        // from an eight-element slice.
+        let wide = unsafe {
+            use std::arch::aarch64::*;
+            let mut accum = [vdupq_n_f64(0.); 4];
+            for row in chunks.by_ref() {
+                for j in 0..2 {
+                    let v = vld1q_f32(row.as_ptr().add(4 * j));
+                    let square = vmulq_f32(v, v);
+                    accum[2 * j] = vaddq_f64(accum[2 * j], vcvt_f64_f32(vget_low_f32(square)));
+                    accum[2 * j + 1] = vaddq_f64(accum[2 * j + 1], vcvt_high_f64_f32(square));
+                }
+            }
+            vaddvq_f64(vaddq_f64(
+                vaddq_f64(accum[0], accum[1]),
+                vaddq_f64(accum[2], accum[3]),
+            ))
+        };
+        let sum = chunks
+            .remainder()
+            .iter()
+            .fold(wide, |sum, &v| sum + (v * v) as f64);
+        if sum.is_finite() && sum > 0. {
+            sum
+        } else {
+            x.iter().map(|&v| (v as f64) * (v as f64)).sum()
         }
-        let mut total = vaddvq_f64(vaddq_f64(vaddq_f64(acc0, acc1), vaddq_f64(acc2, acc3)));
-        while i < n {
-            let v = *xp.add(i) as f64;
-            total += v * v;
-            i += 1;
-        }
-        total
     }
     #[cfg(target_arch = "x86_64")]
     {
@@ -115,35 +115,21 @@ pub(crate) fn sum_sq_f64(x: &[f32]) -> f64 {
 pub fn rmsnorm(x: &mut [f32], weight: &[f32], eps: f32) {
     assert_eq!(x.len(), weight.len());
     let mean_sq = sum_sq_f64(x) / x.len() as f64;
-    let scale = 1.0 / (mean_sq + eps as f64).sqrt();
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: `x.len() == weight.len()` (asserted above) and every access is at
-    // `i < n = x.len()`; `x` is a unique borrow, so writes cannot alias `weight`.
-    unsafe {
-        use std::arch::aarch64::*;
-        let vscale = vdupq_n_f64(scale);
-        let mut i = 0usize;
-        let n = x.len();
-        let xp = x.as_mut_ptr();
-        let wp = weight.as_ptr();
-        while i + 8 <= n {
-            let x0 = vld1q_f32(xp.add(i));
-            let x1 = vld1q_f32(xp.add(i + 4));
-            let w0 = vld1q_f32(wp.add(i));
-            let w1 = vld1q_f32(wp.add(i + 4));
-            let s0_lo = vcvt_f32_f64(vmulq_f64(vcvt_f64_f32(vget_low_f32(x0)), vscale));
-            let s0_hi = vcvt_f32_f64(vmulq_f64(vcvt_high_f64_f32(x0), vscale));
-            let s1_lo = vcvt_f32_f64(vmulq_f64(vcvt_f64_f32(vget_low_f32(x1)), vscale));
-            let s1_hi = vcvt_f32_f64(vmulq_f64(vcvt_high_f64_f32(x1), vscale));
-            vst1q_f32(xp.add(i), vmulq_f32(vcombine_f32(s0_lo, s0_hi), w0));
-            vst1q_f32(xp.add(i + 4), vmulq_f32(vcombine_f32(s1_lo, s1_hi), w1));
-            i += 8;
-        }
-        while i < n {
-            *xp.add(i) = (*xp.add(i) as f64 * scale) as f32 * *wp.add(i);
-            i += 1;
+    {
+        let scale = if mean_sq > f32::MAX as f64
+            || (eps == 0.0 && mean_sq > 0.0 && mean_sq < f32::MIN_POSITIVE as f64)
+        {
+            (1.0 / (mean_sq + eps as f64).sqrt()) as f32
+        } else {
+            1.0 / (mean_sq as f32 + eps).sqrt()
+        };
+        for (v, w) in x.iter_mut().zip(weight) {
+            *v = (*v * scale) * w;
         }
     }
+    #[cfg(not(target_arch = "aarch64"))]
+    let scale = 1.0 / (mean_sq + eps as f64).sqrt();
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
@@ -194,37 +180,21 @@ pub fn rmsnorm_into(dst: &mut [f32], src: &[f32], weight: &[f32], eps: f32) {
     assert_eq!(src.len(), weight.len());
     assert_eq!(dst.len(), src.len());
     let mean_sq = sum_sq_f64(src) / src.len() as f64;
-    let scale = 1.0 / (mean_sq + eps as f64).sqrt();
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: `dst`, `src` and `weight` have the same length (asserted above) and
-    // every access is at `i < n = src.len()`; `dst` is a unique borrow, so writes
-    // alias neither input.
-    unsafe {
-        use std::arch::aarch64::*;
-        let vscale = vdupq_n_f64(scale);
-        let mut i = 0usize;
-        let n = src.len();
-        let dp = dst.as_mut_ptr();
-        let sp = src.as_ptr();
-        let wp = weight.as_ptr();
-        while i + 8 <= n {
-            let x0 = vld1q_f32(sp.add(i));
-            let x1 = vld1q_f32(sp.add(i + 4));
-            let w0 = vld1q_f32(wp.add(i));
-            let w1 = vld1q_f32(wp.add(i + 4));
-            let s0_lo = vcvt_f32_f64(vmulq_f64(vcvt_f64_f32(vget_low_f32(x0)), vscale));
-            let s0_hi = vcvt_f32_f64(vmulq_f64(vcvt_high_f64_f32(x0), vscale));
-            let s1_lo = vcvt_f32_f64(vmulq_f64(vcvt_f64_f32(vget_low_f32(x1)), vscale));
-            let s1_hi = vcvt_f32_f64(vmulq_f64(vcvt_high_f64_f32(x1), vscale));
-            vst1q_f32(dp.add(i), vmulq_f32(vcombine_f32(s0_lo, s0_hi), w0));
-            vst1q_f32(dp.add(i + 4), vmulq_f32(vcombine_f32(s1_lo, s1_hi), w1));
-            i += 8;
-        }
-        while i < n {
-            *dp.add(i) = (*sp.add(i) as f64 * scale) as f32 * *wp.add(i);
-            i += 1;
+    {
+        let scale = if mean_sq > f32::MAX as f64
+            || (eps == 0.0 && mean_sq > 0.0 && mean_sq < f32::MIN_POSITIVE as f64)
+        {
+            (1.0 / (mean_sq + eps as f64).sqrt()) as f32
+        } else {
+            1.0 / (mean_sq as f32 + eps).sqrt()
+        };
+        for ((y, x), w) in dst.iter_mut().zip(src).zip(weight) {
+            *y = (x * scale) * w;
         }
     }
+    #[cfg(not(target_arch = "aarch64"))]
+    let scale = 1.0 / (mean_sq + eps as f64).sqrt();
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") {

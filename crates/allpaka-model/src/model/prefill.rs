@@ -3,14 +3,39 @@
 use super::attention::{AttnInputs, AttnLayer, AttnMode};
 use super::moe::RoutingPolicy;
 use super::{
-    attn_zero_enabled,
-    moe::{route_gated_into_slice, Ffn},
-    moe_zero_enabled, prefuse_enabled, trace, Model, Session,
+    attn_zero_enabled, moe::Ffn, moe_zero_enabled, prefuse_enabled, trace, Model, Session,
 };
 use crate::config::{Gating, RopeStyle};
 use crate::profile;
 use allpaka_backend::{activation::Activation, ops, quantmat::QuantMat};
 use anyhow::{bail, Result};
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum BatchOutput {
+    All,
+    Last,
+    Cache,
+    #[cfg(target_os = "macos")]
+    Project,
+}
+
+// A projected vocabulary row and residual activations can have the
+// same length. Carry the actual result through KV commit explicitly.
+enum BatchValue {
+    Residual(Activation),
+    #[cfg(target_os = "macos")]
+    Logits(Vec<f32>),
+}
+
+impl BatchValue {
+    fn residual(self) -> Result<Activation> {
+        match self {
+            Self::Residual(xs) => Ok(xs),
+            #[cfg(target_os = "macos")]
+            Self::Logits(_) => bail!("expected prefill activations, received logits"),
+        }
+    }
+}
 
 /// Aborts any in-flight GPU prefill/capture on early exit or panic unless disarmed.
 pub(super) struct PrefillGuard {
@@ -35,58 +60,167 @@ impl Drop for PrefillGuard {
     }
 }
 
+fn configured_chunk() -> Option<usize> {
+    static CHUNK: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *CHUNK.get_or_init(|| {
+        std::env::var("ALLPAKA_PREFILL_CHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn grouped_chunk(
+    hidden: u32,
+    moe: &crate::config::MoeConfig,
+    ssm: Option<&crate::config::SsmConfig>,
+    available: u64,
+) -> usize {
+    // Grouping more hits for each expert amortizes the weight reads. Budget
+    // for gate, up and down per hit plus residual and normalized rows. Allow
+    // for power-of-two arena growth and the old buffers during reallocation.
+    let hits = u64::from(moe.n_used) + u64::from(moe.n_shared);
+    let per_hit = u64::from(moe.expert_ffn) * 2 + u64::from(hidden);
+    // The GDN block reuses the expert arena for raw and convolved QKV,
+    // the Z gate, the recurrent output, two gates and the projection.
+    let recurrent = ssm.map_or(0, |s| {
+        let heads = u64::from(s.n_group) + u64::from(s.dt_rank);
+        heads
+            .saturating_mul(u64::from(s.d_state))
+            .saturating_mul(4)
+            .saturating_add(2 * u64::from(s.dt_rank) + u64::from(hidden) + u64::from(moe.n_expert))
+    });
+    let bytes_per_row = recurrent
+        .max(hits.saturating_mul(per_hit))
+        .saturating_add(u64::from(hidden) * 2)
+        .saturating_mul(4 * size_of::<f32>() as u64);
+    if bytes_per_row > 0 && available / bytes_per_row >= 2048 {
+        2048
+    } else {
+        512
+    }
+}
+
 impl<'a> Model<'a> {
-    /// Consume a chunk of tokens at consecutive positions, return logits for
-    /// the last one.
-    ///
-    /// This is the prefill path: the whole chunk moves through each weight
-    /// matrix as one batched matmul, so the weights are streamed once per
-    /// chunk instead of once per token. Attention stays per-token (it is
-    /// inherently causal and cheap next to the FFN at prompt lengths this
-    /// serves).
-    /// How many prompt tokens to push through `forward_batch` at once.
-    ///
-    /// One chunk is one pass over the weights, so bigger amortises directly
-    /// now that the mm kernels, grouped expert dispatch and residency set
-    /// exist: 480-in-one-chunk measured 112 tok/s on the 235B against 99 at
-    /// 256. 512 matches llama.cpp's default ubatch. (An earlier sweep on the
-    /// pre-mm engine concluded chunk size barely mattered - that verdict
-    /// died with the kernels it measured.)
-    ///
-    /// The costs are activation memory (linear in the chunk) and a coarser
-    /// unit of work; `ALLPAKA_PREFILL_CHUNK` overrides it for a machine where
-    /// that memory is tight.
-    ///
-    /// On CUDA the default is 2048: a 2 048-token prompt on an RTX 5090
-    /// (Qwen3-32B) prefills faster in one chunk than in four, for about
-    /// 1.3 GiB more activation memory
-    /// (docs/benchmarks/2026-11-13-cuda-prefill-determinism-rtx5090.md). Metal
-    /// and the CPU path keep 512, where the larger chunk was not measured. The
-    /// value is read once, on first use, after the model's weights are attached.
+    /// Default for clients without local model geometry, including TCP pipelines.
     pub fn prefill_chunk() -> usize {
-        static CHUNK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        *CHUNK.get_or_init(|| {
+        configured_chunk().unwrap_or_else(|| {
             let on_cuda = cfg!(not(target_os = "macos")) && allpaka_backend::gpu::is_attached();
-            std::env::var("ALLPAKA_PREFILL_CHUNK")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .filter(|&n| n > 0)
-                .unwrap_or(if on_cuda { 2048 } else { 512 })
+            if on_cuda {
+                2048
+            } else {
+                512
+            }
         })
     }
 
+    /// Larger Metal batches reuse expert weights across more prompt tokens.
+    /// Dense models keep their original scheduling granularity.
+    pub fn prompt_chunk_size(&self) -> usize {
+        #[cfg(target_os = "macos")]
+        if configured_chunk().is_none() {
+            if let Some(moe) = &self.config.moe {
+                return grouped_chunk(
+                    self.config.hidden,
+                    moe,
+                    self.config.ssm.as_ref(),
+                    allpaka_backend::gpu::prefill_headroom(),
+                );
+            }
+        }
+        Self::prefill_chunk()
+    }
+
+    /// Prefill a complete prompt, returning logits only at its end. Intermediate
+    /// chunks advance the session without reading the vocabulary projection.
+    pub fn forward_prompt(&self, tokens: &[u32], s: &mut Session) -> Result<Vec<f32>> {
+        if tokens.len() > s.capacity().saturating_sub(s.pos()) {
+            bail!("prompt exceeds remaining session capacity");
+        }
+        let mut chunks = tokens.chunks(self.prompt_chunk_size());
+        let Some(last) = chunks.next_back() else {
+            bail!("empty token batch");
+        };
+        // Reject a bad later chunk before committing an earlier one.
+        if tokens.len() != last.len() {
+            if let Some(t) = tokens.iter().find(|&&t| t >= self.config.vocab) {
+                bail!("token {t} out of vocabulary {}", self.config.vocab);
+            }
+        }
+        for chunk in chunks {
+            self.forward_batch_kv_only(chunk, s)?;
+        }
+        self.forward_batch(last, s)
+    }
+
+    /// Advance the cache without materializing the hidden rows on the host.
+    /// Dropping the activation also returns shared Metal storage to the pool.
+    pub fn forward_batch_kv_only(&self, tokens: &[u32], s: &mut Session) -> Result<()> {
+        self.batch_output(tokens, s, BatchOutput::Cache).map(drop)
+    }
+
+    /// Consume one batch of consecutive tokens and return the last token's logits.
     pub fn forward_batch(&self, tokens: &[u32], s: &mut Session) -> Result<Vec<f32>> {
         let _gpu_session = self.gpu_session();
+        static DUMP_HIDDEN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        let dump = DUMP_HIDDEN.get_or_init(|| std::env::var("ALLPAKA_DUMP_HIDDEN").ok());
         let m = tokens.len();
+        // Keep short prompts on the GPU through the final vocabulary
+        // projection. Recording and hidden-state dumps need the full path.
+        #[cfg(target_os = "macos")]
+        use allpaka_backend::gpu::BatchHead;
+        #[cfg(target_os = "macos")]
+        if m <= BatchHead::Last.max_rows()
+            && dump.is_none()
+            && !s.ssm.as_ref().is_some_and(|st| st.recording_slots())
+        {
+            if let [token] = tokens {
+                if s.pos() < s.capacity() {
+                    if let Some(logits) = self.try_token_logits(*token, s)? {
+                        return Ok(logits);
+                    }
+                }
+            } else if m >= 2 {
+                match self.forward_rows_gpu(tokens, s, BatchHead::Last)? {
+                    Some(allpaka_backend::gpu::TokenOut::Logits(logits)) => return Ok(logits),
+                    Some(_) => bail!("short prefill returned no logits"),
+                    None => {}
+                }
+            }
+        }
         let hidden = self.config.hidden as usize;
-        let mut xs = self.forward_batch_activations(tokens, s)?;
+        #[cfg(target_os = "macos")]
+        let _prompt = allpaka_backend::gpu::prompt_projection_scope(s.pos(), m);
+        let output = BatchOutput::Last;
+        // A dump needs the residual, and recording or recurrent layers
+        // must retain their existing completion and replay semantics.
+        #[cfg(target_os = "macos")]
+        let output = if dump.is_none()
+            && s.ssm.is_none()
+            && !self.output_norm_raw.is_empty()
+            && allpaka_backend::runtime::get().prefill_zero_copy
+            && self
+                .layers
+                .last()
+                .is_some_and(|l| matches!(l.ffn, Ffn::Dense { .. }))
+        {
+            BatchOutput::Project
+        } else {
+            output
+        };
+        let result = self.batch_output(tokens, s, output)?;
+        #[cfg(target_os = "macos")]
+        if let BatchValue::Logits(logits) = result {
+            return Ok(logits);
+        }
+        let mut xs = result.residual()?;
         let last_offset = (m - 1) * hidden;
         let last = &mut xs[last_offset..];
         ops::rmsnorm(last, &self.output_norm, self.config.rms_eps);
         // Debug hook: dump the post-norm hidden state (the head's input) to
         // compare against llama.cpp's /embedding for the same context.
-        static DUMP_HIDDEN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-        if let Some(path) = DUMP_HIDDEN.get_or_init(|| std::env::var("ALLPAKA_DUMP_HIDDEN").ok()) {
+        if let Some(path) = dump {
             use std::io::Write as _;
             let body: Vec<String> = last.iter().map(|v| format!("{v:.8e}")).collect();
             std::fs::File::create(path)
@@ -108,11 +242,26 @@ impl<'a> Model<'a> {
         tokens: &[u32],
         s: &mut Session,
     ) -> Result<Activation> {
+        self.batch_output(tokens, s, BatchOutput::All)?.residual()
+    }
+
+    fn batch_output(
+        &self,
+        tokens: &[u32],
+        s: &mut Session,
+        output: BatchOutput,
+    ) -> Result<BatchValue> {
         let _gpu_session = self.gpu_session();
         let c = &self.config;
         let m = tokens.len();
         if m == 0 {
             bail!("empty token batch");
+        }
+        if m > s.capacity().saturating_sub(s.pos()) {
+            bail!("batch exceeds remaining session capacity");
+        }
+        if s.ssm.as_ref().is_some_and(|st| !st.slots_fit(m)) {
+            bail!("batch exceeds armed rollback slots");
         }
         for &t in tokens {
             if t >= c.vocab {
@@ -134,15 +283,18 @@ impl<'a> Model<'a> {
         }
         s.ensure_rope_cache(&self.rope_inv_freq, base + m);
         // Gemma 3's local layers rotate with their own base.
-        let rope_swa: Vec<[f32; 2]> = (base..base + m)
-            .flat_map(|pos| {
-                self.rope_inv_freq_swa
-                    .iter()
-                    .map(move |&freq| (pos as f32 * freq).sin_cos().into())
-            })
-            .collect();
-        // Gemma 3 (sandwich norms, GeGLU, sliding window) is not in the fused
-        // kernels; it takes the step-by-step batch path below.
+        let rope_swa: Vec<[f32; 2]> = if let Some(cpu) = self.local_cpu_rope() {
+            let pairs = self.rope_inv_freq_swa.len();
+            let mut table = Vec::with_capacity(m * pairs);
+            for pos in base..base + m {
+                cpu.append(&mut table, pos, pairs);
+            }
+            table
+        } else {
+            self.local_rope_rows(base, m)
+        };
+        // Each backend checks the requested combination of norms, activation
+        // and attention geometry before accepting a fused layer.
         let attn_block_ok =
             matches!(c.rope_style, RopeStyle::Neox) && !s.decode.cpu_attn && !s.decode.no_tokenbuf;
         // Gemma's local layers past the window need the flash-attention mask
@@ -151,7 +303,8 @@ impl<'a> Model<'a> {
         let window_ok = c.gemma.as_ref().is_none_or(|g| {
             base + m <= g.swa_window as usize || allpaka_backend::gpu::set_attn_window(None)
         });
-        let prefill_fused_ok = attn_block_ok && window_ok;
+        let prefill_fused_ok =
+            attn_block_ok && window_ok && !s.ssm.as_ref().is_some_and(|st| st.needs_host_slots());
         drop(embed_span);
 
         // The fully fused prefill: xs lives on the GPU for the whole chunk,
@@ -161,7 +314,7 @@ impl<'a> Model<'a> {
         // with the ORIGINAL xs - every cache write is recomputed
         // identically, so a mid-chunk decline costs time, not correctness.
         if prefill_fused_ok && prefuse_enabled() {
-            if let Some(done) = self.forward_batch_fused(&xs, m, base, s) {
+            if let Some(done) = self.forward_batch_fused(&xs, m, base, s, output) {
                 s.kv.commit(base + m);
                 return Ok(done);
             }
@@ -333,12 +486,26 @@ impl<'a> Model<'a> {
             ops::add_assign_slice(&mut xs, &projected);
             trace("attn_residual", li, &xs[..hidden]);
 
+            // Every position has contributed its KV. For next-token
+            // inference only the final row reaches the output head.
+            let offset = if output != BatchOutput::All
+                && li + 1 == self.layers.len()
+                && super::arm_cpu()
+                && matches!(layer.ffn, Ffn::Dense { .. })
+            {
+                (m - 1) * hidden
+            } else {
+                0
+            };
+            let xs = &mut xs[offset..];
+            let hs_scratch = &mut hs_scratch[offset..];
+            let m = xs.len() / hidden;
             // Feed-forward, batched.
             let hs = {
                 let _s = profile::span(profile::Phase::FfnNorm);
-                ops::rmsnorm_rows_into(&mut hs_scratch, &xs, &layer.ffn_norm, c.rms_eps);
+                ops::rmsnorm_rows_into(hs_scratch, xs, &layer.ffn_norm, c.rms_eps);
                 trace("attn_post_norm", li, &hs_scratch[..hidden]);
-                &hs_scratch
+                &*hs_scratch
             };
             let mut down = if moe_zero_enabled() {
                 vec![0f32; m * hidden]
@@ -352,12 +519,12 @@ impl<'a> Model<'a> {
             trace("ffn_out", li, &down[..hidden]);
             {
                 let _s = profile::span(profile::Phase::FfnCombine);
-                ops::add_assign_par(&mut xs, &down);
+                ops::add_assign_par(xs, &down);
             }
             trace("l_out", li, &xs[..hidden]);
         }
         s.kv.commit(base + m);
-        Ok(xs.into())
+        Ok(BatchValue::Residual(xs.into()))
     }
 
     /// The GPU-resident prefill chunk; `None` means "fall back to the
@@ -369,24 +536,37 @@ impl<'a> Model<'a> {
         m: usize,
         base: usize,
         s: &mut Session,
-    ) -> Option<Activation> {
+        output: BatchOutput,
+    ) -> Option<BatchValue> {
         let hidden = self.config.hidden as usize;
         allpaka_backend::gpu::prefill_graph_key(self.prefill_graph_key(m, base, s));
         if let Some(done) = allpaka_backend::gpu::prefill_replay(xs) {
-            return Some(done.into());
+            return Some(BatchValue::Residual(done.into()));
         }
         allpaka_backend::gpu::prefill_begin(xs)?;
         let mut guard = PrefillGuard::new();
         // Deferred buffers of earlier layers may still be in flight when a
         // layer declines; wait them out before the CPU fallback runs.
-        let done = self.forward_batch_fused_layers(xs, m, base, s);
+        let done = self.forward_batch_fused_layers(xs, m, base, s, output);
         if self.config.gemma.is_some() {
             allpaka_backend::gpu::set_attn_window(None);
         }
         done?;
+        #[cfg(target_os = "macos")]
+        if output == BatchOutput::Project {
+            if let Ok(head) = self.output_head() {
+                let (ty, weights) = head.raw();
+                if let Some(logits) =
+                    allpaka_backend::gpu::prefill_project_last(m, hidden, ty, weights, head.n_out)
+                {
+                    guard.disarm();
+                    return Some(BatchValue::Logits(logits));
+                }
+            }
+        }
         let out = allpaka_backend::gpu::prefill_end_output(m * hidden)?;
         guard.disarm();
-        Some(out)
+        Some(BatchValue::Residual(out))
     }
 
     /// Identity of a fused prefill chunk for CUDA graph replay: everything a
@@ -436,6 +616,7 @@ impl<'a> Model<'a> {
         m: usize,
         base: usize,
         s: &mut Session,
+        output: BatchOutput,
     ) -> Option<()> {
         let c = &self.config;
         let hidden = c.hidden as usize;
@@ -443,14 +624,7 @@ impl<'a> Model<'a> {
         let scale = 1.0 / (head_dim as f32).sqrt();
         let rope_global = &s.rope_cache[base * s.rope_cache_pairs..(base + m) * s.rope_cache_pairs];
         // Gemma 3's local layers rotate with their own base.
-        let rope_swa: Vec<[f32; 2]> = (base..base + m)
-            .flat_map(|pos| {
-                self.rope_inv_freq_swa
-                    .iter()
-                    .map(move |&freq| (pos as f32 * freq).sin_cos().into())
-            })
-            .collect();
-        let mut picked_buf = [(0usize, 0.0f32); 256];
+        let rope_swa = self.local_rope_rows(base, m);
         for (li, layer) in self.layers.iter().enumerate() {
             if layer.attn_norm_raw.is_empty() || layer.ffn_norm_raw.is_empty() {
                 return None;
@@ -479,6 +653,22 @@ impl<'a> Model<'a> {
                 Ffn::Dense { .. } => (&[][..], 0),
             };
             let (cache, k_off, v_off) = s.kv.gpu_view(li)?;
+            // Every position still reaches the cache. On dense Q4_K
+            // layers only the final output tile is needed after that.
+            // Keep the original schedules for routed and Q8_0 batches.
+            let final_attention = cfg!(target_os = "macos")
+                && output != BatchOutput::All
+                && li + 1 == self.layers.len()
+                && layer.mixer.attn().is_some();
+            let last_dense = final_attention
+                && head_dim == 128
+                && matches!(&layer.ffn, Ffn::Dense { w_gate, .. }
+                    if w_gate.raw().0 == allpaka_gguf::GgmlType::Q4K);
+            let first = if last_dense { m.saturating_sub(32) } else { 0 };
+            #[cfg(target_os = "macos")]
+            if first != 0 {
+                allpaka_backend::gpu::prefill_final_rows(first)?;
+            }
             let fusion = Some(allpaka_backend::gpu::PrefillFusion {
                 attn_norm: layer.attn_norm_raw,
                 ffn_norm: layer.ffn_norm_raw,
@@ -556,13 +746,41 @@ impl<'a> Model<'a> {
                 )?
             };
 
+            // Post-normalized attention still has to populate the entire
+            // cache. Only narrow the FFN after that work is encoded.
+            // Keep the same 32-row reduction as a full GeGLU projection.
+            let last_geglu = final_attention
+                && head_dim == 256
+                && matches!(
+                    &layer.ffn,
+                    Ffn::Dense { w_gate, w_up, w_down, gelu: true, .. }
+                        if w_gate.raw().0 == allpaka_gguf::GgmlType::Q5_0
+                            && w_up.raw().0 == w_gate.raw().0
+                            && matches!(
+                                w_down.raw().0,
+                                allpaka_gguf::GgmlType::Q4K | allpaka_gguf::GgmlType::Q6K
+                            )
+                );
+            if (last_dense || last_geglu) && output == BatchOutput::Cache {
+                return Some(());
+            }
+            #[cfg(target_os = "macos")]
+            let first = if last_geglu && matches!(m, 33..=96 | 256..) {
+                allpaka_backend::gpu::prefill_final_rows(m - 32)?;
+                m - 32
+            } else {
+                first
+            };
+            let m = m - first;
+
             // CPU routing between the two command buffers: gating + top-k
             // per token over the logits the attention buffer produced. A
             // Dense layer is one "group" covering every token with weight 1.
             let router_span = profile::span(profile::Phase::Router);
             let (gate_m, up_m, down_m, ffn_w, sh_m);
             let mut gpu_route = None;
-            let (table, tok, total_rows, hits_per_token) = match &layer.ffn {
+            use allpaka_backend::gpu::{ExpertGroups, GroupedRoute};
+            let (groups, total_rows) = match &layer.ffn {
                 Ffn::Moe {
                     gate_exps,
                     up_exps,
@@ -586,79 +804,27 @@ impl<'a> Model<'a> {
                     sh_m = shared
                         .as_ref()
                         .map(|sh| (&sh.gate, &sh.up, &sh.down, sh.gate_out.as_ref()));
+                    let route = GroupedRoute {
+                        n_used: *n_used,
+                        norm: *weights_norm,
+                        scale: *weights_scale,
+                        bias: router_bias.as_ref().map(|b| b.0.as_slice()),
+                        sigmoid: *gating == Gating::Sigmoid,
+                    };
                     if logits.is_empty() {
-                        // GPU routing: the attention block left the logits in
-                        // y_arena; route_pick/scan/scatter build everything
-                        // below on-device at the head of the FFN buffer,
-                        // including Softmax with or without selection bias or
-                        // winner renormalisation.
-                        let gpu_ok = *n_used <= 8;
-                        if !gpu_ok {
-                            return None;
-                        }
-                        gpu_route = Some(allpaka_backend::gpu::GroupedRoute {
-                            n_used: *n_used,
-                            norm: *weights_norm,
-                            scale: *weights_scale,
-                            bias: router_bias.as_ref().map(|b| b.0.as_slice()),
-                            sigmoid: *gating == Gating::Sigmoid,
-                        });
-                        (Vec::new(), Vec::new(), m * *n_used, Vec::new())
+                        // The backend builds both the row table and CSR
+                        // and checks its own limit on experts per token.
+                        gpu_route = Some(route);
+                        (ExpertGroups::default(), m.checked_mul(*n_used)?)
                     } else {
-                        // CPU routing can't evaluate qwen35moe's shared-expert
-                        // gate (the normed activations live on the GPU); the
-                        // per-layer CPU path takes the layer instead.
+                        // The per-token gate for a shared expert needs the
+                        // normalized activations, which are still on the GPU.
                         if shared.as_ref().is_some_and(|sh| sh.gate_out.is_some()) {
                             return None;
                         }
-                        let mut groups: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_expert];
-                        let k = (*n_used).min(n_expert).min(picked_buf.len());
-                        let rbias = router_bias.as_ref().map(|b| b.0.as_slice());
-                        for i in 0..m {
-                            let row = &logits[i * n_expert..(i + 1) * n_expert];
-                            route_gated_into_slice(
-                                row,
-                                k,
-                                *gating,
-                                *weights_norm,
-                                *weights_scale,
-                                rbias,
-                                &mut picked_buf[..k],
-                            );
-                            for &(e, weight) in &picked_buf[..k] {
-                                groups[e].push((i, weight));
-                            }
-                        }
-                        let used: Vec<usize> =
-                            (0..n_expert).filter(|&e| !groups[e].is_empty()).collect();
-                        let mut table = Vec::with_capacity(used.len());
-                        let mut tok = Vec::with_capacity(m * k);
-                        let mut row0 = 0u32;
-                        for &e in &used {
-                            let rows = groups[e].len() as u32;
-                            table.push([e as u32, row0, rows]);
-                            for &(i, _) in &groups[e] {
-                                tok.push(i as u32);
-                            }
-                            row0 += rows;
-                        }
-                        let total_rows = row0 as usize;
-                        // CSR hits per token for the GPU-side combine. GLM's
-                        // shared expert adds one weight-1 hit per token pointing
-                        // at the rows right after the expert rows.
-                        let mut hits: Vec<Vec<(u32, f32)>> = vec![Vec::new(); m];
-                        for (gi, &e) in used.iter().enumerate() {
-                            let r0 = table[gi][1];
-                            for (ri, &(i, weight)) in groups[e].iter().enumerate() {
-                                hits[i].push((r0 + ri as u32, weight));
-                            }
-                        }
-                        if shared.is_some() {
-                            for (i, h) in hits.iter_mut().enumerate() {
-                                h.push(((total_rows + i) as u32, 1.0));
-                            }
-                        }
-                        (table, tok, total_rows, hits)
+                        let groups = route.group(&logits, m, n_expert, shared.is_some())?;
+                        let rows = groups.tok.len();
+                        (groups, rows)
                     }
                 }
                 Ffn::Dense {
@@ -672,43 +838,36 @@ impl<'a> Model<'a> {
                     down_m = w_down;
                     ffn_w = w_gate.n_out;
                     sh_m = None;
+                    let rows = u32::try_from(m).ok()?;
                     (
-                        vec![[0u32, 0u32, m as u32]],
-                        (0..m as u32).collect::<Vec<_>>(),
+                        ExpertGroups {
+                            table: vec![[0, 0, rows]],
+                            tok: (0..rows).collect(),
+                            tok_off: (0..=rows).collect(),
+                            hit_row: (0..rows).collect(),
+                            hit_w: vec![1.; m],
+                        },
                         m,
-                        Vec::new(),
                     )
                 }
             };
-            let mut tok_off = Vec::with_capacity(m + 1);
-            let mut hit_row = Vec::with_capacity(total_rows + m);
-            let mut hit_w = Vec::with_capacity(total_rows + m);
-            tok_off.push(0u32);
-            if hits_per_token.is_empty() {
-                // Dense identity: one hit per token, no per-row Vec.
-                hit_row.extend(0..total_rows as u32);
-                hit_w.resize(total_rows, 1.0);
-                tok_off.extend(1..=total_rows as u32);
-            } else {
-                for h in &hits_per_token {
-                    for &(r, w) in h {
-                        hit_row.push(r);
-                        hit_w.push(w);
-                    }
-                    tok_off.push(hit_row.len() as u32);
-                }
-            }
             drop(router_span);
 
             let _f = profile::span(profile::Phase::Ffn);
-            // The FFN combine folds in the NEXT layer's attention norm
-            // (combine_rows_resnorm); the last layer leaves the output norm
-            // to the CPU.
+            // Combine the residual with the next layer's attention norm.
+            // When only final logits are requested, the last combine can
+            // feed the vocabulary projection in the same command buffer.
             let next_norm = self
                 .layers
                 .get(li + 1)
                 .map(|l| (l.attn_norm_raw, c.rms_eps))
                 .filter(|(raw, _)| !raw.is_empty());
+            #[cfg(target_os = "macos")]
+            let next_norm = if li + 1 == self.layers.len() && output == BatchOutput::Project {
+                Some((self.output_norm_raw, c.rms_eps))
+            } else {
+                next_norm
+            };
             QuantMat::ffn_grouped(
                 gate_m,
                 up_m,
@@ -716,14 +875,14 @@ impl<'a> Model<'a> {
                 n_expert.max(1),
                 hidden,
                 ffn_w,
-                &table,
+                &groups.table,
                 &[],
-                &tok,
+                &groups.tok,
                 total_rows,
                 Some(allpaka_backend::gpu::GroupedCombine {
-                    tok_off: &tok_off,
-                    hit_row: &hit_row,
-                    hit_w: &hit_w,
+                    tok_off: &groups.tok_off,
+                    hit_row: &groups.hit_row,
+                    hit_w: &groups.hit_w,
                     m,
                     next_norm,
                     post_norm: (!layer.post_ffn_norm_raw.is_empty())
@@ -772,5 +931,169 @@ impl<'a> Model<'a> {
             ops::rmsnorm(row, &self.output_norm, self.config.rms_eps);
         }
         self.output_head()?.matmul_activation(&xs, 0, m)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires ALLPAKA_TEST_MODEL and Metal"]
+    fn final_layer_suffix_preserves_all_cache_rows() {
+        use allpaka_backend::gpu;
+        let path = std::env::var("ALLPAKA_TEST_MODEL").unwrap();
+        let file = allpaka_gguf::GgufFile::open(std::path::Path::new(&path)).unwrap();
+        let model = Model::load(&file).unwrap();
+        assert!(gpu::is_attached());
+        let hidden = model.config.hidden as usize;
+        let dim = model.config.head_dim as usize;
+        // Cross a tile, start at an unaligned position, exercise padded
+        // and exact-fit cache storage and reuse the session after prefill.
+        for (base, count, pad) in [(0, 33, 7), (19, 67, 0), (32, 96, 8)] {
+            let end = base + count;
+            let tokens: Vec<_> = (0..end)
+                .map(|i| (733 * i as u32 + 17) % model.config.vocab.min(30000))
+                .collect();
+            let run = |mode| {
+                let mut session = model.new_session(end + pad);
+                if base != 0 {
+                    model
+                        .forward_batch_kv_only(&tokens[..base], &mut session)
+                        .unwrap();
+                }
+                let before = gpu::shared_activation_stats().outputs;
+                let output = model
+                    .batch_output(&tokens[base..], &mut session, mode)
+                    .unwrap()
+                    .residual()
+                    .unwrap();
+                assert_eq!(session.pos(), end);
+                assert!(
+                    gpu::shared_activation_stats().outputs > before,
+                    "expected fused prefill"
+                );
+                (session, output[(count - 1) * hidden..].to_vec())
+            };
+            let (mut full, expected) = run(BatchOutput::All);
+            assert!(expected.iter().all(|x| x.is_finite()));
+            let mut suffix = Vec::new();
+            for mode in [BatchOutput::Last, BatchOutput::Cache] {
+                let (short, last) = run(mode);
+                if mode == BatchOutput::Last {
+                    assert!(expected == last, "last hidden row at {base}+{count}");
+                }
+                for (l, layer) in model.layers.iter().enumerate() {
+                    if layer.mixer.attn().is_none() {
+                        continue;
+                    }
+                    for pos in 0..end {
+                        for h in 0..model.config.n_kv_heads as usize {
+                            assert!(
+                                full.kv.k_at(l, pos, h, dim) == short.kv.k_at(l, pos, h, dim)
+                                    && full.kv.v_at(l, pos, h, dim)
+                                        == short.kv.v_at(l, pos, h, dim),
+                                "layer {l}, position {pos}, KV head {h}"
+                            );
+                        }
+                    }
+                }
+                if let Some(ssm) = full.ssm.as_ref() {
+                    assert!(ssm.snapshot() == short.ssm.as_ref().unwrap().snapshot());
+                }
+                suffix.push(short);
+            }
+            if pad > 0 {
+                let logits = model.forward(11, &mut full).unwrap();
+                for mut short in suffix {
+                    assert!(model.forward(11, &mut short).unwrap() == logits);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a dense ALLPAKA_TEST_MODEL and Metal"]
+    fn final_projection_matches_residual_head_and_next_step() {
+        let path = std::env::var("ALLPAKA_TEST_MODEL").unwrap();
+        let file = allpaka_gguf::GgufFile::open(std::path::Path::new(&path)).unwrap();
+        let model = Model::load(&file).unwrap();
+        assert!(allpaka_backend::gpu::is_attached());
+        let head = model.output_head().unwrap();
+        let hidden = model.config.hidden as usize;
+        for (base, rows) in [(0, 17), (0, 32), (11, 33), (19, 67), (0, 480)] {
+            let end = base + rows;
+            let tokens: Vec<_> = (0..end)
+                .map(|i| (733 * i as u32 + 17) % model.config.vocab.min(30000))
+                .collect();
+            let run = |mode| {
+                let mut session = model.new_session(end + 1);
+                if base > 0 {
+                    model
+                        .forward_batch_kv_only(&tokens[..base], &mut session)
+                        .unwrap();
+                }
+                let output = model
+                    .batch_output(&tokens[base..], &mut session, mode)
+                    .unwrap();
+                assert_eq!(session.pos(), end);
+                (session, output)
+            };
+            let (mut reference, output) = run(BatchOutput::Last);
+            let mut residual = output.residual().unwrap();
+            let offset = (rows - 1) * hidden;
+            ops::rmsnorm(
+                &mut residual[offset..],
+                &model.output_norm,
+                model.config.rms_eps,
+            );
+            let expected = head.matmul_activation(&residual, offset, 1).unwrap();
+            let (mut projected, result) = run(BatchOutput::Project);
+            let BatchValue::Logits(actual) = result else {
+                panic!("head declined at {base}+{rows}")
+            };
+            assert_eq!(actual.len(), expected.len());
+            for (i, (&a, &b)) in actual.iter().zip(&expected).enumerate() {
+                assert!(
+                    a.is_finite() && b.is_finite() && (a - b).abs() < 1e-4,
+                    "logit {i} at {base}+{rows}: {a} vs {b}"
+                );
+            }
+            assert!(
+                model.forward(11, &mut reference).unwrap()
+                    == model.forward(11, &mut projected).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn grouped_batches_respect_working_set_headroom() {
+        let mut experts = crate::config::MoeConfig {
+            n_expert: 128,
+            n_used: 8,
+            expert_ffn: 768,
+            leading_dense: 0,
+            n_shared: 0,
+            gating: Gating::Softmax,
+            weights_norm: true,
+            weights_scale: 1.0,
+        };
+        assert_eq!(grouped_chunk(2048, &experts, None, 0), 512);
+        assert_eq!(grouped_chunk(2048, &experts, None, 1 << 30), 2048);
+        experts.n_shared = 1;
+        assert_eq!(grouped_chunk(2048, &experts, None, 1 << 30), 512);
+        assert_eq!(grouped_chunk(4096, &experts, None, 4 << 30), 2048);
+        let mut ssm = crate::config::SsmConfig {
+            d_inner: 4096,
+            d_state: 128,
+            dt_rank: 32,
+            n_group: 16,
+            d_conv: 4,
+        };
+        assert_eq!(grouped_chunk(2048, &experts, Some(&ssm), 2 << 30), 2048);
+        ssm.dt_rank = 128;
+        assert_eq!(grouped_chunk(2048, &experts, Some(&ssm), 2 << 30), 512);
     }
 }

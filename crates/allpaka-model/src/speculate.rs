@@ -147,9 +147,8 @@ impl Speculator<'_> {
         // missing committed tokens so the next round starts aligned.
         if draft_keep < committed {
             let missing = &emitted[emitted.len() - (committed - draft_keep)..];
-            let _ = self
-                .draft
-                .forward_batch_hidden(missing, self.draft_session)?;
+            self.draft
+                .forward_batch_kv_only(missing, self.draft_session)?;
         }
 
         Ok(Round {

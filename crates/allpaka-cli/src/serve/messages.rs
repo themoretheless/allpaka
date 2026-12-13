@@ -191,10 +191,17 @@ pub(crate) fn parse_tool_calls_checked(
 /// The longest prefix of `text` that is safe to stream when tool calls may
 /// follow: everything up to the first (possibly still incomplete) opening
 /// `<tool_call>` tag. A trailing partial match of the tag is held back too.
-pub(crate) fn stream_safe_len(text: &str) -> usize {
+///
+/// "emitted" is how much of "text" the stream has already sent, which is where a
+/// resumed scan may start: bytes below it went out as text, and they could only
+/// do that once the scan had ruled a tag out there. Passing it turns a re-read of
+/// the whole reply per token into a read of the bytes that arrived. The whole
+/// buffer still works with "0", which is what the checks below use.
+pub(crate) fn stream_safe_len(text: &str, emitted: usize) -> usize {
     const TAG: &str = "<tool_call>";
-    if let Some(i) = text.find(TAG) {
-        return i;
+    // Partial tags are held back, so they start at or after this UTF-8 boundary.
+    if let Some(i) = text[emitted..].find(TAG) {
+        return emitted + i;
     }
     let bytes = text.as_bytes();
     let max_tail = (TAG.len() - 1).min(bytes.len());
@@ -206,6 +213,23 @@ pub(crate) fn stream_safe_len(text: &str) -> usize {
         }
     }
     bytes.len()
+}
+
+/// The part of the parsed reply the client has not seen yet, given the raw
+/// bytes already streamed.
+///
+/// `parse_tool_calls_checked` trims the reply and drops accepted tool-call
+/// blocks, so the streamed prefix is not always a byte prefix of `content`:
+/// leading whitespace, trailing whitespace before a call, and the call block
+/// itself all disappear. Match the literal prefix first, then the prefix
+/// without its leading whitespace. When neither matches (the reply changed
+/// shape, for example a refused call that was kept), everything the client
+/// already saw is final and only the unseen tail is returned.
+pub(crate) fn unseen_content<'a>(content: &'a str, sent: &str) -> &'a str {
+    content
+        .strip_prefix(sent)
+        .or_else(|| content.strip_prefix(sent.trim_start()))
+        .unwrap_or_default()
 }
 
 /// Incrementally decode newly appended UTF-8 bytes from `raw_bytes[*decoded_bytes..]`
@@ -388,11 +412,41 @@ mod tests {
     }
 
     #[test]
+    fn regression_stream_resumes_at_utf8_boundaries() {
+        let reply = "é123456789<too!🦀答<tool_call>{}";
+        let mut emitted = 0;
+        for end in reply.char_indices().map(|(i, _)| i).chain([reply.len()]) {
+            let chunk = &reply[..end];
+            emitted = stream_safe_len(chunk, emitted);
+            assert_eq!(emitted, stream_safe_len(chunk, 0), "{chunk}");
+        }
+        assert_eq!(&reply[..emitted], "é123456789<too!🦀答");
+    }
+
+    #[test]
     fn stream_hold_back_covers_partial_opening_tags() {
-        assert_eq!(stream_safe_len("hello"), 5);
-        assert_eq!(stream_safe_len("hello <tool_call>{"), 6);
-        assert_eq!(stream_safe_len("hello <tool_c"), 6);
-        assert_eq!(stream_safe_len("<"), 0);
-        assert_eq!(stream_safe_len("a < b"), 5);
+        assert_eq!(stream_safe_len("hello", 0), 5);
+        assert_eq!(stream_safe_len("hello <tool_call>{", 6), 6);
+        assert_eq!(stream_safe_len("hello <tool_c", 6), 6);
+        assert_eq!(stream_safe_len("<", 0), 0);
+        assert_eq!(stream_safe_len("a < b", 0), 5);
+    }
+
+    #[test]
+    fn unseen_content_tolerates_trimming_around_a_streamed_prefix() {
+        // The parser trims the reply; trailing whitespace before a call must
+        // not make the final streaming delta fail.
+        assert_eq!(unseen_content("Hello", "Hello \n"), "");
+        assert_eq!(unseen_content("Hello", "  Hello"), "");
+        assert_eq!(unseen_content("Hello world", "Hello"), " world");
+        assert_eq!(unseen_content("", "already sent"), "");
+        // A call in the middle: the client saw the text before it and still
+        // has to receive the text after it.
+        assert_eq!(unseen_content("AB", "A"), "B");
+        // A refused call is kept in the content; nothing may be dropped.
+        let kept = "A<tool_call>not json</tool_call>";
+        assert_eq!(unseen_content(kept, "A"), "<tool_call>not json</tool_call>");
+        // Divergent prefixes (a reply rewritten mid-stream) send no duplicate.
+        assert_eq!(unseen_content("Hi", "Huh"), "");
     }
 }

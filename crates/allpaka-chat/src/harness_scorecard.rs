@@ -121,7 +121,10 @@ pub(crate) async fn session_api(
 ) -> ApiResult<Value> {
     let shared = get_session(&app, &id)?;
     let _ = project_for_session(&app, &shared)?;
-    let session = shared.lock().unwrap().clone();
+    let session = shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     crate::blocking(move || Ok::<_, anyhow::Error>(compute_session_scorecard(&app, &session)))
         .await
         .map(Json)
@@ -132,7 +135,12 @@ pub(crate) async fn project_api(
     State(app): State<App>,
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Value> {
-    let exists = app.projects.lock().unwrap().iter().any(|p| p.id == id);
+    let exists = app
+        .projects
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|p| p.id == id);
     if !exists {
         return Err(crate::not_found("Project not found"));
     }
@@ -142,7 +150,9 @@ pub(crate) async fn project_api(
         .unwrap()
         .values()
         .filter_map(|(shared, _)| {
-            let s = shared.lock().unwrap();
+            let s = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             (s.settings.project_id == id).then(|| s.clone())
         })
         .collect();

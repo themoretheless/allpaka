@@ -13,7 +13,10 @@ impl Turn<'_> {
         step: usize,
         failure_loop: &mut progress::FailureLoop,
     ) -> (Vec<Message>, usize) {
-        let mut s = self.s.lock().unwrap();
+        let mut s = self
+            .s
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let steers = std::mem::take(&mut s.steering);
         if !steers.is_empty() {
             failure_loop.reset();
@@ -44,7 +47,10 @@ impl Turn<'_> {
         let settings = self.settings;
         let system = &self.ctx.system;
         let step_system = if settings.mode == Mode::Goal {
-            let state = self.s.lock().unwrap();
+            let state = self
+                .s
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             format!("{system}\nCurrent goal origin: {}. Original user objective: {}.\nDurable milestone plan revision: {}. Use this exact base_revision in set_plan. Keep milestone IDs. Completed milestones must not be removed or repeated. Acceptance and evidence are reported claims, not independent proof. Current milestones: {}",serde_json::to_string(&state.goal)?,serde_json::to_string(&state.goal.as_ref().and_then(|goal|state.messages.get(goal.message_index)).map(|message|message.content.as_str()))?,state.plan_revision,serde_json::to_string(&state.plan)?)
         } else {
             system.clone()
@@ -81,7 +87,10 @@ impl Turn<'_> {
             if attempt_idx > 0 {
                 // Drop any partial text/reasoning streamed by the failed primary
                 // before the fallback route starts streaming into the same slot.
-                let mut state = self.s.lock().unwrap();
+                let mut state = self
+                    .s
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let message = &mut state.messages[index];
                 message.content.clear();
                 message.reasoning_content = None;
@@ -94,7 +103,7 @@ impl Turn<'_> {
                     .span("model", &route_settings.model, Some(self.parent_span));
             model_span.set_provider(&route_settings.provider);
             let started = std::time::Instant::now();
-            let generated = provider::generate(
+            let generated = provider::generate_turn(
                 &self.app.client,
                 route_provider,
                 route_settings,
@@ -106,7 +115,9 @@ impl Turn<'_> {
                         return;
                     }
                     {
-                        let mut state = copy.lock().unwrap();
+                        let mut state = copy
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let message = &mut state.messages[index];
                         message.content.push_str(&text);
                         if !reasoning.is_empty() {

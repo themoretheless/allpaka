@@ -19,6 +19,7 @@ out=${BENCH_OUTPUT_DIR:-$root/.airbug-bench/llama-compare-$(date +%s)}
 command -v "$llama" >/dev/null || [[ -x "$llama" ]]
 
 exec "$allpaka" airbug "$model" \
+  --check \
   --pp "$pp" \
   --tg "$tg" \
   --repeats "$repeats" \

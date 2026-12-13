@@ -96,7 +96,14 @@ impl<'a> Model<'a> {
         // rows of Wq and Wk turns one into the other without changing a single
         // q.k product, so those models are loaded in NEOX order and from here
         // on are NEOX models. `ALLPAKA_ROPE_NORM=1` keeps the file's order.
-        let to_neox = neox_order(&config);
+        // CPU dot products reduce adjacent groups of channels. Keeping
+        // the file order preserves the rounding of that reduction and
+        // avoids copying the Q/K weights on a CPU-only Mac.
+        let to_neox = if super::arm_cpu() {
+            None
+        } else {
+            neox_order(&config)
+        };
         if to_neox.is_some() {
             config.rope_style = crate::config::RopeStyle::Neox;
         }
@@ -239,6 +246,7 @@ impl<'a> Model<'a> {
         };
 
         let token_path_decline = super::decode::token_path_decline(&layers);
+        let (rope_inv_freq, cpu_rope) = rope_inv_freq_with_factors(f, &config)?;
         let model = Model {
             embd: if first == 0 {
                 Some(qmat(f, "token_embd.weight", config.vocab as usize, hidden)?)
@@ -259,7 +267,8 @@ impl<'a> Model<'a> {
             layers,
             mtp,
             output,
-            rope_inv_freq: rope_inv_freq_with_factors(f, &config)?,
+            rope_inv_freq,
+            cpu_rope,
             rope_inv_freq_swa: match &config.gemma {
                 Some(g) => ops::rope_inv_freq(config.rope_dim as usize, g.swa_rope_base),
                 None => Vec::new(),
@@ -560,7 +569,12 @@ fn qmat<'a>(f: &'a GgufFile, name: &str, n_out: usize, n_in: usize) -> Result<Qu
             t.dims
         );
     }
-    Ok(QuantMat::new(f.data(t)?, t.ggml_type, n_out, n_in)?)
+    let mat = QuantMat::new(f.data(t)?, t.ggml_type, n_out, n_in)?;
+    Ok(if super::arm_cpu() {
+        mat.for_cpu_inference()
+    } else {
+        mat
+    })
 }
 
 /// A norm weight vector, dequantised once at load.
@@ -578,14 +592,25 @@ fn norm_raw<'a>(f: &'a GgufFile, name: &str) -> &'a [u8] {
 /// scaling), as llama.cpp's `freq_factors` do: theta_i = pos * inv_freq_i / f_i.
 /// Pair index `i` is the same in NORM and NEOX order, so this holds after the
 /// loader's Wq/Wk permutation too.
-fn rope_inv_freq_with_factors(f: &GgufFile, config: &Config) -> Result<Vec<f32>> {
+fn rope_inv_freq_with_factors(
+    f: &GgufFile,
+    config: &Config,
+) -> Result<(Vec<f32>, Option<super::session::CpuRope>)> {
     let mut inv = ops::rope_inv_freq(config.rope_dim as usize, config.rope_freq_base);
+    let mut cpu = super::arm_cpu().then(|| super::session::CpuRope {
+        step: inv.get(1).copied().unwrap_or(1.),
+        scale: config.gemma.as_ref().map_or(1., |g| 1. / g.rope_scale),
+        factors: None,
+    });
     if f.tensor("rope_freqs.weight").is_some()
         && std::env::var_os("ALLPAKA_NO_ROPE_FREQS").is_none()
     {
         let factors = norm_vec(f, "rope_freqs.weight", inv.len())?;
-        for (v, factor) in inv.iter_mut().zip(factors) {
+        for (v, &factor) in inv.iter_mut().zip(&factors) {
             *v /= factor;
+        }
+        if let Some(table) = &mut cpu {
+            table.factors = Some(factors.into());
         }
     }
     // Gemma 3's global layers: linear scaling divides every frequency.
@@ -594,7 +619,7 @@ fn rope_inv_freq_with_factors(f: &GgufFile, config: &Config) -> Result<Vec<f32>>
             *v /= g.rope_scale;
         }
     }
-    Ok(inv)
+    Ok((inv, cpu))
 }
 
 fn norm_vec(f: &GgufFile, name: &str, len: usize) -> Result<Vec<f32>> {

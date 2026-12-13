@@ -148,7 +148,11 @@ pub(crate) async fn execute(
 
     match action {
         "status" => {
-            let stored = shared.lock().unwrap().forge_pr.clone();
+            let stored = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .forge_pr
+                .clone();
             let cli_args = if provider == "gitlab" {
                 vec!["mr".into(), "view".into(), "--output".into(), "json".into()]
             } else {
@@ -264,7 +268,9 @@ pub(crate) async fn execute(
             }
             let res = run_forge(&bin, &root.path, &cli_args).await?;
             if res.get("available") == Some(&json!(true)) {
-                let mut state = shared.lock().unwrap();
+                let mut state = shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(pr) = state.forge_pr.as_mut() {
                     pr.state = "merged".into();
                     pr.updated_at_ms = storage::now_ms();
@@ -351,7 +357,9 @@ pub(crate) async fn execute(
                 updated_at_ms: storage::now_ms(),
             };
             if res.get("available") == Some(&json!(true)) {
-                let mut state = shared.lock().unwrap();
+                let mut state = shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 state.forge_pr = Some(pr_state.clone());
                 crate::save(app, &state)?;
             }

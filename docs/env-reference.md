@@ -100,8 +100,23 @@ to rewrite this file. Every switch is read once per process.
 | Variable | Policy field | Meaning |
 |---|---|---|
 | `ALLPAKA_ATTN_SPLIT` | `attention_split` | split attention at n rows; unset = no split |
-| `ALLPAKA_MV_TG` | `mv_tg` | matvec threadgroup size, one of 64/128/256; default 128 |
+| `ALLPAKA_CPU_THREADS` | `cpu_threads()` | positive CPU worker limit including the caller, capped at the available parallelism |
+| `ALLPAKA_MV_TG` | `mv_tg` | matvec threadgroup size, one of 64/128/256. Dense single-token decode defaults to 64, other paths to 128 |
 | `ALLPAKA_Q8_NR0` | `q8_nr0` | Q8 matvec rows per SIMD group, one of 1/2/4; default 2 |
 | `ALLPAKA_NWARPS` | `cuda_nwarps` | force CUDA MMVQ warps to 2, 4 or 8; anything else = auto |
 | `ALLPAKA_MMQ` | `cuda_mmq` | CUDA int8 MMQ prefill: 1 (NVRTC mma), tile, nvcc; default off |
 | `ALLPAKA_MMID_RTILES` | `mmid_rtiles` | pin the Metal grouped-FFN grid to n tiles |
+
+## Decode switches read by `allpaka-model`
+
+These are read once when a `Session` takes its `DecodeOptions`, so a change
+applies to sessions created afterwards. `0`/`false` turns a switch off.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ALLPAKA_CPU_ATTN` | off | Decline the whole-token GPU path; the layer path computes attention on the CPU. |
+| `ALLPAKA_NO_TOKENBUF` | off | Decline the whole-token buffer; every layer runs `attn_block` separately. |
+| `ALLPAKA_NO_ARGMAX` | off | Do not fold argmax on the device; logits are read on the host. |
+| `ALLPAKA_GREEDY_CHAIN` | on | `0`/`false` disables the on-device greedy chain. |
+| `ALLPAKA_ROPE_NORM` | off | `1` keeps the GGUF NORM RoPE order (no Q/K permutation); CPU reference. |
+| `ALLPAKA_PHASES` | off | `allpaka verify` prints per-phase model timings. |

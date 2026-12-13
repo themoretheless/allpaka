@@ -3,24 +3,24 @@
 
 use super::*;
 
-/// One dequant+GEMM launch: `y_arena[y_off..] = X[m, n_in] @ W^T`.
-///
-/// f16 scratch layout is `[X | W | C]` so Q/K/V (same X, different n_out) can
-/// reuse the X cast. `reuse_x_f16` skips that cast when the front of the arena
-/// already holds `m * n_in` f16 activations. `x_from_pf_hs` reads X from the
-/// prefill residual-norm buffer instead of `x_arena`.
+/// Activation storage for any of the GEMM backends. Device offsets are
+/// measured in f32 elements. Resolve addresses only after sizing the arenas.
+#[derive(Clone, Copy, Debug)]
+pub enum GemmInput<'a> {
+    Upload(&'a [f32]),
+    X,
+    Prefill,
+    Y(usize),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct GemmReq<'a> {
     pub w: DevWeight,
     pub m: usize,
-    /// X is already in `x_arena`; otherwise `x_elems` is uploaded first.
-    pub x_already_in_arena: bool,
-    pub x_elems: &'a [f32],
+    pub input: GemmInput<'a>,
     pub y_off: usize,
-    pub reuse_x_f16: bool,
-    pub x_from_pf_hs: bool,
-    /// Read X from this device address (ggml MMQ path only; otherwise fails).
-    pub x_dev_override: Option<u64>,
+    /// True only for consecutive projections of the same activation rows.
+    pub reuse_x: bool,
 }
 
 /// Launch dequant+GEMM into `y_arena[y_off..]`. No synchronize / D2H.
@@ -34,22 +34,54 @@ pub fn launch_gemm_dequant(gpu: &mut CudaGpu, req: &GemmReq<'_>) -> Option<()> {
                 n_out,
             },
         m,
-        x_already_in_arena,
-        x_elems,
+        input,
         y_off,
-        reuse_x_f16,
-        x_from_pf_hs,
-        x_dev_override,
+        reuse_x,
     } = *req;
-    gpu.ensure_arenas(m * n_in * 4, (y_off + m * n_out) * 4)?;
-    if !x_already_in_arena {
+    let x_len = m.checked_mul(n_in)?;
+    let y_end = y_off.checked_add(m.checked_mul(n_out)?)?;
+    // A resize would drop live activations. The producing layer must have
+    // reserved the complete layout before its first projection.
+    if let GemmInput::Y(offset) = input {
+        let end = offset.checked_add(x_len)?;
+        if end.max(y_end) > gpu.y_arena.len() || (offset < y_end && y_off < end) {
+            return None;
+        }
+    }
+    let upload = matches!(input, GemmInput::Upload(_));
+    gpu.ensure_arenas(
+        if upload { x_len.checked_mul(4)? } else { 0 },
+        y_end.checked_mul(4)?,
+    )?;
+    if let GemmInput::Upload(x) = input {
+        if x.len() != x_len {
+            return None;
+        }
         gpu.stream
-            .memcpy_htod(x_elems, &mut gpu.x_arena.slice_mut(0..m * n_in))
+            .memcpy_htod(x, &mut gpu.x_arena.slice_mut(0..x_len))
             .ok()?;
-        // New values at the same address: the (pointer, n_in, m)-keyed Q8
-        // cache must not serve the previous upload (see run_matvec).
+        gpu.pf_rope_n = 0;
+    }
+    if upload || !reuse_x {
+        // An MMQ projection can return before the f16 cast below. Clear
+        // both caches first, or a subsequent cuBLASLt projection with the
+        // same dimensions can reuse the previous layer's activations.
+        gpu.x_f16_n = 0;
         gpu.invalidate_q8();
     }
+    let x_dev = {
+        let (buf, off) = match input {
+            GemmInput::X | GemmInput::Upload(_) => (&gpu.x_arena, 0),
+            GemmInput::Prefill => (&gpu.pf_hs, 0),
+            GemmInput::Y(off) => (&gpu.y_arena, off),
+        };
+        if off.checked_add(x_len)? > buf.len() {
+            return None;
+        }
+        let (p, guard) = DevicePtr::device_ptr(buf, &gpu.stream);
+        drop(guard);
+        p + (off * 4) as u64
+    };
 
     // llama.cpp ggml-cuda MMQ (fast on 5090 vs dequant+cuBLASLt).
     // Opt out with ALLPAKA_GGML_GEMM=0.
@@ -62,17 +94,6 @@ pub fn launch_gemm_dequant(gpu: &mut CudaGpu, req: &GemmReq<'_>) -> Option<()> {
                 let (wp, wg) = DevicePtr::device_ptr(&gpu.chunks[chunk].buf, &stream);
                 drop(wg);
                 let w_dev = wp + w_off;
-                let x_dev = if let Some(p) = x_dev_override {
-                    p
-                } else if x_from_pf_hs {
-                    let (p, g) = DevicePtr::device_ptr(&gpu.pf_hs, &stream);
-                    drop(g);
-                    p
-                } else {
-                    let (p, g) = DevicePtr::device_ptr(&gpu.x_arena, &stream);
-                    drop(g);
-                    p
-                };
                 let (ybase, yg) = DevicePtr::device_ptr(&gpu.y_arena, &stream);
                 drop(yg);
                 let y_dev = ybase + (y_off * 4) as u64;
@@ -81,9 +102,6 @@ pub fn launch_gemm_dequant(gpu: &mut CudaGpu, req: &GemmReq<'_>) -> Option<()> {
                 }
             }
         }
-    }
-    if x_dev_override.is_some() {
-        return None;
     }
 
     crate::gpu::cuda::ggml::prepare_for_cudarc();
@@ -96,19 +114,8 @@ pub fn launch_gemm_dequant(gpu: &mut CudaGpu, req: &GemmReq<'_>) -> Option<()> {
             let stream = Arc::clone(&gpu.stream);
             let use_tile = mmq == crate::runtime::CudaMmq::Tile;
             let use_nvcc = mmq == crate::runtime::CudaMmq::Nvcc;
-            if !use_tile {
-                let x_ptr = if x_from_pf_hs {
-                    let (p, g) = DevicePtr::device_ptr(&gpu.pf_hs, &stream);
-                    drop(g);
-                    p
-                } else {
-                    let (p, g) = DevicePtr::device_ptr(&gpu.x_arena, &stream);
-                    drop(g);
-                    p
-                };
-                if gpu.q8_src != x_ptr || gpu.q8_src_n != n_in || gpu.q8_src_m != m {
-                    launch_quantize_q8(gpu, x_ptr, n_in, m)?;
-                }
+            if !use_tile && (gpu.q8_src != x_dev || gpu.q8_src_n != n_in || gpu.q8_src_m != m) {
+                launch_quantize_q8(gpu, x_dev, n_in, m)?;
             }
             let fname = if use_nvcc {
                 "mm_q4_k_mmq"
@@ -148,16 +155,11 @@ pub fn launch_gemm_dequant(gpu: &mut CudaGpu, req: &GemmReq<'_>) -> Option<()> {
             let dst_p = ybase + (y_off * 4) as u64;
             let w = &gpu.chunks[chunk].buf;
             if use_tile {
-                let xv = if x_from_pf_hs {
-                    gpu.pf_hs.slice(0..m * n_in)
-                } else {
-                    gpu.x_arena.slice(0..m * n_in)
-                };
                 unsafe {
                     stream
                         .launch_builder_pdl(&f)
                         .arg(w)
-                        .arg(&xv)
+                        .arg(&x_dev)
                         .arg(&dst_p)
                         .arg(&n_in_u)
                         .arg(&n_out_u)
@@ -191,7 +193,7 @@ pub fn launch_gemm_dequant(gpu: &mut CudaGpu, req: &GemmReq<'_>) -> Option<()> {
 
     let rb = row_bytes(ty, n_in)?;
     let fmt = dq_fmt(ty)?;
-    let x_elems_n = m * n_in;
+    let x_elems_n = x_len;
     let w_elems = n_out * n_in;
     let c_elems = m * n_out;
     // Ping-pong W on a second stream. Grow the reserved X region / W pitch only
@@ -257,34 +259,23 @@ pub fn launch_gemm_dequant(gpu: &mut CudaGpu, req: &GemmReq<'_>) -> Option<()> {
         ev.record(&gpu.dq_stream).ok()?;
         gpu.w_ping = 1 - ping;
     }
-    if !(reuse_x_f16 && gpu.x_f16_n == x_elems_n) {
+    if !(reuse_x && gpu.x_f16_n == x_elems_n) {
         let f = gpu.func_owned("cast_f32_to_f16")?;
         let n = x_elems_n as u32;
         let cfg = CudaGpu::cfg_1d(n, 256);
         let mut dst = gpu.f16_arena.slice_mut(x16..x16 + x_elems_n);
-        if x_from_pf_hs {
-            let src = gpu.pf_hs.slice(0..x_elems_n);
-            unsafe {
-                gpu.stream
-                    .launch_builder_pdl(&f)
-                    .arg(&mut dst)
-                    .arg(&src)
-                    .arg(&n)
-                    .launch_pdl(cfg)
-            }
-            .ok()?;
-        } else {
-            let src = gpu.x_arena.slice(0..x_elems_n);
-            unsafe {
-                gpu.stream
-                    .launch_builder_pdl(&f)
-                    .arg(&mut dst)
-                    .arg(&src)
-                    .arg(&n)
-                    .launch_pdl(cfg)
-            }
-            .ok()?;
+        // SAFETY: x_dev spans x_elems_n checked f32 values and belongs
+        // to a different allocation from the f16 destination. Neither
+        // activation arena can move between address resolution and launch.
+        unsafe {
+            gpu.stream
+                .launch_builder_pdl(&f)
+                .arg(&mut dst)
+                .arg(&x_dev)
+                .arg(&n)
+                .launch_pdl(cfg)
         }
+        .ok()?;
         gpu.x_f16_n = x_elems_n;
     }
     {
@@ -386,12 +377,9 @@ pub fn gemm_dequant(
         &GemmReq {
             w,
             m,
-            x_already_in_arena: false,
-            x_elems,
+            input: GemmInput::Upload(x_elems),
             y_off: 0,
-            reuse_x_f16: false,
-            x_from_pf_hs: false,
-            x_dev_override: None,
+            reuse_x: false,
         },
     )?;
     let encode_ns = t0.elapsed().as_nanos() as u64;

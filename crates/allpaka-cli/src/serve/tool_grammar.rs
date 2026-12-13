@@ -480,6 +480,60 @@ impl<'a> Call<'a> {
     }
 }
 
+/// Scratch copy of the open call, kept between probes so judging a candidate
+/// allocates nothing per candidate.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Probe<'a> {
+    call: Option<Call<'a>>,
+}
+
+/// Vocabulary scan workspace, reused across decode steps so ranking one token
+/// allocates nothing beyond the survivor list it grows.
+#[derive(Debug, Default)]
+pub(crate) struct Scan<'a> {
+    probe: Probe<'a>,
+    survivors: Vec<u32>,
+}
+
+/// Is `a` the token a step takes between two candidates: higher logit, ties to
+/// the lower id. The same total order `pick_ranked` sorts by.
+#[inline]
+fn better(a: (u32, f32), b: (u32, f32)) -> bool {
+    match a.1.total_cmp(&b.1) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Equal => a.0 < b.0,
+        std::cmp::Ordering::Less => false,
+    }
+}
+
+/// Keep the strongest few candidates from one streaming pass. `top[..*len]`
+/// stays ascending, so its head is the weakest entry and its tail the best, and a
+/// full window trades its head for any newcomer that beats it. The vocabulary is
+/// walked in id order, so nearly every newcomer loses at the head compare: one
+/// compare per id, no allocation, and no ranking of the tokens nobody samples.
+pub(crate) fn keep_top(top: &mut [(u32, f32)], len: &mut usize, token: u32, value: f32) {
+    let cap = top.len();
+    if *len < cap {
+        let mut at = *len;
+        *len += 1;
+        while at > 0 && better(top[at - 1], (token, value)) {
+            top[at] = top[at - 1];
+            at -= 1;
+        }
+        top[at] = (token, value);
+        return;
+    }
+    if !better((token, value), top[0]) {
+        return;
+    }
+    let mut at = 0usize;
+    while at + 1 < cap && better((token, value), top[at + 1]) {
+        top[at] = top[at + 1];
+        at += 1;
+    }
+    top[at] = (token, value);
+}
+
 /// Follows the reply as it is generated and says which continuations a tool
 /// call allows.
 #[derive(Debug, Clone)]
@@ -545,6 +599,12 @@ impl<'a> ToolGrammar<'a> {
 
     /// Whether these bytes may come next.
     pub(crate) fn allows(&self, bytes: &[u8]) -> bool {
+        self.allows_in(bytes, &mut Probe::default())
+    }
+
+    /// [`Self::allows`] over a scratch call the caller keeps, which is what a
+    /// candidate scan needs: the copy is refreshed, not reallocated.
+    fn allows_in(&self, bytes: &[u8], probe: &mut Probe<'a>) -> bool {
         if self.lost {
             return true;
         }
@@ -558,7 +618,8 @@ impl<'a> ToolGrammar<'a> {
         if bytes.is_empty() {
             return false;
         }
-        let mut probe = call.clone();
+        let probe = probe.call.get_or_insert_with(|| call.clone());
+        probe.clone_from(call);
         for &byte in bytes {
             if probe.done() {
                 // The call closed inside this token; what follows it is free
@@ -570,6 +631,183 @@ impl<'a> ToolGrammar<'a> {
             }
         }
         true
+    }
+
+    /// Candidates the single-pass scan keeps for a frame with no definite next
+    /// byte: the same budget `Sampler::TOP_K` ranks for nucleus, so a
+    /// constrained step answers from the pass in every state a real call
+    /// reaches, and the ranked fallback stays for the pathological ones.
+    const TOP_PROBES: usize = 256;
+
+    /// How many calls the committed text has already closed.
+    #[cfg(test)]
+    pub(crate) fn finished_calls(&self) -> usize {
+        self.finished
+    }
+
+    /// Byte that must follow the committed prefix, or `None` when several or none
+    /// may. A narrow frame has exactly one continuation, which settles the
+    /// leading byte of every candidate without touching the vocabulary; anything
+    /// wider falls back to probing all 256 bytes.
+    fn next_byte(&self) -> Option<u8> {
+        match self.call.as_ref()?.stack.last()? {
+            Frame::Fixed(text) => Some(text[0]),
+            // One candidate left is one next byte: the letter that finishes it,
+            // or the quote that closes it once it is whole. A tool name is
+            // closed by the fixed text after it, which starts with that quote.
+            Frame::Exact {
+                candidates,
+                written,
+                ..
+            } => match candidates.as_slice() {
+                [only] => Some(match written.len() {
+                    done if done == only.len() => b'"',
+                    partial => only.as_bytes()[partial],
+                }),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Fills `out` with the bytes that can begin a legal continuation, found by
+    /// stepping one byte from the open call. A piece starting with anything else
+    /// fails on its first byte, so the scan never has to look at it.
+    fn allowed_bytes(&self, out: &mut [bool; 256], probe: &mut Probe<'a>) {
+        out.fill(true);
+        if self.call.is_some() && !self.lost {
+            for (byte, slot) in out.iter_mut().enumerate() {
+                *slot = self.allows_in(&[byte as u8], probe);
+            }
+        }
+    }
+
+    /// The highest-logit token whose bytes may continue the call, or `None`
+    /// when the vocabulary has nothing to offer.
+    ///
+    /// Equivalent to ranking every token by logit and taking the first that
+    /// fits, at two costs instead of one. A frame with a definite next byte
+    /// ranks only that byte's bucket. A free-text frame - most of an argument
+    /// string - accepts nearly every piece, so ranking it in full would sort
+    /// 152k ids per token, serial with the forward pass; there one streaming pass
+    /// collects the strongest `TOP_PROBES` candidates, and the total order runs
+    /// only in the rare case where none of them fits. `first_bytes[t]` is the
+    /// leading byte of token `t`, `prefix` its bucket, and `pieces[t]` its whole
+    /// spelling, read only for the tokens that pass the filter.
+    pub(crate) fn best_fitting(
+        &self,
+        logits: &[f32],
+        prefix: &allpaka_model::tokenizer::PrefixIndex,
+        first_bytes: &[u8],
+        pieces: &[Box<[u8]>],
+        stops: &[u32],
+        scan: &mut Scan<'a>,
+    ) -> Option<u32> {
+        let may_stop = self.may_stop();
+        let mut survivors = std::mem::take(&mut scan.survivors);
+        survivors.clear();
+        let mut allowed = [true; 256];
+        match self.next_byte() {
+            // One byte must follow: its bucket is the whole candidate set.
+            Some(key) => {
+                // Bucket ids are ascending. A tokenizer can have more pieces
+                // than the model has output rows.
+                let bucket = prefix.bucket(key);
+                let end = bucket.partition_point(|&id| (id as usize) < logits.len());
+                survivors.extend_from_slice(&bucket[..end]);
+                if may_stop {
+                    survivors.extend(
+                        stops
+                            .iter()
+                            .copied()
+                            .filter(|&s| (s as usize) < logits.len()),
+                    );
+                }
+            }
+            // Several bytes may follow. The pass over the vocabulary is needed
+            // either way, so keep the strongest few candidates out of it and
+            // probe them before paying for any ranking.
+            None => {
+                self.allowed_bytes(&mut allowed, &mut scan.probe);
+                let mut top = [(0u32, f32::NEG_INFINITY); Self::TOP_PROBES];
+                let mut len = 0usize;
+                if may_stop {
+                    for &stop in stops {
+                        if let Some(&value) = logits.get(stop as usize) {
+                            keep_top(&mut top, &mut len, stop, value);
+                        }
+                    }
+                }
+                for (token, &value) in logits.iter().enumerate() {
+                    if !first_bytes
+                        .get(token)
+                        .is_some_and(|&byte| allowed[byte as usize])
+                    {
+                        continue;
+                    }
+                    if len == Self::TOP_PROBES && !better((token as u32, value), top[0]) {
+                        continue;
+                    }
+                    keep_top(&mut top, &mut len, token as u32, value);
+                }
+                // Strongest first: the first one the call accepts is the token a
+                // full ranking would have taken.
+                for &(token, _) in top[..len].iter().rev() {
+                    let fits = if stops.contains(&token) {
+                        may_stop
+                    } else {
+                        pieces
+                            .get(token as usize)
+                            .is_some_and(|bytes| self.allows_in(bytes, &mut scan.probe))
+                    };
+                    if fits {
+                        scan.survivors = survivors;
+                        return Some(token);
+                    }
+                }
+                survivors.extend(
+                    (0..logits.len())
+                        .filter(|&t| first_bytes.get(t).is_some_and(|&b| allowed[b as usize]))
+                        .map(|t| t as u32),
+                );
+                survivors.extend(
+                    stops
+                        .iter()
+                        .copied()
+                        .filter(|&s| may_stop && (s as usize) < logits.len()),
+                );
+            }
+        }
+        let found = self.pick_ranked(&mut survivors, logits, pieces, stops, may_stop, scan);
+        scan.survivors = survivors;
+        found
+    }
+
+    /// Total order over `survivors`, strongest first, and the first piece the
+    /// call accepts. Ties break by ascending id so the answer does not depend on
+    /// the sort being unstable.
+    fn pick_ranked(
+        &self,
+        survivors: &mut [u32],
+        logits: &[f32],
+        pieces: &[Box<[u8]>],
+        stops: &[u32],
+        may_stop: bool,
+        scan: &mut Scan<'a>,
+    ) -> Option<u32> {
+        survivors.sort_unstable_by(|a, b| {
+            logits[*b as usize]
+                .total_cmp(&logits[*a as usize])
+                .then_with(|| a.cmp(b))
+        });
+        survivors.iter().copied().find(|&token| {
+            if stops.contains(&token) {
+                return may_stop;
+            }
+            pieces
+                .get(token as usize)
+                .is_some_and(|bytes| self.allows_in(bytes, &mut scan.probe))
+        })
     }
 
     /// Record bytes the model has committed to.
@@ -815,6 +1053,110 @@ mod tests {
         }
     }
 
+    #[test]
+    fn regression_required_call_only_ranks_tokens_with_logits() {
+        let t = tools();
+        let grammar = ToolGrammar::new(&t, ToolChoice::Required);
+        let pieces: Vec<Box<[u8]>> = vec![b"<".as_slice().into(), b"<t".as_slice().into()];
+        let first = *b"<<";
+        let prefix = allpaka_model::tokenizer::PrefixIndex::from_first_bytes(&first);
+        let mut scan = Scan::default();
+        let mut pick =
+            |logits: &[f32]| grammar.best_fitting(logits, &prefix, &first, &pieces, &[], &mut scan);
+        assert_eq!(pick(&[1.0]), Some(0));
+        assert_eq!(pick(&[]), None);
+        assert_eq!(pick(&[1.0, 2.0]), Some(1));
+    }
+
+    /// A vocabulary where a byte's tokens are scattered rather than contiguous:
+    /// the shape a byte-level BPE table has and the one the scan must survive.
+    /// Both arms - the bucket of a definite next byte and the single-pass window
+    /// of a free-text frame - have to agree with ranking the whole vocabulary,
+    /// which is what `run_inference` assumes when it replaces a sampled token.
+    #[test]
+    fn best_fitting_matches_a_full_ranking_of_the_vocabulary() {
+        let t = tools();
+        let nl = char::from(10);
+        let q = char::from(34);
+        // Four states a step actually meets. The pieces are cut out of these
+        // very strings below, so each of them is a real candidate token.
+        let head = format!("{nl}");
+        let tails = [
+            // A tool name still being written: one letter is due next.
+            format!("{head}{{{q}name{q}: {q}sea"),
+            // The name is whole, the arguments key is being written.
+            format!("{head}{{{q}name{q}: {q}search{q}, {q}argum"),
+            // Inside a string value: no byte is due, the vocabulary is open.
+            format!("{head}{{{q}name{q}: {q}search{q}, {q}arguments{q}: {{{q}query{q}: {q}rus"),
+            // A string with one letter, where the closing quote is a candidate.
+            format!("{head}{{{q}name{q}: {q}search{q}, {q}arguments{q}: {{{q}query{q}: {q}x"),
+        ];
+        let mut pieces: Vec<Box<[u8]>> = (0u32..256)
+            .map(|b| vec![b as u8].into_boxed_slice())
+            .collect();
+        // Two-byte spellings from id 256 on, leading byte cycling so that no
+        // bucket is a run of consecutive ids.
+        for i in 0..640u32 {
+            pieces.push(vec![b'a' + (i % 26) as u8, b'0' + (i % 10) as u8].into());
+        }
+        // And the pieces the tails are made of, cut at uneven lengths so a token
+        // straddles quotes, braces and letters the way a real merge table does.
+        for tail in &tails {
+            let bytes = tail.as_bytes();
+            let mut at = 0;
+            while at < bytes.len() {
+                let take = 2 + (at % 3);
+                pieces.push(bytes[at..(at + take).min(bytes.len())].into());
+                at += take;
+            }
+        }
+        let first: Vec<u8> = pieces.iter().map(|piece| piece[0]).collect();
+        let prefix = allpaka_model::tokenizer::PrefixIndex::from_first_bytes(&first);
+        let vocab = pieces.len();
+        // A ranking with no ties, shuffled relative to id order.
+        let logits: Vec<f32> = (0..vocab)
+            .map(|token| 100.0 - ((token * 7_919) % vocab) as f32 * 0.01)
+            .collect();
+        let mut ranked: Vec<u32> = (0..vocab as u32).collect();
+        ranked.sort_unstable_by(|a, b| {
+            logits[*b as usize]
+                .total_cmp(&logits[*a as usize])
+                .then_with(|| a.cmp(b))
+        });
+
+        for tail in tails {
+            let mut grammar = ToolGrammar::new(&t, ToolChoice::Required);
+            grammar.feed(OPEN);
+            grammar.feed(tail.as_bytes());
+            if !grammar.constraining() {
+                let mut probe = ToolGrammar::new(&t, ToolChoice::Required);
+                probe.feed(OPEN);
+                let mut bad = None;
+                for (i, byte) in tail.bytes().enumerate() {
+                    probe.feed(&[byte]);
+                    if !probe.constraining() || probe.finished_calls() > 0 {
+                        bad = Some((
+                            i,
+                            char::from(byte),
+                            probe.must_stop(),
+                            probe.may_stop(),
+                            probe.finished_calls(),
+                        ));
+                        break;
+                    }
+                }
+                panic!("{tail}: call not open at {bad:?}");
+            }
+            let want = ranked
+                .iter()
+                .copied()
+                .find(|&token| grammar.allows(&pieces[token as usize]));
+            assert!(want.is_some(), "{tail}: nothing in the vocabulary fits");
+            let mut scan = Scan::default();
+            let got = grammar.best_fitting(&logits, &prefix, &first, &pieces, &[], &mut scan);
+            assert_eq!(want, got, "selection drifted after {tail}");
+        }
+    }
     #[test]
     fn tokens_are_judged_whole_and_runaway_output_is_cut() {
         let t = tools();

@@ -444,7 +444,9 @@ pub(crate) async fn session_verify_api(
     let shared = get_session(&app, &id)?;
     let (sid, settings, project) = project_for_session(&app, &shared)?;
     let (status, working_dir) = {
-        let s = shared.lock().unwrap();
+        let s = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         (s.status, s.working_dir.clone())
     };
     if status == crate::SessionStatus::Running {
@@ -469,7 +471,10 @@ pub(crate) async fn session_verify_api(
     .await
     .map_err(bad_request)?;
 
-    shared.lock().unwrap().last_verification = Some(report.clone());
+    shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .last_verification = Some(report.clone());
     persist(&app, &shared);
     Ok(Json(report))
 }

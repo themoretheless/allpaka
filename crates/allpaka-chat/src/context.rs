@@ -113,6 +113,63 @@ pub fn validate_images(images: &[Image], provider: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What image validation costs, and why it is the next card: the step loop
+    /// validates every attachment of the whole history on every step, so the
+    /// price is bytes-per-image x images x steps. Rewriting the byte check moved this
+    /// between 7% and 23% across runs, which is the spread of the machine, so the
+    /// change was reverted: the work is not the problem, repeating it is. Skipping repeats is not safe yet: an
+    /// attachment can be put onto a message that already sits in history
+    /// (`runtime/actor.rs:174`), so any cache of "validated" needs an
+    /// invalidation signal that survives that assignment.
+    ///
+    /// ```sh
+    /// cargo test -p allpaka-chat --lib --locked --release context -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "CPU A/B for per-step image validation"]
+    fn image_validation_stage() {
+        let images: Vec<Image> = (0..12)
+            .map(|i| Image {
+                name: format!("screenshot-{i}.png"),
+                mime: "image/png".into(),
+                data: base64ish(480_000, i),
+            })
+            .collect();
+        let mut best = f64::MAX;
+        for _ in 0..7 {
+            let t = std::time::Instant::now();
+            for _ in 0..20 {
+                for image in &images {
+                    validate_images(std::slice::from_ref(image), "openai").unwrap();
+                }
+            }
+            best = best.min(t.elapsed().as_secs_f64());
+        }
+        println!(
+            "12 images x 480 KB, 20 steps: {:.1} ms per step-set, {:.1} us per image",
+            best * 1e3,
+            best * 1e6 / (12 * 20) as f64
+        );
+    }
+
+    /// Base64-shaped payload: the alphabet the check accepts, with the same byte
+    /// distribution a real encoded image has.
+    fn base64ish(len: usize, salt: usize) -> String {
+        const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(len);
+        let mut x = 0x2545_f491_4f6c_dd1dusize ^ salt;
+        let mut buf: Vec<u8> = Vec::with_capacity(len);
+        for _ in 0..len {
+            x ^= x >> 33;
+            x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+            x ^= x >> 33;
+            let at = (x >> 11) % ALPHA.len();
+            buf.push(ALPHA[at]);
+        }
+        out.push_str(std::str::from_utf8(&buf).unwrap());
+        out
+    }
     #[test]
     fn root_permissions_are_independent() {
         let p = Project {

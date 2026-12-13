@@ -1,0 +1,14 @@
+#[use('./Palette.ui')]
+component Progress {
+    height: 6;
+    filled: 1;
+    text: '';
+    Rectangle {
+        radius: 3;
+        background: (state.light ? tokens.light.rule : tokens.dark.rule);
+        Frame {
+            columns: [props.filled, *];
+            Rectangle { cell: 1 1; radius: 3; background: (state.light ? tokens.light.accent : tokens.dark.accent); }
+        }
+    }
+}

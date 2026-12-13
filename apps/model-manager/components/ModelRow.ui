@@ -1,0 +1,40 @@
+#[use('./Palette.ui')]
+component ModelRow {
+    height: 64;
+    text: '';
+    title: '';
+    detail: '';
+    size: '';
+    selected: false;
+    Rectangle {
+        radius: 8;
+        background: Brush {
+            color: props.selected ? (state.light ? tokens.light.selected : tokens.dark.selected) : (state.light ? tokens.light.surface : tokens.dark.surface);
+            hover: props.selected ? (state.light ? tokens.light.selectHover : tokens.dark.selectHover) : (state.light ? tokens.light.hover : tokens.dark.hover);
+            pressed: (state.light ? tokens.light.pressed : tokens.dark.pressed);
+            transition: 100ms;
+        };
+        Border {
+            width: 1;
+            background: Brush { color: props.selected ? (state.light ? tokens.light.accent : tokens.dark.accent) : (state.light ? tokens.light.surface : tokens.dark.surface); focus: (state.light ? tokens.light.focus : tokens.dark.focus); };
+        }
+        Frame {
+            columns: [*, 92];
+            rows: [24, 20];
+            padding: 10 12;
+            Frame {
+                cell: 1 1; columns: [auto, *];
+                Text { cell: 1 1; text: props.title; fontSize: 16; color: (state.light ? tokens.light.text : tokens.dark.text); }
+            }
+            Frame {
+                cell: 2 1; columns: [auto, *];
+                Text { cell: 1 1; text: props.detail; fontSize: 13; color: (state.light ? tokens.light.muted : tokens.dark.muted); }
+            }
+            Frame {
+                cell: 1 2; columns: [*, auto];
+                Text { cell: 1 2; text: props.size; fontSize: 14; color: props.selected ? (state.light ? tokens.light.accentText : tokens.dark.accentText) : (state.light ? tokens.light.text : tokens.dark.text); }
+            }
+        }
+        PointerArea { clicked -> events.clicked(); }
+    }
+}

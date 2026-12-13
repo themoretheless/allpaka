@@ -16,6 +16,25 @@ pub struct SharedRegion {
 }
 
 impl SharedRegion {
+    /// GDN stores each layer at the same offsets in the live state and
+    /// every armed rollback row. The shaders index these floats with uint.
+    pub(super) fn fits_gdn_rows(
+        &self,
+        end: usize,
+        rows: usize,
+        slots: Option<(&Self, usize)>,
+    ) -> bool {
+        if end > self.len / size_of::<f32>() || end > u32::MAX as usize {
+            return false;
+        }
+        slots.is_none_or(|(buffer, stride)| {
+            end <= stride
+                && stride
+                    .checked_mul(rows)
+                    .is_some_and(|n| n <= buffer.len / size_of::<f32>() && n <= u32::MAX as usize)
+        })
+    }
+
     /// No prefill graphs on this backend.
     #[inline]
     pub fn graph_id(&self) -> u64 {

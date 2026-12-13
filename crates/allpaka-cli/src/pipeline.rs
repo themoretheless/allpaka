@@ -121,6 +121,11 @@ pub fn serve_chat(
     let policy =
         serve::access::Policy::new(&bind.to_string(), std::env::var("ALLPAKA_API_KEY").ok());
     println!("Distributed model {model_id} API at http://{bind}/v1");
+    // One idle stage connection set is kept between HTTP requests: a request
+    // reopens the stage sessions on those sockets instead of paying a TCP
+    // handshake and a key check per stage. A failed reset drops the set and the
+    // next request connects afresh.
+    let mut spare: Option<Pipeline> = None;
     for stream in listener.incoming() {
         let mut stream = match stream {
             Ok(stream) => stream,
@@ -179,7 +184,18 @@ pub fn serve_chat(
             {
                 bail!("request exceeds distributed context");
             }
-            let mut pipeline = Pipeline::connect(addresses, &key, context)?;
+            let mut pipeline = match spare.take() {
+                Some(mut pipeline) => match pipeline.reset(context) {
+                    Ok(()) => pipeline,
+                    Err(_) => {
+                        // A stage serves one connection at a time, so the stale
+                        // sockets must be closed before the replacement opens.
+                        drop(pipeline);
+                        Pipeline::connect(addresses, &key, context)?
+                    }
+                },
+                None => Pipeline::connect(addresses, &key, context)?,
+            };
             if pipeline.info().model_id != model_id
                 || pipeline.info().fingerprint != fingerprint
                 || pipeline.info().vocab as usize != tokenizer.vocab_size()
@@ -225,7 +241,7 @@ pub fn serve_chat(
                         think_prefix.len(),
                     );
                     let complete = if tool_schemas.is_some() {
-                        &complete_buf[..serve::stream_safe_len(&complete_buf)]
+                        &complete_buf[..serve::stream_safe_len(&complete_buf, emitted_len)]
                     } else {
                         complete_buf.as_str()
                     };
@@ -253,9 +269,11 @@ pub fn serve_chat(
             }
             let usage = json!({"prompt_tokens":prompt.len(),"completion_tokens":generated.len(),"total_tokens":prompt.len()+generated.len()});
             if streaming {
-                let remaining = content
-                    .strip_prefix(&complete_buf[..emitted_len])
-                    .context("streamed content changed during decoding")?;
+                // The parser trims the reply and removes accepted call blocks,
+                // so the streamed prefix is not always a byte prefix of the
+                // final content. Send whatever the client has not seen instead
+                // of failing a response that already started.
+                let remaining = serve::unseen_content(&content, &complete_buf[..emitted_len]);
                 let mut delta = json!({"role":"assistant","content":remaining});
                 if !calls.is_empty() {
                     delta["tool_calls"] = json!(calls
@@ -283,7 +301,6 @@ pub fn serve_chat(
                     &json!({"id":"allpaka-pipeline","object":"chat.completion.chunk","model":model_id,"choices":[{"index":0,"delta":{},"finish_reason":finish}],"usage":usage}),
                 )?;
                 stream.write_all(b"data: [DONE]\n\n")?;
-                Ok(())
             } else {
                 let mut message = json!({"role":"assistant","content":content});
                 if !calls.is_empty() {
@@ -297,8 +314,12 @@ pub fn serve_chat(
                     &mut stream,
                     200,
                     &json!({"id":"allpaka-pipeline","object":"chat.completion","model":model_id,"choices":[choice],"usage":usage}),
-                )
+                )?;
             }
+            // Keep the stage connections for the next request only after the
+            // whole exchange succeeded; a partial stream drops them.
+            spare = Some(pipeline);
+            Ok(())
         })();
         if let Err(error) = result {
             if stream_started {

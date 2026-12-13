@@ -6,6 +6,8 @@
 //! same route, same response shape.
 
 pub(crate) mod access;
+#[cfg(test)]
+mod constrain_bench;
 mod handlers;
 pub(crate) mod http;
 mod inference;
@@ -17,6 +19,8 @@ mod messages;
 mod predict;
 mod preemptible;
 mod rag_tools;
+#[cfg(test)]
+mod request_bench;
 mod request_control;
 mod resources;
 #[cfg(test)]
@@ -33,7 +37,8 @@ pub(crate) use http::{
     respond, respond_html, respond_with_headers, write_sse_event, write_sse_headers,
 };
 pub(crate) use messages::{
-    append_valid_utf8, image_part_count, parse_tool_calls_checked, render_messages, stream_safe_len,
+    append_valid_utf8, image_part_count, parse_tool_calls_checked, render_messages,
+    stream_safe_len, unseen_content,
 };
 pub(crate) use predict::{
     extract_prediction_text, parse_prompt_lookup_k, predict_followup_prompts,
@@ -51,7 +56,7 @@ use rag_tools::{rag_default_tool_schemas, run_rag_tool, RagTools};
 use request_control::{Interrupted, Registry as RequestRegistry, RequestControl};
 use router::*;
 use routes::{Matched, Route};
-use tool_grammar::{ToolChoice, ToolGrammar};
+use tool_grammar::{Scan, ToolChoice, ToolGrammar};
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -170,6 +175,7 @@ pub fn run(model_paths: &[std::path::PathBuf], bind: &str, limits: ServingLimits
     let mut default_model = String::new();
     for (path, bytes) in model_paths.iter().zip(planned_bytes) {
         let started = std::time::Instant::now();
+        let file_key = allpaka_gguf::local_file_key(path).ok();
         let (name, service) =
             crate::airbug::span("load_model", || load_model_service(path, &memory))?;
         let load_secs = started.elapsed().as_secs_f64();
@@ -186,6 +192,9 @@ pub fn run(model_paths: &[std::path::PathBuf], bind: &str, limits: ServingLimits
         runtime
             .install_model(name.clone(), Mutex::new(service), bytes)
             .map_err(|error| anyhow::anyhow!("installing model {name}: {error:?}"))?;
+        if let Some(key) = file_key {
+            runtime.set_file_key(&name, key);
+        }
     }
     let listener = TcpListener::bind(bind).with_context(|| format!("binding {bind}"))?;
     access::install(access::Policy::new(
@@ -347,6 +356,54 @@ fn enqueue_or_reject(
     }
 }
 
+/// Exercise the load, tokenizer, prefill and decode paths without binding a
+/// socket or replacing an existing server. The GUI runs this in a short-lived
+/// process so that even a failed probe releases its model and GPU allocations.
+pub(crate) fn probe_model(path: &Path) -> Result<()> {
+    let key = allpaka_gguf::local_file_key(path)?;
+    let file = allpaka_gguf::GgufFile::open(path)?;
+    let model = Model::load(&file).context("loading model")?;
+    let tokenizer = Tokenizer::from_gguf(&file)?;
+    tokenizer.self_check()?;
+    let template = Template::detect(&tokenizer)?;
+    let prompt = template.prompt(&tokenizer, &[("user".into(), "Hello world".into())])?;
+    anyhow::ensure!(
+        !prompt.is_empty()
+            && prompt.len() <= 128
+            && prompt.iter().all(|&id| id < model.config.vocab),
+        "invalid probe tokens"
+    );
+    let mut session = model.new_session(prompt.len() + 2);
+    let check = |logits: &[f32]| -> Result<u32> {
+        anyhow::ensure!(
+            logits.len() == model.config.vocab as usize && logits.iter().all(|n| n.is_finite()),
+            "invalid inference logits"
+        );
+        let (token, _) = logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .context("empty vocabulary")?;
+        anyhow::ensure!(
+            token < tokenizer.vocab_size(),
+            "predicted token outside vocabulary"
+        );
+        Ok(token as u32)
+    };
+    let first = check(&model.forward_prompt(&prompt, &mut session)?)?;
+    let second = check(&model.forward(first, &mut session)?)?;
+    anyhow::ensure!(
+        key == allpaka_gguf::local_file_key(path)?,
+        "model changed during probe"
+    );
+    println!(
+        "{}",
+        json!({"file_key":key, "ok":true,"architecture":model.config.architecture.to_string(),
+        "template":template.name(),"prefill_tokens":prompt.len(),"decoded_tokens":[first,second]})
+    );
+    Ok(())
+}
+
 fn load_model_service(
     model_path: &Path,
     memory: &memory::Budget,
@@ -365,11 +422,7 @@ fn load_model_service(
     let force_think = file
         .meta_str("tokenizer.chat_template")
         .is_some_and(|value| value.contains("<think>"));
-    let template_name = match Template::detect(&tokenizer)? {
-        Template::ChatMl { .. } => "chatml",
-        Template::Llama3 { .. } => "llama3",
-        Template::Glm { .. } => "glm",
-    };
+    let template_name = Template::detect(&tokenizer)?.name();
     let name = model_path
         .file_stem()
         .map(|value| value.to_string_lossy().into_owned())

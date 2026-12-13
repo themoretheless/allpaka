@@ -114,7 +114,13 @@ impl Store {
         Ok(Self {
             root: Arc::new(root),
             writes: Default::default(),
-            verified: Default::default(),
+            // Room for the whole note catalog. A recall reads the store top to
+            // bottom, and at the default capacity the shared verified cache emptied
+            // itself before it could ever serve a hit, so every call re-parsed and
+            // re-digested every note. Integrity is unchanged: the cache still
+            // compares the file's bytes. The bound is deliberate, because a cached
+            // entry holds both the bytes and the value.
+            verified: Arc::new(crate::storage::VerifiedStore::with_capacity(256)),
         })
     }
     fn directory(&self, id: &str) -> Result<PathBuf> {
@@ -157,7 +163,10 @@ impl Store {
         )
     }
     fn save(&self, input: SaveMemory) -> Result<Snapshot> {
-        let _writer = self.writes.lock().unwrap();
+        let _writer = self
+            .writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let id = input.id.unwrap_or_else(new_id);
         let latest = self.latest(&id)?;
         if latest != input.base_version {
@@ -287,7 +296,10 @@ impl Store {
         project: &str,
         sources: &[ConsolidationSource],
     ) -> Result<Value> {
-        let _writer = self.writes.lock().unwrap();
+        let _writer = self
+            .writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !valid_id(project) || !(2..=20).contains(&sources.len()) {
             bail!("Invalid consolidation input scope or source count");
         }
@@ -317,7 +329,10 @@ impl Store {
         )
     }
     fn source_status(&self, id: &str, version: u64) -> Result<Value> {
-        let _writer = self.writes.lock().unwrap();
+        let _writer = self
+            .writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let note = self.load(id, Some(version))?;
         let mut sources = Vec::new();
         if let Some(pins) = &note.consolidation_sources {
@@ -337,7 +352,10 @@ impl Store {
             json!({"kind":"memory_consolidation_source_status","id":note.id,"version":note.version,"sha256":note.sha256,"project_id":note.project_id,"sources":sources,"semantics":"revision_status","provider_calls":0,"notes_modified":false}),
         )
     }
-    fn list_snapshots(&self, project: &str) -> Result<Vec<Snapshot>> {
+    /// Every note's latest version, one directory listing and one verified read per
+    /// note. The project of a note is only known from the loaded snapshot, so
+    /// filtering happens after this.
+    fn all_snapshots(&self) -> Result<Vec<Snapshot>> {
         let mut rows = Vec::new();
         let names = crate::storage::catalog_names(
             self.root.as_ref(),
@@ -350,11 +368,17 @@ impl Store {
             if latest == 0 {
                 continue;
             }
-            let snapshot = self.load(&id, Some(latest))?;
-            if snapshot.project_id == project {
-                rows.push(snapshot);
-            }
+            rows.push(self.load(&id, Some(latest))?);
         }
+        Ok(rows)
+    }
+
+    fn list_snapshots(&self, project: &str) -> Result<Vec<Snapshot>> {
+        let mut rows: Vec<Snapshot> = self
+            .all_snapshots()?
+            .into_iter()
+            .filter(|snapshot| snapshot.project_id == project)
+            .collect();
         rows.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(rows)
     }
@@ -467,7 +491,13 @@ pub(crate) fn project_exists(app: &crate::App, id: &str) -> Result<()> {
     if id == "global" {
         return Ok(());
     }
-    if !app.projects.lock().unwrap().iter().any(|p| p.id == id) {
+    if !app
+        .projects
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|p| p.id == id)
+    {
         bail!("Project not found");
     }
     Ok(())
@@ -571,19 +601,22 @@ impl Store {
             .unwrap_or_default()
             .as_millis() as u64;
         let mut matches = Vec::new();
-        for (index, scope) in [project, "global"].into_iter().enumerate() {
-            if index == 1 && project == "global" {
+        // One pass over the store. It used to list once per scope, and each listing
+        // read every note in the store because only a loaded snapshot knows its
+        // project - so a recall read and digested the whole store twice over. The
+        // sort below is total (score, scope, id), so arrival order cannot change the
+        // answer.
+        for note in self.all_snapshots()? {
+            if note.project_id != project && note.project_id != "global" {
                 continue;
             }
-            for note in self.list_snapshots(scope)? {
-                if note.removed || note.expires_ms.is_some_and(|expiry| expiry <= now) {
-                    continue;
-                }
-                let text = format!("{} {}", note.name, note.content).to_lowercase();
-                let score = terms.iter().filter(|term| text.contains(**term)).count();
-                if score > 0 {
-                    matches.push((score, note));
-                }
+            if note.removed || note.expires_ms.is_some_and(|expiry| expiry <= now) {
+                continue;
+            }
+            let text = format!("{} {}", note.name, note.content).to_lowercase();
+            let score = terms.iter().filter(|term| text.contains(**term)).count();
+            if score > 0 {
+                matches.push((score, note));
             }
         }
         matches.sort_by(|a, b| {
@@ -857,6 +890,106 @@ mod tests {
         assert!(store.save(proposed).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
+    /// Recall used to list the store once per scope (project, then global), and every
+    /// listing read and re-verified every note in the store, because only a loaded
+    /// snapshot knows its project. This compares one pass against that shape, and the
+    /// sized verified cache against itself emptied between rounds.
+    ///
+    /// ```sh
+    /// cargo test -p allpaka-chat --lib --locked --release recall_scan_stage -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "CPU A/B for the memory store scan"]
+    fn recall_scan_stage() {
+        let root = std::env::temp_dir().join(format!("allpaka-memorybench-{}", new_id()));
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let store = Store::new(&root).unwrap();
+        for i in 0..200 {
+            let mut note = input(if i % 2 == 0 { "project-a" } else { "project-b" });
+            note.name = format!("note {i}");
+            note.content = format!("native geometry note {i}: {}", "detail ".repeat(120));
+            store.save(note).unwrap();
+        }
+        let one = |store: &Store| {
+            let t = std::time::Instant::now();
+            let rows = store.all_snapshots().unwrap();
+            std::hint::black_box(rows.len());
+            t.elapsed().as_secs_f64()
+        };
+        let two = |store: &Store| {
+            let t = std::time::Instant::now();
+            let a = store.list_snapshots("project-a").unwrap();
+            let b = store.list_snapshots("global").unwrap();
+            std::hint::black_box(a.len() + b.len());
+            t.elapsed().as_secs_f64()
+        };
+        let mut once_cold = f64::MAX;
+        let mut once_warm = f64::MAX;
+        let mut twice_cold = f64::MAX;
+        for round in 0..7 {
+            // Alternate the shape that runs first so neither is favoured by warmth.
+            if round % 2 == 0 {
+                store.verified.flush_cache();
+                twice_cold = twice_cold.min(two(&store));
+                store.verified.flush_cache();
+                once_cold = once_cold.min(one(&store));
+            } else {
+                store.verified.flush_cache();
+                once_cold = once_cold.min(one(&store));
+                store.verified.flush_cache();
+                twice_cold = twice_cold.min(two(&store));
+            }
+            once_warm = once_warm.min(one(&store));
+        }
+        println!(
+            "200 notes: old shape cold {:.2} ms; one pass cold {:.2} ms, warm {:.3} ms; ratios {:.1}x cold, {:.1}x warm",
+            twice_cold * 1e3,
+            once_cold * 1e3,
+            once_warm * 1e3,
+            twice_cold / once_cold,
+            twice_cold / once_warm
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The verified cache is keyed by the file and its bytes, so a new version - a
+    /// different file - must be visible to the very next read, and a superseded one
+    /// must never come back.
+    #[test]
+    fn verified_cache_serves_the_newest_version_after_an_edit() {
+        let root = std::env::temp_dir().join(format!("allpaka-vcache-{}", new_id()));
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let store = Store::new(&root).unwrap();
+        let first = store.save(input("project-a")).unwrap();
+        store
+            .recall("project-a", &json!({"query": "geometry"}))
+            .unwrap();
+        let mut edit = input("project-a");
+        edit.id = Some(first.id.clone());
+        edit.base_version = first.version;
+        edit.content = "rewritten with the word quux".into();
+        let second = store.save(edit).unwrap();
+        assert_eq!(second.version, first.version + 1);
+        let out = store
+            .recall("project-a", &json!({"query": "quux"}))
+            .unwrap();
+        assert_eq!(
+            out["matches"].as_array().unwrap().len(),
+            1,
+            "the edit was not visible to recall"
+        );
+        let miss = store
+            .recall("project-a", &json!({"query": "Use native Rust"}))
+            .unwrap();
+        assert!(
+            miss["matches"].as_array().unwrap().is_empty(),
+            "a superseded version came back from the cache"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     #[test]
     fn recall_is_scoped_versioned_and_excludes_removed_expired_notes() {
         let root = std::env::temp_dir().join(format!("allpaka-memory-{}", new_id()));

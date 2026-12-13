@@ -7,6 +7,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 requests = []
 guard_stream_started=threading.Event()
+# Keep the crash fixtures in flight until the test has killed Studio. The
+# restarted process must still be able to complete an explicit retry.
+studio_killed=threading.Event()
 class Mock(BaseHTTPRequestHandler):
     def log_message(self, *_): pass
     def do_GET(self):
@@ -118,8 +121,12 @@ class Mock(BaseHTTPRequestHandler):
                 time.sleep(.15)
                 event({'choices':[{'delta':{'content':'partial text'},'finish_reason':'length'}],'usage':{'completion_tokens':4096}})
             elif body.get('model')=='matrix-retry-crash' and content.startswith('SLOW_MATRIX_RETRY'):
-                event({'choices':[{'delta':{'content':'started '}}]});time.sleep(3)
+                event({'choices':[{'delta':{'content':'started '}}]})
+                studio_killed.wait(timeout=60)
                 event({'choices':[{'delta':{'content':'retry finished'},'finish_reason':'stop'}],'usage':{'prompt_tokens':3,'completion_tokens':4}})
+            elif 'SLOW_RECOVERY' in content:
+                event({'choices':[{'delta':{'content':'started '}}]})
+                studio_killed.wait(timeout=60)
             elif 'SLOW' in content:
                 event({'choices':[{'delta':{'content':'started '}}]})
                 for _ in range(15):time.sleep(.1);event({'choices':[{'delta':{'content':'.'}}]})
@@ -2951,7 +2958,9 @@ with tempfile.TemporaryDirectory(prefix='allpaka-studio-test-') as tmp:
         while time.time()<until and not bg_pidfile.exists():time.sleep(.01)
         assert bg_marker.read_text()=='launched' and bg_pidfile.exists()
         orphan_pid=int(bg_pidfile.read_text())
-        request_count=len(requests);process.kill();process.wait(timeout=5);process=start()
+        request_count=len(requests);process.kill();process.wait(timeout=5)
+        studio_killed.set()
+        process=start()
         matrix_interrupted=Studio(base).matrix_job(crash_matrix_job['id'])
         assert matrix_interrupted['status']=='interrupted' and matrix_interrupted['variants'][1]['run_id'] is None,matrix_interrupted
         assert Studio(base).run(matrix_owned_id)['status']=='interrupted'

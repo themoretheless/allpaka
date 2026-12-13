@@ -3,8 +3,127 @@
 
 use super::*;
 
-/// The kernel assumes a lane owns four dimensions of a 128-wide head.
+/// Maximum width handled by the shared 64/128 QK normalization kernels.
 pub(super) const ATTN_HEAD_DIM: usize = 128;
+
+/// Completed immutable rows. The stored range can start at a nonzero
+/// absolute position when a local-attention layer advances its window.
+pub(super) struct RopeTable {
+    theta: f32,
+    pairs: usize,
+    first: u32,
+    positions: u32,
+    pub(super) buf: Buffer,
+}
+
+impl RopeTable {
+    fn get(&self, theta: f32, pairs: usize, first: u32) -> Option<&[[f32; 2]]> {
+        if self.theta != theta || self.pairs != pairs {
+            return None;
+        }
+        let offset = first.checked_sub(self.first)? as usize * pairs;
+        // SAFETY: the completed dispatch initialized the requested
+        // range as float2 rows. The owner retains it under the device
+        // lock and never encodes another write to a published table.
+        let data = unsafe {
+            std::slice::from_raw_parts(
+                self.buf.contents().cast::<[f32; 2]>(),
+                self.positions as usize * pairs,
+            )
+        };
+        data.get(offset..)
+    }
+}
+
+/// Extend a standard RoPE table using the same native Metal math as the
+/// other attention operations. One dispatch serves every layer and head.
+/// Custom per-frequency factors and scaled tables stay with the caller.
+pub fn rope_table(theta: f32, pairs: usize, first: usize, output: &mut [[f32; 2]]) -> Option<()> {
+    if !theta.is_finite()
+        || theta <= 0.0
+        || !matches!(pairs, 32 | 64 | 128)
+        || output.is_empty()
+        || output.len() % pairs != 0
+    {
+        return None;
+    }
+    let positions = u32::try_from(output.len() / pairs).ok()?;
+    let first = u32::try_from(first).ok()?;
+    first.checked_add(positions)?;
+    let mut gpu = lock_gpu()?;
+    for table in &gpu.rope_tables {
+        if let Some(rows) = table
+            .get(theta, pairs, first)
+            .and_then(|rows| rows.get(..output.len()))
+        {
+            output.copy_from_slice(rows);
+            return Some(());
+        }
+    }
+    // Keep one local and one global table, each at most 1 MiB.
+    // The session already batches global positions. Gemma also needs
+    // a local base at each decode step. Calculate a block of positions
+    // up front so later tokens can use the same completed buffer.
+    const MAX_BYTES: usize = 1 << 20;
+    let positions = if pairs == 128 {
+        positions.max(256.min(u32::MAX - first))
+    } else {
+        positions
+    };
+    let bytes = positions as usize * pairs * std::mem::size_of::<[f32; 2]>();
+    let reusable = (first == 0 || pairs == 128) && bytes <= MAX_BYTES;
+    let pipeline = gpu.pipelines.get(&("rope_table", 1, 1))?;
+    let buf = gpu
+        .device
+        .new_buffer(bytes as u64, MTLResourceOptions::StorageModeShared);
+    objc::rc::autoreleasepool(|| {
+        let start = std::time::Instant::now();
+        let cmd = gpu.queue.new_command_buffer();
+        let enc = cmd.compute_command_encoder_with_dispatch_type(metal::MTLDispatchType::Serial);
+        enc.set_compute_pipeline_state(pipeline);
+        enc.set_buffer(0, Some(&buf), 0);
+        enc.set_bytes(1, 4, (&theta as *const f32).cast());
+        enc.set_bytes(2, 4, (&first as *const u32).cast());
+        enc.dispatch_thread_groups(
+            MTLSize::new(positions as u64, 1, 1),
+            MTLSize::new(pairs as u64, 1, 1),
+        );
+        enc.end_encoding();
+        ENCODE_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let wait = std::time::Instant::now();
+        cmd.commit();
+        cmd.wait_until_completed();
+        note_gpu_times(cmd);
+        WAIT_NS.fetch_add(wait.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        DISPATCHES.fetch_add(1, Ordering::Relaxed);
+        if crate::command::command_failed(cmd) {
+            return None;
+        }
+        // SAFETY: the completed command initialized positions * pairs
+        // float2 values in the shared buffer, covering output.len() elements.
+        unsafe {
+            std::ptr::copy_nonoverlapping(buf.contents().cast(), output.as_mut_ptr(), output.len());
+        }
+        Some(())
+    })?;
+    if reusable {
+        gpu.rope_tables
+            .retain(|table| table.theta != theta || table.pairs != pairs);
+        gpu.rope_tables.truncate(1);
+        gpu.rope_tables.insert(
+            0,
+            RopeTable {
+                theta,
+                pairs,
+                first,
+                positions,
+                buf,
+            },
+        );
+    }
+    Some(())
+}
 
 /// Attention for one token followed by the output projection, as ONE command
 /// buffer with ONE wait.
@@ -99,7 +218,15 @@ pub fn attend_project(req: &AttnReq, wo_ty: GgmlType, wo: &[u8], n_out: usize) -
 
 /// Shapes the attention kernel is written for.
 pub(super) fn attn_shape_ok(req: &AttnReq) -> bool {
-    req.head_dim == ATTN_HEAD_DIM && crate::gpu::common::attn_bounds_ok(req, req.cache.len)
+    matches!(req.head_dim, 64 | ATTN_HEAD_DIM)
+        && req.group > 0
+        && req.n_q_heads > 0
+        && req
+            .n_q_heads
+            .div_ceil(req.group)
+            .checked_mul(req.head_dim)
+            .is_some_and(|n| n <= req.kv_dim)
+        && crate::gpu::common::attn_bounds_ok(req, req.cache.len)
 }
 
 /// Encode attention into an open encoder, q already staged in the x arena and
@@ -133,7 +260,7 @@ pub(super) fn encode_attend_from(
     q_off: usize,
     y_off: usize,
 ) {
-    enc.set_compute_pipeline_state(&gpu.pipelines[&(attend_kernel(), 1, 1)]);
+    enc.set_compute_pipeline_state(&gpu.pipelines[&(attend_kernel(req.head_dim), 1, 1)]);
     enc.set_buffer(0, Some(&req.cache.buf), 0);
     enc.set_buffer(1, Some(&req.cache.buf), 0);
     enc.set_buffer(2, Some(q_buf), q_off as u64);
@@ -152,7 +279,7 @@ pub(super) fn encode_attend_from(
     }
     enc.dispatch_thread_groups(
         MTLSize::new(req.n_q_heads as u64, 1, 1),
-        MTLSize::new(attend_tg(), 1, 1),
+        MTLSize::new(attend_tg(req.head_dim), 1, 1),
     );
 }
 
@@ -162,7 +289,14 @@ pub fn attn_block(req: &AttnBlockReq) -> Option<Vec<f32>> {
     }
     let hd = req.head_dim;
     let rot_dim = req.rope.len() * 2;
-    if hd != ATTN_HEAD_DIM || (rot_dim != hd && rot_dim * 2 != hd) {
+    if !matches!((hd, rot_dim), (64, 64) | (128, 64 | 128))
+        || req.n_kv_heads == 0
+        || req.n_heads == 0
+        || req.n_heads % req.n_kv_heads != 0
+        || req.kv_dim < req.n_kv_heads.checked_mul(hd)?
+        || req.q_norm.is_some_and(|w| w.len() < hd)
+        || req.k_norm.is_some_and(|w| w.len() < hd)
+    {
         return None;
     }
     let hidden = req.x.len();

@@ -45,7 +45,14 @@ pub struct Gpu {
     pub(super) pf_x: Buffer,
     pub(super) pf_x_cap: usize,
     pub(super) pf_active_len: Option<usize>,
+    /// First requested residual row on the last layer only.
+    pub(super) pf_first: usize,
     pub(super) pf_spare: std::sync::Arc<Mutex<Option<Buffer>>>,
+    // A chunk can alternate local and global RoPE on successive layers.
+    pub(super) pf_ropes: [Option<Buffer>; 2],
+    // Immutable absolute positions. No token IDs, activations or KV
+    // state are shared between sessions.
+    pub(super) rope_tables: Vec<attn::RopeTable>,
     pub(super) pf_hs: Buffer,
     pub(super) pf_hs_cap: usize,
     /// The fused FFN combine already wrote the NEXT layer's attn-normed
@@ -73,6 +80,9 @@ pub struct Gpu {
     pub(super) pf_ev: metal::SharedEvent,
     pub(super) pf_ev_val: u64,
     pub(super) pf_pending: std::collections::VecDeque<metal::CommandBuffer>,
+    /// A segment reaped while growing an arena or limiting run-ahead can
+    /// fail long before the last segment of the same chunk completes.
+    pub(super) pf_failed: bool,
     /// ALLPAKA_PF_ONEBUF: one-buffer prefill SEGMENTS. The shared command
     /// buffer is armed lazily by the first eligible layer of the chunk
     /// (chained behind the last committed buffer through `pf_ev`) and
@@ -196,6 +206,27 @@ pub fn is_attached() -> bool {
     GPU.get().is_some_and(Option::is_some)
 }
 
+/// Report the accelerator actually used by the attached model.
+pub fn device_name() -> Option<String> {
+    Some(lock_gpu()?.device.name().to_owned())
+}
+
+/// Estimate the room left for larger prefill buffers. Count each mapped
+/// file once even when its Metal windows overlap. Some drivers already
+/// account for no-copy buffers in currentAllocatedSize.
+pub fn prefill_headroom() -> u64 {
+    let Some(gpu) = lock_gpu() else {
+        return 0;
+    };
+    let mapped = gpu
+        .attached
+        .iter()
+        .fold(0u64, |n, &(_, len, _)| n.saturating_add(len as u64));
+    gpu.device
+        .recommended_max_working_set_size()
+        .saturating_sub(mapped.max(gpu.device.current_allocated_size()))
+}
+
 /// Active physical memory architecture for the Metal backend.
 ///
 /// Apple Silicon GPUs use Unified Memory Architecture (`UMA`): CPU and GPU
@@ -245,7 +276,22 @@ pub fn arena_bytes() -> usize {
         return 0;
     };
     let gpu = lock_cell(cell);
-    gpu.x_cap + gpu.y_cap + gpu.pf_x_cap + gpu.pf_hs_cap + gpu.route_cap
+    gpu.x_cap
+        + gpu.y_cap
+        + gpu.pf_x_cap
+        + gpu.pf_hs_cap
+        + gpu.route_cap
+        + gpu
+            .rope_tables
+            .iter()
+            .map(|table| table.buf.length() as usize)
+            .sum::<usize>()
+        + gpu
+            .pf_ropes
+            .iter()
+            .flatten()
+            .map(|buf| buf.length() as usize)
+            .sum::<usize>()
 }
 
 pub(super) static ROPE_INV_FREQ: Mutex<Vec<f32>> = Mutex::new(Vec::new());
@@ -306,12 +352,19 @@ pub(super) fn init_device() -> Option<Gpu> {
     // These two take no specialisation; they are stored under the unit shape.
     for name in [
         "swiglu",
+        "geglu_tanh",
         "attend",
         "attend_s8",
         "attend_s16",
         "attend_s32",
         "attend_mv",
+        "attend_mv64",
+        "attend_mm64",
+        "attend_split_64",
+        "attend_split_64_pair",
         "attend_split",
+        "attend_split_pair",
+        "attend_split_quad",
         "attend_merge",
         "qk_prep",
         "qk_prep_batch",
@@ -319,11 +372,13 @@ pub(super) fn init_device() -> Option<Gpu> {
         "attend_rows_t4",
         "attend_rows_t8",
         "attend_mm",
+        "attend_mm16",
         "attend_mm_db",
         "attend_mm_fq",
         "attend_mm_fq_db",
         "residual_norm",
         "residual_norm_sig",
+        "rope_table",
         "norm_rows",
         "combine_rows",
         "combine_rows_resnorm",
@@ -339,6 +394,7 @@ pub(super) fn init_device() -> Option<Gpu> {
         "mmllp_q2_k",
         "mmllp_q3_k",
         "mmllp_q4_k",
+        "mmllp_gate_up_q4_k",
         "mmllp_q5_k",
         "mmllp_q6_k",
         "mmllp_q8_0",
@@ -357,6 +413,8 @@ pub(super) fn init_device() -> Option<Gpu> {
         "mmllpg_id_q5_k",
         "mmllpg_id_q6_k",
         "mmllpg_id_q8_0",
+        "mmllp_id_q5_0",
+        "mmllp_id_iq4_nl",
         "mmllps_id_q2_k",
         "mmllps_id_q3_k",
         "mmllps_id_q4_k",
@@ -378,12 +436,12 @@ pub(super) fn init_device() -> Option<Gpu> {
         "route_pick",
         "route_scan",
         "route_scatter",
+        "route_select",
         "route_fused",
         "argmax_f32",
         "argmax_final",
         "embed_row_f32_dtoken",
         "zero_f32",
-        "store_u32_at",
         "copy_f32",
         "gdn_conv",
         "gdn_step",
@@ -391,6 +449,7 @@ pub(super) fn init_device() -> Option<Gpu> {
         "qk_prep256",
         "attend_s32_256",
         "attend_split_256",
+        "attend_split_256_pair",
         "attn_gate_mul",
         "gdn_conv_batch",
         "gdn_step_batch",
@@ -398,8 +457,8 @@ pub(super) fn init_device() -> Option<Gpu> {
         "qk_prep_batch256",
         "attend_rows256",
         "attend_mm256",
+        "attend_mm256_window",
         "attend_mm256_db",
-        "route_patch_shared_w",
     ] {
         // Specialised only for the narrow-tile switch; every other kernel
         // here references no function constant and ignores it.
@@ -446,7 +505,10 @@ pub(super) fn init_device() -> Option<Gpu> {
         pf_x,
         pf_x_cap: 1 << 12,
         pf_active_len: None,
+        pf_first: 0,
         pf_spare: Default::default(),
+        pf_ropes: [None, None],
+        rope_tables: Vec::new(),
         pf_hs,
         pf_hs_cap: 1 << 12,
         pf_hs_normed: std::cell::Cell::new(false),
@@ -457,6 +519,7 @@ pub(super) fn init_device() -> Option<Gpu> {
         pf_ev,
         pf_ev_val: 0,
         pf_pending: std::collections::VecDeque::new(),
+        pf_failed: false,
         pf_obuf_cmd: None,
         cstamps: None,
         cstamps_dst: None,
@@ -853,17 +916,20 @@ impl Gpu {
         self.pipelines.get(&key)
     }
 
-    /// The ROWS variant of an INDEXED matvec (MTP verify): function constant
-    /// 6, indexed always on, tile always 1. Only the kernels whose source
-    /// carries the ROWS mapping may be requested - the host checks against
-    /// ROWS_KERNELS.
+    /// Pin TILE to one to preserve the reductions used for generation.
+    /// Function constant 6 selects a grid of independent token rows.
     pub(super) fn pipeline_rows(
         &mut self,
         name: &'static str,
         lpr: usize,
         swiglu: bool,
+        indexed: bool,
     ) -> Option<&ComputePipelineState> {
-        let key = (name, 1, lpr + 16000 + if swiglu { 2000 } else { 0 });
+        let key = (
+            name,
+            1,
+            lpr + if indexed { 16_000 } else { 64_000 } + if swiglu { 2000 } else { 0 },
+        );
         if !self.pipelines.contains_key(&key) {
             let consts = metal::FunctionConstantValues::new();
             pin_mmid_narrow(&consts);
@@ -875,7 +941,7 @@ impl Gpu {
                 );
             }
             for (index, value) in [
-                (2u64, true),
+                (2u64, indexed),
                 (3, swiglu),
                 (4, false),
                 (5, false),
@@ -1115,10 +1181,28 @@ impl Gpu {
         cmd.encode_signal_event(&self.pf_ev, self.pf_ev_val);
         cmd.commit();
         self.pf_pending.push_back(cmd.to_owned());
-        while self.pf_pending.len() > 4 {
+        self.reap_prefill(4);
+    }
+
+    fn reap_prefill(&mut self, keep: usize) {
+        while self.pf_pending.len() > keep {
             let old = self.pf_pending.pop_front().expect("len checked");
             old.wait_until_completed();
             note_gpu_times(&old);
+            if crate::command::command_failed(&old) {
+                // Pending buffers are a contiguous suffix in event order.
+                let value = self.pf_ev_val - self.pf_pending.len() as u64;
+                self.fail_prefill_segment(value);
+            }
+        }
+    }
+
+    fn fail_prefill_segment(&mut self, value: u64) {
+        self.pf_failed = true;
+        // A failed buffer can miss its signal. Release its immediate
+        // successor after completion so the rest of the queue can drain.
+        if self.pf_ev.signaled_value() < value {
+            self.pf_ev.set_signaled_value(value);
         }
     }
 
@@ -1149,10 +1233,7 @@ impl Gpu {
     /// Wait out every deferred prefill buffer: prefill_end, a mid-chunk
     /// fallback, or any CPU access to arenas the GPU may still be writing.
     pub(super) fn prefill_drain(&mut self) {
-        while let Some(old) = self.pf_pending.pop_front() {
-            old.wait_until_completed();
-            note_gpu_times(&old);
-        }
+        self.reap_prefill(0);
     }
 
     /// ALLPAKA_GPU_COUNTERS=1: (re)arm the per-dispatch timestamp sampling
@@ -1224,9 +1305,11 @@ impl Gpu {
         };
         let mut total: std::collections::HashMap<&str, (f64, u32, f64)> =
             std::collections::HashMap::new();
+        // Each dispatch is stamped at its end. The interval ending at i
+        // belongs to that dispatch. The calibrated clock is in nanoseconds.
         for i in 1..n {
-            let dt = (ts[i] - ts[i - 1]) as f64 * scale / 1000.0;
-            let l = labels.get(i - 1).copied().unwrap_or("?");
+            let dt = ts[i].saturating_sub(ts[i - 1]) as f64 * scale / 1e6;
+            let l = labels.get(i).copied().unwrap_or("?");
             let e = total.entry(l).or_default();
             e.0 += dt;
             e.1 += 1;
@@ -1271,9 +1354,21 @@ pub fn set_quant_gemm(_on: bool) -> bool {
     false
 }
 
-/// Sliding window for prefill attention; CUDA-only.
+thread_local! {
+    // The model sets the mask immediately before the matching layer.
+    // Consume it once so an aborted pass cannot affect the next request.
+    static NEXT_WINDOW: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn take_attn_window() -> Option<u32> {
+    NEXT_WINDOW.take()
+}
+
+/// Sliding window for the next prefill attention layer on this thread.
 pub fn set_attn_window(window: Option<usize>) -> bool {
-    window.is_none()
+    let valid = window.is_none_or(|n| n > 0 && u32::try_from(n).is_ok());
+    NEXT_WINDOW.set(window.filter(|_| valid).map(|n| n as u32));
+    valid
 }
 
 /// Release one [`attach`] of `mapping`. On the last owner, wait out any
@@ -1296,6 +1391,30 @@ pub fn multi_stage(_key: u64, _positions: &[u32], _ropes: &[f32]) -> Option<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_prefill_producer_invalidates_successful_tail() {
+        let Some(mut gpu) = init_device() else {
+            return;
+        };
+        // Model a completed producer that missed its event without
+        // deliberately issuing a faulty command on the user's GPU.
+        gpu.pf_ev_val = 1;
+        gpu.fail_prefill_segment(1);
+        assert_eq!(gpu.pf_ev.signaled_value(), 1);
+        for _ in 0..6 {
+            gpu.pf_obuf_arm();
+            gpu.pf_obuf_seal();
+        }
+        assert_eq!(gpu.pf_pending.len(), 4);
+        gpu.pf_obuf_arm();
+        assert!(!prefill_complete(&mut gpu));
+        assert!(gpu.pf_pending.is_empty());
+        assert_eq!(gpu.pf_ev.signaled_value(), 7);
+        gpu.pf_failed = false;
+        gpu.pf_obuf_arm();
+        assert!(prefill_complete(&mut gpu));
+    }
 
     #[test]
     fn detach_unpins_chunks_and_allows_reattach_with_updated_data() {

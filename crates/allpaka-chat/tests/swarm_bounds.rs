@@ -163,7 +163,7 @@ fn violations(server: &str, types: &str, js: &str) -> Vec<String> {
     let unwatched: Vec<&Clamp> = swarm_clamps
         .iter()
         .filter(|c| {
-            !["rounds", "steps", "report"]
+            !["rounds", "dialogue", "steps", "report"]
                 .iter()
                 .any(|n| c.subject.contains(n))
         })
@@ -185,6 +185,14 @@ fn violations(server: &str, types: &str, js: &str) -> Vec<String> {
             "MAX_ROUNDS / default_swarm_rounds",
         ),
         (
+            "dialogue",
+            "dialogue rounds",
+            0,
+            rust_const(server, "MAX_DIALOGUE_ROUNDS"),
+            u8::default() as usize,
+            "MAX_DIALOGUE_ROUNDS / old sessions",
+        ),
+        (
             "steps",
             "steps per member",
             1,
@@ -197,6 +205,7 @@ fn violations(server: &str, types: &str, js: &str) -> Vec<String> {
         let found: Vec<&Clamp> = swarm_clamps
             .iter()
             .filter(|c| c.subject.contains(needle))
+            .filter(|c| needle != "rounds" || !c.subject.contains("dialogue"))
             .collect();
         if found.is_empty() {
             drift.push(format!(
@@ -249,6 +258,7 @@ fn violations(server: &str, types: &str, js: &str) -> Vec<String> {
     }
 
     for (field, expected, source) in [
+        ("dialogue_rounds", u8::default() as usize, "old sessions"),
         (
             "rounds",
             rust_default(types, "default_swarm_rounds"),
@@ -304,6 +314,7 @@ fn a_retuned_bound_shows_up_as_drift() {
     for (from, to) in [
         ("value,1,8,2", "value,1,7,2"),
         ("rounds').value,1,2,1", "rounds').value,1,3,1"),
+        ("dialogue').value,0,5,0", "dialogue').value,0,6,0"),
         ("count>6", "count>9"),
         ("report_bytes:6000", "report_bytes:6500"),
         ("value,1,24,6", "value,1,25,6"),

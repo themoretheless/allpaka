@@ -27,7 +27,10 @@ pub(crate) struct Registration {
 }
 impl Cancels {
     pub(crate) fn register(&self, session: &str) -> Registration {
-        let mut map = self.0.lock().unwrap();
+        let mut map = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = map.entry(session.to_owned()).or_default();
         entry.1 += 1;
         Registration {
@@ -39,14 +42,23 @@ impl Cancels {
     /// Cancel every extraction running for `session`. Later extractions get a
     /// fresh token.
     pub(crate) fn cancel_session(&self, session: &str) {
-        if let Some((token, _)) = self.0.lock().unwrap().remove(session) {
+        if let Some((token, _)) = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session)
+        {
             token.cancel();
         }
     }
 }
 impl Drop for Registration {
     fn drop(&mut self) {
-        let mut map = self.cancels.0.lock().unwrap();
+        let mut map = self
+            .cancels
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = map.get_mut(&self.session) {
             // A cancelled session's entry was already replaced or removed.
             if entry.0.same_as(&self.token) {
@@ -223,7 +235,10 @@ pub(crate) async fn extract(
                 bail!("Memory extraction requires Chat without writes");
             }
             let bytes = {
-                let sessions = app.sessions.lock().unwrap();
+                let sessions = app
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let source = sessions
                     .get(&id)
                     .context("Conversation not found")?
@@ -563,13 +578,19 @@ pub(crate) async fn source_status(
                         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             })
             .context("Invalid source hash")?;
-        let sessions = app.sessions.lock().unwrap();
+        let sessions = app
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut status = "unavailable";
         let mut actual = None;
         let mut current_count = None;
         let mut running = false;
         if let Some(session) = sessions.get(session_id) {
-            let session = session.0.lock().unwrap();
+            let session = session
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if session.settings.project_id != project {
                 bail!("Proposal source project mismatch");
             }

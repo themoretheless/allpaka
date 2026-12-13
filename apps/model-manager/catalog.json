@@ -1,0 +1,391 @@
+[
+  {
+    "title": "Qwen3 0.6B",
+    "repository": "Qwen/Qwen3-0.6B-GGUF",
+    "revision": "23749fefcc72300e3a2ad315e1317431b06b590a",
+    "files": [
+      {
+        "source": "Qwen3-0.6B-Q8_0.gguf",
+        "size": 639446688,
+        "sha256": "9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031"
+      }
+    ]
+  },
+  {
+    "title": "Gemma 3 270M IT",
+    "repository": "unsloth/gemma-3-270m-it-GGUF",
+    "revision": "c90975dbd40c0c7b275fefaae758c3415c906238",
+    "files": [
+      {
+        "source": "gemma-3-270m-it-Q6_K.gguf",
+        "sha256": "9826846190dea7bdd334fb834d5a1d3b8bf95b14a9833fe792e0abbc49b4927f",
+        "size": 282975264
+      }
+    ]
+  },
+  {
+    "title": "SmolLM2 360M Instruct",
+    "repository": "bartowski/SmolLM2-360M-Instruct-GGUF",
+    "revision": "7be6f65f1db715fe5dc5a4634c0d459b4eed42ec",
+    "files": [
+      {
+        "source": "SmolLM2-360M-Instruct-Q8_0.gguf",
+        "sha256": "c004ac34cce45e03e4452bca472535bc371fcb0d07ae560bba2c57ce4a284b7b",
+        "size": 386405280
+      }
+    ]
+  },
+  {
+    "title": "Llama 3.2 1B Instruct",
+    "repository": "bartowski/Llama-3.2-1B-Instruct-GGUF",
+    "revision": "067b946cf014b7c697f3654f621d577a3e3afd1c",
+    "files": [
+      {
+        "source": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+        "size": 807694464,
+        "sha256": "6f85a640a97cf2bf5b8e764087b1e83da0fdb51d7c9fab7d0fece9385611df83"
+      }
+    ]
+  },
+  {
+    "title": "Gemma 3 1B IT",
+    "repository": "unsloth/gemma-3-1b-it-GGUF",
+    "revision": "f0b45be0aac41bd6a100a4b5734cad5f67255bfb",
+    "files": [
+      {
+        "source": "gemma-3-1b-it-Q4_K_M.gguf",
+        "size": 806058272,
+        "sha256": "8270790f3ab69fdfe860b7b64008d9a19986d8df7e407bb018184caa08798ebd"
+      }
+    ]
+  },
+  {
+    "title": "Qwen2.5 Coder 0.5B Instruct",
+    "repository": "bartowski/Qwen2.5-Coder-0.5B-Instruct-GGUF",
+    "revision": "69a2c192eed24297fb09a34d8ba948b8624cc3e2",
+    "files": [
+      {
+        "source": "Qwen2.5-Coder-0.5B-Instruct-Q8_0.gguf",
+        "sha256": "f9007c4976d90b1ed5aa624de5d0f70a72afbdea887bc4dbcd48070258812558",
+        "size": 531068576
+      }
+    ]
+  },
+  {
+    "title": "Qwen2.5 Coder 1.5B Instruct",
+    "repository": "bartowski/Qwen2.5-Coder-1.5B-Instruct-GGUF",
+    "revision": "1af47f78b1f9b0c242fabe43f7a365d5a67f3207",
+    "files": [
+      {
+        "source": "Qwen2.5-Coder-1.5B-Instruct-Q3_K_M.gguf",
+        "sha256": "0136801c84c9bb39f2e028a069f6b02a0a284073363550cea1a2ae5f2900c4d3",
+        "size": 824178976
+      }
+    ]
+  },
+  {
+    "title": "TinyLlama 1.1B Chat v1.0",
+    "repository": "TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF",
+    "revision": "52e7645ba7c309695bec7ac98f4f005b139cf465",
+    "files": [
+      {
+        "source": "tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf",
+        "sha256": "9fecc3b3cd76bba89d504f29b616eedf7da85b96540e490ca5824d3f7d2776a0",
+        "size": 668788096
+      }
+    ]
+  },
+  {
+    "title": "Qwen3 1.7B",
+    "repository": "bartowski/Qwen_Qwen3-1.7B-GGUF",
+    "revision": "dcb19155b962dbb6389f4691a982043a8e651022",
+    "files": [
+      {
+        "source": "Qwen_Qwen3-1.7B-IQ4_NL.gguf",
+        "sha256": "66086acac62fe510a0975d60c22b27485f8a7b94bde7b908c8c38edb1891a93a",
+        "size": 1229453728
+      }
+    ]
+  },
+  {
+    "title": "SmolLM2 1.7B Instruct",
+    "repository": "bartowski/SmolLM2-1.7B-Instruct-GGUF",
+    "revision": "1f03464768bfcc0319fc50da8ff5fb20b6417ba2",
+    "files": [
+      {
+        "source": "SmolLM2-1.7B-Instruct-Q4_K_M.gguf",
+        "size": 1055609824,
+        "sha256": "77665ea4815999596525c636fbeb56ba8b080b46ae85efef4f0d986a139834d7"
+      }
+    ]
+  },
+  {
+    "title": "DeepSeek R1 Distill Qwen 1.5B",
+    "repository": "bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF",
+    "revision": "9cc28b17e86fa2415fcb070f8ee5ec27c965aa61",
+    "files": [
+      {
+        "source": "DeepSeek-R1-Distill-Qwen-1.5B-IQ4_NL.gguf",
+        "sha256": "a837a26cb7eea2342f6e1762cc8d39531d46e96b0316be518c18af70c80c357c",
+        "size": 1067603552
+      }
+    ]
+  },
+  {
+    "title": "DeepSeek R1 Distill Qwen 1.5B",
+    "repository": "bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF",
+    "revision": "9cc28b17e86fa2415fcb070f8ee5ec27c965aa61",
+    "files": [
+      {
+        "source": "DeepSeek-R1-Distill-Qwen-1.5B-Q5_K_M.gguf",
+        "size": 1285494368,
+        "sha256": "4d8f6465e96258cf44303eb02812c391d15f6c77f0d72e47757c98fd14994608"
+      }
+    ]
+  },
+  {
+    "title": "Qwen2.5 3B Instruct",
+    "repository": "bartowski/Qwen2.5-3B-Instruct-GGUF",
+    "revision": "f302c64a2269a69fb27b2f9473b362f5bb8e78d8",
+    "files": [
+      {
+        "source": "Qwen2.5-3B-Instruct-Q2_K.gguf",
+        "sha256": "26c74930402314e93c3152635f719ad9c102540ad78b011be3600eb82894a8ef",
+        "size": 1274756256
+      }
+    ]
+  },
+  {
+    "title": "Llama 3.2 3B Instruct",
+    "repository": "bartowski/Llama-3.2-3B-Instruct-GGUF",
+    "revision": "5ab33fa94d1d04e903623ae72c95d1696f09f9e8",
+    "files": [
+      {
+        "source": "Llama-3.2-3B-Instruct-Q6_K.gguf",
+        "size": 2643853856,
+        "sha256": "1771887c15fc3d327cfee6fd593553b2126e88834bf48eae50e709d3f70dd998"
+      }
+    ]
+  },
+  {
+    "title": "Qwen3 4B",
+    "repository": "bartowski/Qwen_Qwen3-4B-GGUF",
+    "revision": "cb76885dc66d50759b207c5a48c4e78dfa00c638",
+    "files": [
+      {
+        "source": "Qwen_Qwen3-4B-Q5_K_M.gguf",
+        "size": 2889513920,
+        "sha256": "3e6002bee4457c8061c04bfb742c3b23aca976606dfe0e0963cbfd434a370eac"
+      }
+    ]
+  },
+  {
+    "title": "Gemma 3 4B IT",
+    "repository": "unsloth/gemma-3-4b-it-GGUF",
+    "revision": "5a3566e716d80f709ed7b79817eaf7733d2a1fce",
+    "files": [
+      {
+        "source": "gemma-3-4b-it-Q4_K_M.gguf",
+        "size": 2489894016,
+        "sha256": "04a43a22e8d2003deda5acc262f68ec1005fa76c735a9962a8c77042a74a7d19"
+      }
+    ]
+  },
+  {
+    "title": "Yi 1.5 6B Chat",
+    "repository": "bartowski/Yi-1.5-6B-Chat-GGUF",
+    "revision": "d91a0cede594cb9f627e4601b8660b55d09dd3c2",
+    "files": [
+      {
+        "source": "Yi-1.5-6B-Chat-Q4_K_M.gguf",
+        "size": 3673968736,
+        "sha256": "9187794e1be34335df42a2f82e80c9b4ca7131c0f634aa976e7d70c834afd69f"
+      }
+    ]
+  },
+  {
+    "title": "Qwen2.5 7B Instruct",
+    "repository": "bartowski/Qwen2.5-7B-Instruct-GGUF",
+    "revision": "8911e8a47f92bac19d6f5c64a2e2095bd2f7d031",
+    "files": [
+      {
+        "source": "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+        "size": 4683074240,
+        "sha256": "65b8fcd92af6b4fefa935c625d1ac27ea29dcb6ee14589c55a8f115ceaaa1423"
+      }
+    ]
+  },
+  {
+    "title": "Qwen2.5 Coder 7B Instruct",
+    "repository": "bartowski/Qwen2.5-Coder-7B-Instruct-GGUF",
+    "revision": "1f629da0c8bed16b9e50cee91c70693650e66c35",
+    "files": [
+      {
+        "source": "Qwen2.5-Coder-7B-Instruct-Q8_0.gguf",
+        "size": 8098525984,
+        "sha256": "ddabea51a3751a6412f06a8beaf9818a3e3e6931596337458407726220097071"
+      }
+    ]
+  },
+  {
+    "title": "Mistral 7B Instruct v0.3",
+    "repository": "bartowski/Mistral-7B-Instruct-v0.3-GGUF",
+    "revision": "61fd4167fff3ab01ee1cfe0da183fa27a944db48",
+    "files": [
+      {
+        "source": "Mistral-7B-Instruct-v0.3-Q5_K_M.gguf",
+        "size": 5136175328,
+        "sha256": "0374072546aaf1257d1e34610edb11b691730d8ef7d44b5629693a2dd8e8d472"
+      }
+    ]
+  },
+  {
+    "title": "Qwen3 8B",
+    "repository": "Qwen/Qwen3-8B-GGUF",
+    "revision": "7c41481f57cb95916b40956ab2f0b139b296d974",
+    "files": [
+      {
+        "source": "Qwen3-8B-Q4_K_M.gguf",
+        "size": 5027783488,
+        "sha256": "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785"
+      }
+    ]
+  },
+  {
+    "title": "Llama 3.1 8B Instruct",
+    "repository": "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF",
+    "revision": "bf5b95e96dac0462e2a09145ec66cae9a3f12067",
+    "files": [
+      {
+        "source": "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
+        "size": 4920739232,
+        "sha256": "7b064f5842bf9532c91456deda288a1b672397a54fa729aa665952863033557c"
+      }
+    ]
+  },
+  {
+    "title": "DeepSeek R1 Distill Llama 8B",
+    "repository": "bartowski/DeepSeek-R1-Distill-Llama-8B-GGUF",
+    "revision": "935d400c2ed1a29cc2a1045df25ec7998fb4dfe4",
+    "files": [
+      {
+        "source": "DeepSeek-R1-Distill-Llama-8B-Q4_K_M.gguf",
+        "size": 4920736608,
+        "sha256": "87bcba20b4846d8dadf753d3ff48f9285d131fc95e3e0e7e934d4f20bc896f5d"
+      }
+    ]
+  },
+  {
+    "title": "Qwen3 14B",
+    "repository": "bartowski/Qwen_Qwen3-14B-GGUF",
+    "revision": "bd080f768a6401c2d5a7fa53a2e50cd8218a9ce2",
+    "files": [
+      {
+        "source": "Qwen_Qwen3-14B-Q4_K_M.gguf",
+        "size": 9001753632,
+        "sha256": "915913e22399475dbe6c968ac014d9f1fbe08975e489279aede9d5c7b2c98eb6"
+      }
+    ]
+  },
+  {
+    "title": "Qwen3 30B A3B",
+    "repository": "Qwen/Qwen3-30B-A3B-GGUF",
+    "revision": "e4d4bafdfb96a411a163846265362aceb0b9c63a",
+    "files": [
+      {
+        "source": "Qwen3-30B-A3B-Q4_K_M.gguf",
+        "size": 18556685824,
+        "sha256": "0d003f6662faee786ed5da3e31b29c978de5ae5d275c8794c606a7f3c01aa8f5"
+      }
+    ]
+  },
+  {
+    "title": "Qwen3.6 35B A3B",
+    "repository": "unsloth/Qwen3.6-35B-A3B-GGUF",
+    "revision": "a483e9e6cbd595906af30beda3187c2663a1118c",
+    "files": [
+      {
+        "source": "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf",
+        "size": 22134528992,
+        "sha256": "ac0e2c1189e055faa36eff361580e79c5bd6f8e76bffb4ce547f167d53e31a61"
+      }
+    ]
+  },
+  {
+    "title": "GLM 4.5 Air",
+    "repository": "unsloth/GLM-4.5-Air-GGUF",
+    "revision": "506d64aa8c5cfe9dbbf00bc7a15739438f83204d",
+    "files": [
+      {
+        "source": "GLM-4.5-Air-Q2_K.gguf",
+        "size": 45322103872,
+        "sha256": "c5b679b541d995478467bf4218098dee08dfc054f80cdbd3cdda8a1cae69e4d1"
+      }
+    ]
+  },
+  {
+    "title": "GLM 4.5 Air",
+    "repository": "unsloth/GLM-4.5-Air-GGUF",
+    "revision": "506d64aa8c5cfe9dbbf00bc7a15739438f83204d",
+    "files": [
+      {
+        "source": "Q4_K_M/GLM-4.5-Air-Q4_K_M-00001-of-00002.gguf",
+        "size": 50000746752,
+        "sha256": "3e7e5d25a6db33b7c90f8c5203d6f490d6c0a4f04a46f228af0e33727db5df5e"
+      },
+      {
+        "source": "Q4_K_M/GLM-4.5-Air-Q4_K_M-00002-of-00002.gguf",
+        "size": 22975001632,
+        "sha256": "ac6e50523d45c53faf3bf72d8fe109f3dd54bc6abe98a7773a3636112ead82a6"
+      }
+    ]
+  },
+  {
+    "title": "Qwen3 235B A22B Instruct 2507",
+    "repository": "unsloth/Qwen3-235B-A22B-Instruct-2507-GGUF",
+    "revision": "437d6915c5c512869e4cf8b16b840bbe3fb172bc",
+    "files": [
+      {
+        "source": "UD-Q2_K_XL/Qwen3-235B-A22B-Instruct-2507-UD-Q2_K_XL-00001-of-00002.gguf",
+        "size": 49991773312,
+        "sha256": "f1c17a179cdfe393d381ece4f6e2c6393342eacb3cd82990f26908edeceb9ba7"
+      },
+      {
+        "source": "UD-Q2_K_XL/Qwen3-235B-A22B-Instruct-2507-UD-Q2_K_XL-00002-of-00002.gguf",
+        "size": 38775922176,
+        "sha256": "7c955f3676def5d48bb016fdc670a2ff01c0696f0ac5653059aac335ef5899f6"
+      }
+    ]
+  },
+  {
+    "title": "Qwen3 0.6B",
+    "repository": "Qwen/Qwen3-0.6B-GGUF",
+    "revision": "32d6327dd2a5b42f7ce0fe5e6b6f25346b0ee8f9",
+    "files": [
+      {
+        "source": "Qwen3-0.6B-Q8_0.gguf",
+        "size": 639446688,
+        "sha256": "9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031"
+      }
+    ],
+    "provider": {
+      "kind": "model_scope"
+    }
+  },
+  {
+    "title": "qwen2.5:0.5b",
+    "provider": {
+      "kind": "ollama",
+      "tag": "0.5b"
+    },
+    "repository": "library/qwen2.5",
+    "revision": "c5396e06af294bd101b30dce59131a76d2b773e76950acc870eda801d3ab0515",
+    "files": [
+      {
+        "source": "qwen2.5-0.5b.gguf",
+        "sha256": "c5396e06af294bd101b30dce59131a76d2b773e76950acc870eda801d3ab0515",
+        "size": 397807936
+      }
+    ]
+  }
+]

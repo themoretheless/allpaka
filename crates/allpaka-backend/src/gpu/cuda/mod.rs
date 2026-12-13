@@ -22,8 +22,8 @@ use pdl::StreamPdlExt;
 use runtime::{
     dq_fmt, launch_embed_row, launch_gemm_dequant, launch_matvec_q4k_2, launch_matvec_q4k_qkv,
     launch_matvec_y_ptr, note_call, q8_decode_enabled, resolve_w, row_bytes, run_matvec, try_init,
-    with_gpu, ArenaMatvec, CudaGpu, DevWeight, GateUpReq, GemmReq, QkvReq, VCacheDst, WeightLoc,
-    GPU, MM_MIN_M,
+    with_gpu, ArenaMatvec, CudaGpu, DevWeight, GateUpReq, GemmInput, GemmReq, QkvReq, VCacheDst,
+    WeightLoc, GPU, MM_MIN_M,
 };
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -134,6 +134,11 @@ pub fn is_attached() -> bool {
     GPU.get().is_some_and(Option::is_some)
 }
 
+/// Report the accelerator actually used by the attached model.
+pub fn device_name() -> Option<String> {
+    with_gpu(|gpu| gpu.ctx.name().ok())
+}
+
 /// Active physical memory architecture for the CUDA backend.
 ///
 /// Discrete NVIDIA GPUs operate in `dUMA` mode: device tensors and caches live
@@ -224,12 +229,13 @@ pub fn matvec_batch(reqs: &[MatvecReq]) -> Option<Vec<Vec<f32>>> {
                             n_out: r.n_out,
                         },
                         m: r.m,
-                        x_already_in_arena: i > 0,
-                        x_elems: x,
+                        input: if i == 0 {
+                            GemmInput::Upload(x)
+                        } else {
+                            GemmInput::X
+                        },
                         y_off,
-                        reuse_x_f16: i > 0,
-                        x_from_pf_hs: false,
-                        x_dev_override: None,
+                        reuse_x: i > 0,
                     },
                 )?;
                 offs.push((y_off, r.m * r.n_out));
@@ -256,29 +262,6 @@ pub fn matvec_batch(reqs: &[MatvecReq]) -> Option<Vec<Vec<f32>>> {
             out.push(run_matvec(gpu, r.ty, r.w, r.n_in, r.n_out, r.x, r.m)?);
         }
         Some(out)
-    })
-}
-
-pub fn ffn_batch(reqs: &[FfnReq]) -> Option<Vec<Vec<f32>>> {
-    if reqs.is_empty() {
-        return Some(Vec::new());
-    }
-    with_gpu(|gpu| {
-        let mut outs = Vec::with_capacity(reqs.len());
-        for r in reqs {
-            if r.x.len() != r.m * r.hidden {
-                return None;
-            }
-            let mut gate = run_matvec(gpu, r.gate_ty, r.gate_w, r.hidden, r.ffn, r.x, r.m)?;
-            let up = run_matvec(gpu, r.up_ty, r.up_w, r.hidden, r.ffn, r.x, r.m)?;
-            // `run_matvec` already materialized `gate` and `up` on the host; on
-            // dUMA, running elementwise SwiGLU in place on the CPU avoids two
-            // redundant H2D uploads and one D2H download across PCIe before `down`.
-            crate::ops::swiglu(&mut gate, &up);
-            let down = run_matvec(gpu, r.down_ty, r.down_w, r.ffn, r.hidden, &gate, r.m)?;
-            outs.push(down);
-        }
-        Some(outs)
     })
 }
 

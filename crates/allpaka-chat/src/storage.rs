@@ -89,12 +89,37 @@ impl<T> Default for VerifiedStore<T> {
 }
 
 impl<T: Clone + serde::de::DeserializeOwned> VerifiedStore<T> {
+    /// A non-strict store with room for a whole catalog.
+    ///
+    /// The default capacity is sized for a handful of hot revisions; a store that
+    /// reads every note (or prompt, or dataset) on each request is bigger than that,
+    /// and once it is full the cache drops itself entirely - so the listing kept
+    /// re-parsing and re-digesting the whole directory on every call and the cache
+    /// never paid for itself.
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            cache: Default::default(),
+            strict: false,
+            capacity,
+        }
+    }
+
     pub(crate) fn strict(capacity: usize) -> Self {
         Self {
             cache: Default::default(),
             strict: true,
             capacity,
         }
+    }
+
+    /// Drop the verified cache. Test-only: a benchmark needs to measure the cold
+    /// read as well as the cached one.
+    #[cfg(test)]
+    pub(crate) fn flush_cache(&self) {
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     pub(crate) fn load(
@@ -484,6 +509,79 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
 
+    /// Every appended message re-serializes the whole session, into a buffer that
+    /// starts empty and doubles until it fits. This is the ceiling for keeping one
+    /// buffer warm between saves: the same bytes, without the repeated growth,
+    /// copy and fresh page faults.
+    ///
+    /// ```sh
+    /// cargo test -p allpaka-chat --lib --locked --release storage -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "CPU ceiling for session serialization"]
+    fn session_serialization_ceiling() {
+        use crate::types::{Message, Session, Settings};
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "project_id": "default",
+            "mode": "auto",
+            "micro_compact": false
+        }))
+        .unwrap();
+        for (messages, bytes) in [(200usize, 4_000usize), (2_000, 4_000)] {
+            let mut s = Session::new(format!("ses-size-{messages}"), settings.clone());
+            for i in 0..messages {
+                let role = ["user", "assistant", "tool"][i % 3];
+                s.messages
+                    .push(Message::text(role, format!("{i}:{}", "z".repeat(bytes))));
+            }
+            let mut fresh = f64::MAX;
+            let mut warm = f64::MAX;
+            let mut buf: Vec<u8> = Vec::new();
+            for _ in 0..7 {
+                let t = std::time::Instant::now();
+                std::hint::black_box(serde_json::to_vec(&s).unwrap());
+                fresh = fresh.min(t.elapsed().as_secs_f64());
+                let t = std::time::Instant::now();
+                buf.clear();
+                serde_json::to_writer(&mut buf, &s).unwrap();
+                warm = warm.min(t.elapsed().as_secs_f64());
+            }
+            // Same bytes either way, or the comparison is meaningless.
+            buf.clear();
+            serde_json::to_writer(&mut buf, &s).unwrap();
+            assert_eq!(serde_json::to_vec(&s).unwrap(), buf);
+            println!(
+                "{messages} messages: json {} KiB, fresh buffer {:.2} ms, kept buffer {:.2} ms ({:.1}x)",
+                buf.len() / 1024,
+                fresh * 1e3,
+                warm * 1e3,
+                fresh / warm
+            );
+            // The rest of a save: what the durable write around that buffer costs.
+            let dir = std::env::temp_dir().join(format!("allpaka-save-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join(format!("ses-{messages}.json"));
+            let mut write_only = f64::MAX;
+            let mut write_sync = f64::MAX;
+            for _ in 0..7 {
+                let t = std::time::Instant::now();
+                atomic_write_bytes(&file, &buf).unwrap();
+                write_only = write_only.min(t.elapsed().as_secs_f64());
+                let t = std::time::Instant::now();
+                atomic_write_bytes_with_sync(&file, &buf, true).unwrap();
+                write_sync = write_sync.min(t.elapsed().as_secs_f64());
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            println!(
+                "   write {} KiB: without fsync {:.2} ms, with file+parent fsync {:.2} ms",
+                buf.len() / 1024,
+                write_only * 1e3,
+                write_sync * 1e3
+            );
+        }
+    }
     #[test]
     fn catalog_index_reflects_replacements_without_growing_the_catalog() {
         let root =

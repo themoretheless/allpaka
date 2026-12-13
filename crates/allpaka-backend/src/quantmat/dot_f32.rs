@@ -2,6 +2,21 @@
 
 use allpaka_dtype::dequant;
 
+pub(super) fn dot_iq4_nl(row: &[u8], x: &[f32]) -> f32 {
+    use dequant::IQ4_NL_VALUES;
+    let mut total = 0.;
+    for (block, input) in row.chunks_exact(18).zip(x.chunks_exact(32)) {
+        let d = dequant::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+        let mut sum = 0.;
+        for (i, &packed) in block[2..].iter().enumerate() {
+            sum += IQ4_NL_VALUES[(packed & 15) as usize] as f32 * input[i];
+            sum += IQ4_NL_VALUES[(packed >> 4) as usize] as f32 * input[i + 16];
+        }
+        total += d * sum;
+    }
+    total
+}
+
 #[inline(always)]
 pub(super) fn dot_f16(row: &[u8], x: &[f32]) -> f32 {
     #[cfg(target_endian = "little")]
@@ -145,7 +160,7 @@ pub(super) fn dot_q8_0(row: &[u8], x: &[f32]) -> f32 {
         #[cfg(target_arch = "aarch64")]
         // SAFETY: `block` is a 34-byte chunk and `xs` 32 floats, exactly the two
         // 16-byte loads at `block[2..34]` and the 32-float reads the kernel does.
-        let s = unsafe { super::dot_neon::dot_q8_0_block_neon(block, xs) };
+        let s = unsafe { super::dot_neon::dot_q8_0_block_neon::<1>(block, xs, 32)[0] };
         #[cfg(not(target_arch = "aarch64"))]
         let s = {
             let mut s = 0f32;

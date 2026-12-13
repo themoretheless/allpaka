@@ -96,6 +96,14 @@ pub(crate) struct AttnWeights<'a> {
     pub(crate) gate_in_q: bool,
 }
 
+/// A CPU-only Apple Silicon model can use the GGUF activation layouts
+/// directly. Keep the unified Q/K layout for GPU and hybrid execution.
+fn arm_cpu() -> bool {
+    use allpaka_backend::capability::{BackendCapabilities, Feature};
+    cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && !BackendCapabilities::current().supports(Feature::DenseFfn)
+}
+
 pub struct Model<'a> {
     pub config: Config,
     pub(crate) embd: Option<QuantMat<'a>>,
@@ -109,6 +117,7 @@ pub struct Model<'a> {
     pub(crate) output: Option<QuantMat<'a>>,
     /// `base^(-2i/d)` per rotary pair, hoisted out of the per-head loops.
     pub(crate) rope_inv_freq: Vec<f32>,
+    cpu_rope: Option<session::CpuRope>,
     /// The local layers' RoPE frequencies (Gemma 3), empty otherwise.
     pub(crate) rope_inv_freq_swa: Vec<f32>,
     /// Multiplier on the token embedding (Gemma: sqrt(hidden)), else 1.

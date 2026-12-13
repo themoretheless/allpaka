@@ -377,7 +377,13 @@ fn list_models(stream: &TcpStream, runtime: &ServerRuntime) -> Result<()> {
     let data = runtime
         .model_names()
         .into_iter()
-        .map(|id| json!({"id": id, "object": "model", "owned_by": "allpaka"}))
+        .map(|id| {
+            let mut model = json!({"id": id, "object": "model", "owned_by": "allpaka"});
+            if let Some(key) = runtime.file_key(&id) {
+                model["allpaka_file_key"] = json!(key);
+            }
+            model
+        })
         .collect::<Vec<_>>();
     respond(
         &mut stream.try_clone()?,

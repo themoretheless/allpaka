@@ -100,7 +100,10 @@ pub(crate) async fn dispatch_rpc(app: &App, req: &Value) -> Option<Value> {
             };
             match get_session(app, sid) {
                 Ok(shared) => {
-                    let s = shared.lock().unwrap().clone();
+                    let s = shared
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
                     Some(rpc_ok(id, serde_json::to_value(s).unwrap_or(Value::Null)))
                 }
                 Err(_) => Some(rpc_err(id, -32004, "Session not found")),
@@ -146,7 +149,9 @@ pub(crate) async fn dispatch_rpc(app: &App, req: &Value) -> Option<Value> {
                 Err(_) => return Some(rpc_err(id, -32004, "Session not found")),
             };
             let project_id = {
-                let mut s = shared.lock().unwrap();
+                let mut s = shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 s.messages.push(Message::text("user", prompt));
                 s.settings.project_id.clone()
             };
@@ -166,7 +171,9 @@ pub(crate) async fn dispatch_rpc(app: &App, req: &Value) -> Option<Value> {
             );
             match outcome {
                 Ok(_) => {
-                    let s = shared.lock().unwrap();
+                    let s = shared
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let reply = s
                         .messages
                         .iter()

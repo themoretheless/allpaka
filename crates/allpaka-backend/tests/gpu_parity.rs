@@ -20,12 +20,16 @@ const FFN_WIDTH: usize = 256;
 const FFN_GATE_OFF: usize = 12 << 20;
 const FFN_UP_OFF: usize = 16 << 20;
 const FFN_DOWN_OFF: usize = 20 << 20;
+const SMALL_SCALE_OFF: usize = 43 << 20;
 
 /// Every matrix the tests read from the region: type, byte offset, rows, row
 /// width. Their scale fields are tamed once, before the region is attached and
 /// shared, so no test ever writes to it. `check_parity` refuses a matrix that
 /// is not listed here.
 const MATRICES: &[(GgmlType, usize, usize, usize)] = &[
+    (GgmlType::Q5_0, (37 << 20) + (256 << 10), 33, 768),
+    (GgmlType::Iq4Nl, 7 << 20, 65, 1408),
+    (GgmlType::Iq4Nl, 23 << 20, 33, 10944),
     (GgmlType::Q8_0, 0, 64, 1024),
     (GgmlType::Q8_0, 1 << 20, 64, 1024),
     (GgmlType::Q2K, 2 << 20, 48, 1024),
@@ -36,6 +40,9 @@ const MATRICES: &[(GgmlType, usize, usize, usize)] = &[
     (GgmlType::Q2K, 31 << 20, 48, 1024),
     (GgmlType::Q3K, 24 << 20, 48, 1024),
     (GgmlType::Q3K, 26 << 20, 48, 1024),
+    (GgmlType::Q3K, 27 << 20, 49, 1536),
+    (GgmlType::Q3K, 29 << 20, 33, 768),
+    (GgmlType::Q3K, 36 << 20, 17, 4096),
     (GgmlType::Q4K, 4 << 20, 48, 1024),
     (GgmlType::Q4K, 5 << 20, 48, 1024),
     (GgmlType::Q4K, 32 << 20, 48, 1024),
@@ -43,13 +50,24 @@ const MATRICES: &[(GgmlType, usize, usize, usize)] = &[
     (GgmlType::Q4K, 35 << 20, 48, 1024),
     (GgmlType::Q4K, 33 << 20, 48, 768),
     (GgmlType::Q4K, 34 << 20, 48, 768),
+    (GgmlType::Q4K, SMALL_SCALE_OFF, 17, 256),
     (GgmlType::Q5K, 28 << 20, 48, 1024),
     (GgmlType::Q5K, 30 << 20, 48, 1024),
+    (GgmlType::Q5K, 25 << 20, 47, 768),
+    (GgmlType::Q5K, 38 << 20, 64, 4096),
     (GgmlType::Q6K, 6 << 20, 48, 1024),
     (GgmlType::Q6K, 8 << 20, 48, 1024),
-    (GgmlType::Q4K, FFN_GATE_OFF, FFN_WIDTH, FFN_HIDDEN),
-    (GgmlType::Q4K, FFN_UP_OFF, FFN_WIDTH, FFN_HIDDEN),
-    (GgmlType::Q6K, FFN_DOWN_OFF, FFN_HIDDEN, FFN_WIDTH),
+    (GgmlType::Q6K, 9 << 20, 33, 768),
+    (GgmlType::Q6K, 10 << 20, 17, 4096),
+    (GgmlType::Q6K, 11 << 20, 49, 12288),
+    (GgmlType::Q2K, 13 << 20, 4 * 1536, FFN_HIDDEN),
+    (GgmlType::Q2K, 17 << 20, 4 * 1536, FFN_HIDDEN),
+    (GgmlType::Iq4Nl, 21 << 20, 4 * FFN_HIDDEN, 384),
+    (GgmlType::Iq4Nl, 68 << 20, 4 * FFN_HIDDEN, 1536),
+    (GgmlType::Q4K, FFN_GATE_OFF, 4 * FFN_WIDTH, FFN_HIDDEN),
+    (GgmlType::Q4K, FFN_UP_OFF, 4 * FFN_WIDTH, FFN_HIDDEN),
+    (GgmlType::Q6K, FFN_DOWN_OFF, 4 * FFN_HIDDEN, FFN_WIDTH),
+    (GgmlType::Q5K, 22 << 20, 4 * FFN_HIDDEN, FFN_WIDTH),
 ];
 
 /// Leaked page-aligned region the tests attach to the GPU once.
@@ -82,6 +100,15 @@ fn attached_region() -> Option<&'static [u8]> {
             for &(ty, off, rows, n_in) in MATRICES {
                 tame_scales(region, ty, off, rows, n_in);
             }
+            // Only the second 32-value subblock is nonzero. Its high
+            // nibble represents 1. Dividing the half scale by 16 before
+            // widening it would drop the bottom bits of 0x0407.
+            for block in region[SMALL_SCALE_OFF..SMALL_SCALE_OFF + 17 * 144].chunks_exact_mut(144) {
+                block.fill(0);
+                block[..2].copy_from_slice(&0x0407u16.to_le_bytes());
+                block[5] = 1;
+                block[16..48].fill(0x10);
+            }
             init_rope_norm_fixtures(Some(region));
             init_embed_fixtures(Some(region));
             if !gpu::attach(region) {
@@ -109,6 +136,8 @@ fn tame_scales(region: &mut [u8], ty: GgmlType, off: usize, rows: usize, n_in: u
         return;
     }
     let (bb, scale_offs): (usize, &[usize]) = match ty {
+        GgmlType::Q5_0 => (22, &[0]),
+        GgmlType::Iq4Nl => (18, &[0]),
         GgmlType::Q8_0 => (34, &[0]),
         GgmlType::Q2K => (84, &[80, 82]),
         GgmlType::Q3K => (110, &[108]),
@@ -117,11 +146,7 @@ fn tame_scales(region: &mut [u8], ty: GgmlType, off: usize, rows: usize, n_in: u
         GgmlType::Q6K => (210, &[208]),
         _ => unreachable!(),
     };
-    let be = match ty {
-        GgmlType::F32 => 1,
-        GgmlType::Q8_0 => 32,
-        _ => 256,
-    };
+    let be = ty.block_elements().unwrap() as usize;
     let row_bytes = n_in / be * bb;
     // 0.01 in f16.
     let half = 0x211Fu16.to_le_bytes();
@@ -145,22 +170,7 @@ fn check_parity(ty: GgmlType, n_out: usize, n_in: usize, m: usize, off: usize) {
         "{ty:?} {n_out}x{n_in} at {off} is not in MATRICES, so its scales were never tamed"
     );
 
-    let be = match ty {
-        GgmlType::F32 => 1usize,
-        GgmlType::Q8_0 => 32,
-        _ => 256,
-    };
-    let bb = match ty {
-        GgmlType::F32 => 4,
-        GgmlType::Q8_0 => 34,
-        GgmlType::Q2K => 84,
-        GgmlType::Q3K => 110,
-        GgmlType::Q4K => 144,
-        GgmlType::Q5K => 176,
-        GgmlType::Q6K => 210,
-        _ => unreachable!(),
-    };
-    let bytes = n_out * n_in / be * bb;
+    let bytes = ty.expected_bytes(n_out * n_in).unwrap();
     let inside = &region[off..off + bytes];
     let copy = inside.to_vec();
 
@@ -175,14 +185,26 @@ fn check_parity(ty: GgmlType, n_out: usize, n_in: usize, m: usize, off: usize) {
     // CPU now quantises activations to Q8 (an approximation of its own), so
     // it cannot arbitrate the GPU's exact f32 arithmetic.
     //
-    // Batches of 16+ run the tile-matmul kernel, which stages both weights
-    // and activations as HALF (llama.cpp's mul_mm precision). The reference
+    // The short kernels use float through row 16. The larger tiled
+    // kernels stage weights and activations in half. The reference
     // applies the same roundings, so the tolerance stays tight and still
     // catches indexing bugs - a wrong element is orders of magnitude out,
     // half rounding a fraction of a percent.
+    let short = m <= 16
+        && matches!(
+            ty,
+            GgmlType::Q4K
+                | GgmlType::Q5K
+                | GgmlType::Q6K
+                | GgmlType::Q8_0
+                | GgmlType::Q2K
+                | GgmlType::Q3K
+                | GgmlType::Q5_0
+                | GgmlType::Iq4Nl
+        );
     let round = |v: f32| -> f32 {
         use allpaka_backend::ops::f16;
-        if m >= 16 {
+        if m >= 16 && !short {
             f16::to_f32(f16::scalar_from_f32(v))
         } else {
             v
@@ -204,6 +226,95 @@ fn check_parity(ty: GgmlType, n_out: usize, n_in: usize, m: usize, off: usize) {
             (g - w).abs() < 1e-2 + 2e-3 * w.abs(),
             "{ty:?} m={m} element {i}: gpu {g} vs cpu {w}"
         );
+    }
+}
+
+#[test]
+fn short_host_routed_experts_match_single_token_reductions() {
+    let Some(region) = attached_region() else {
+        return;
+    };
+    for (down_ty, down_off, ffn) in [
+        (GgmlType::Q4K, FFN_GATE_OFF, FFN_WIDTH),
+        (GgmlType::Q5K, 22 << 20, FFN_WIDTH),
+        (GgmlType::Q6K, FFN_DOWN_OFF, FFN_WIDTH),
+        (GgmlType::Iq4Nl, 21 << 20, 384),
+        // Expert width, then the two sides of the paired-dot threshold.
+        (GgmlType::Iq4Nl, 68 << 20, 1408),
+        (GgmlType::Iq4Nl, 68 << 20, 1504),
+        (GgmlType::Iq4Nl, 68 << 20, 1536),
+    ] {
+        let hidden = FFN_HIDDEN;
+        let (gate_ty, gate_off, up_off) = if down_ty == GgmlType::Iq4Nl {
+            (GgmlType::Q2K, 13 << 20, 17 << 20)
+        } else {
+            (GgmlType::Q4K, FFN_GATE_OFF, FFN_UP_OFF)
+        };
+        let gate_bytes = gate_ty.expected_bytes(hidden * ffn).unwrap();
+        let down_bytes = down_ty.expected_bytes(hidden * ffn).unwrap();
+        let gate = &region[gate_off..gate_off + 4 * gate_bytes];
+        let up = &region[up_off..up_off + 4 * gate_bytes];
+        let down = &region[down_off..down_off + 4 * down_bytes];
+        let x: Vec<_> = (0..5 * hidden)
+            .map(|i| (i % 67) as f32 * 0.00031 - 0.01)
+            .collect();
+        // Multiple tokens hit an expert. The table order, output row order
+        // and source token order are all different.
+        let tok = [4, 1, 3, 2, 0, 4, 0, 1, 2, 3];
+        let mut req = gpu::GroupedFfnReq {
+            gate: (gate_ty, gate),
+            up: (gate_ty, up),
+            down: (down_ty, down),
+            n_expert: 4,
+            hidden,
+            ffn,
+            groups: &[[1, 3, 2], [3, 5, 5], [0, 0, 3]],
+            x: &x,
+            tok: &tok,
+            total_rows: tok.len(),
+            fused: None,
+            shared: None,
+            route: None,
+        };
+        let got = gpu::ffn_batch_grouped(&req).unwrap();
+        let separate: Vec<_> = [0usize, 0, 0, 1, 1, 3, 3, 3, 3, 3]
+            .into_iter()
+            .zip(tok)
+            .map(|(id, token)| {
+                let t = token as usize;
+                gpu::FfnReq {
+                    gate_ty,
+                    gate_w: &gate[id * gate_bytes..(id + 1) * gate_bytes],
+                    up_ty: gate_ty,
+                    up_w: &up[id * gate_bytes..(id + 1) * gate_bytes],
+                    down_ty,
+                    down_w: &down[id * down_bytes..(id + 1) * down_bytes],
+                    hidden,
+                    ffn,
+                    x: &x[t * hidden..(t + 1) * hidden],
+                    m: 1,
+                }
+            })
+            .collect();
+        let expected: Vec<_> = gpu::ffn_batch(&separate)
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(got.len(), expected.len());
+        for (i, (a, b)) in got.iter().zip(&expected).enumerate() {
+            assert!(
+                a.is_finite() && a.to_bits() == b.to_bits(),
+                "{down_ty:?} at {i}: {a} vs {b}"
+            );
+        }
+        req.groups = &[[0, 0, 9], [1, 8, 2]];
+        assert!(gpu::ffn_batch_grouped(&req).is_none());
+        req.groups = &[[4, 0, 10]];
+        assert!(gpu::ffn_batch_grouped(&req).is_none());
+        req.groups = &[[0, 0, 10]];
+        req.tok = &[0, 0, 1, 2, 3, 4, 3, 1, 0, 5];
+        assert!(gpu::ffn_batch_grouped(&req).is_none());
     }
 }
 
@@ -240,7 +351,7 @@ fn fused_ffn_matches_cpu_reference() {
     )
     .unwrap();
 
-    for m in [1usize, 5] {
+    for m in [1usize, 5, 16] {
         let x: Vec<f32> = (0..m * hidden)
             .map(|i| ((i % 17) as f32 - 8.0) * 0.06)
             .collect();
@@ -278,6 +389,29 @@ fn fused_ffn_matches_cpu_reference() {
 }
 
 #[test]
+fn short_projections_match_cpu_across_tile_boundaries() {
+    // Include an incomplete Q6_K row pair and the transition back to
+    // half-precision matrix multiplication for the seventeenth row.
+    for m in [2, 3, 5, 8, 9, 15, 16, 17] {
+        check_parity(GgmlType::Q2K, 48, 1024, m, 2 << 20);
+        check_parity(GgmlType::Q3K, 33, 768, m, 29 << 20);
+        check_parity(GgmlType::Q5_0, 33, 768, m, (37 << 20) + (256 << 10));
+        check_parity(GgmlType::Q4K, 48, 768, m, 34 << 20);
+        check_parity(GgmlType::Q5K, 47, 768, m, 25 << 20);
+        check_parity(GgmlType::Q6K, 33, 768, m, 9 << 20);
+        check_parity(GgmlType::Q8_0, 64, 1024, m, 0);
+    }
+}
+
+#[test]
+fn iq4_nl_matches_cpu_for_expert_and_dense_widths() {
+    for m in [1, 2, 7, 16, 17, 33, 64, 65] {
+        check_parity(GgmlType::Iq4Nl, 65, 1408, m, 7 << 20);
+        check_parity(GgmlType::Iq4Nl, 33, 10944, m, 23 << 20);
+    }
+}
+
+#[test]
 fn q8_0_matches_cpu_reference() {
     check_parity(GgmlType::Q8_0, 64, 1024, 1, 0);
     check_parity(GgmlType::Q8_0, 64, 1024, 20, 1 << 20);
@@ -305,13 +439,18 @@ fn f32_router_matmul_matches_cpu_reference() {
 fn q3_k_matches_cpu_reference() {
     check_parity(GgmlType::Q3K, 48, 1024, 1, 24 << 20);
     check_parity(GgmlType::Q3K, 48, 1024, 20, 26 << 20);
+    // Six superblocks in the 235B expert down projection, a short final
+    // group, and a full-width projection. Exercise the odd last row too.
+    check_parity(GgmlType::Q3K, 49, 1536, 1, 27 << 20);
+    check_parity(GgmlType::Q3K, 33, 768, 1, 29 << 20);
+    check_parity(GgmlType::Q3K, 17, 4096, 1, 36 << 20);
 }
 
 #[test]
 fn q4_k_matches_cpu_reference() {
     check_parity(GgmlType::Q4K, 48, 1024, 1, 4 << 20);
     check_parity(GgmlType::Q4K, 48, 1024, 20, 5 << 20);
-    // 7 rows split as 4+2+1: the odd tiles, all in one batch.
+    // The short matrix kernel also handles a partial eight-row tile.
     check_parity(GgmlType::Q4K, 48, 1024, 7, 32 << 20);
     // Two full column tiles of the tile-matmul kernel, and an edge tile in
     // both dimensions at once (48 rows x 33 columns over 32-wide tiles).
@@ -325,15 +464,43 @@ fn q4_k_matches_cpu_reference() {
 }
 
 #[test]
+fn short_q4_high_nibbles_retain_small_scales() {
+    let Some(region) = attached_region() else {
+        return;
+    };
+    let weights = &region[SMALL_SCALE_OFF..SMALL_SCALE_OFF + 17 * 144];
+    let expected = 32.0 * allpaka_backend::ops::f16::to_f32(0x0407);
+    for m in [3, 8, 9, 16] {
+        let x = vec![1.0; m * 256];
+        let result = gpu::matvec_batch(&[gpu::MatvecReq {
+            ty: GgmlType::Q4K,
+            w: weights,
+            x: &x,
+            n_in: 256,
+            n_out: 17,
+            m,
+        }])
+        .expect("short Q4_K on Metal");
+        assert_eq!(result[0], vec![expected; 17 * m], "m={m}");
+    }
+}
+
+#[test]
 fn q5_k_matches_cpu_reference() {
     check_parity(GgmlType::Q5K, 48, 1024, 1, 28 << 20);
     check_parity(GgmlType::Q5K, 48, 1024, 20, 30 << 20);
+    check_parity(GgmlType::Q5K, 47, 768, 1, 25 << 20);
+    check_parity(GgmlType::Q5K, 64, 4096, 1, 38 << 20);
 }
 
 #[test]
 fn q6_k_matches_cpu_reference() {
     check_parity(GgmlType::Q6K, 48, 1024, 1, 6 << 20);
     check_parity(GgmlType::Q6K, 48, 1024, 20, 8 << 20);
+    // An incomplete block pair, a vocabulary projection and a dense FFN.
+    check_parity(GgmlType::Q6K, 33, 768, 1, 9 << 20);
+    check_parity(GgmlType::Q6K, 17, 4096, 1, 10 << 20);
+    check_parity(GgmlType::Q6K, 49, 12288, 1, 11 << 20);
 }
 
 struct RopeNormFixtures {
@@ -497,7 +664,7 @@ fn init_rope_norm_fixtures(mut region: Option<&mut [u8]>) -> RopeNormFixtures {
 /// initialisation of `[58 MiB .. 63 MiB]` for the 10-format GPU embed test.
 fn init_embed_fixtures(
     region: Option<&mut [u8]>,
-) -> (usize, usize, usize, usize, usize, usize, [GgmlType; 10]) {
+) -> (usize, usize, usize, usize, usize, usize, [GgmlType; 11]) {
     let hidden = 512usize;
     let vocab = 64usize;
     let n_tokens = 6usize;
@@ -515,6 +682,7 @@ fn init_embed_fixtures(
         GgmlType::F16,
         GgmlType::F32,
         GgmlType::BF16,
+        GgmlType::Iq4Nl,
     ];
     if let Some(rm) = region {
         for (i, c) in rm[norm_off..norm_off + hidden * 4]
@@ -669,7 +837,7 @@ fn rope_norm_end_to_end_gpu_paths_match_cpu() {
     };
 
     // Page-aligned KV cache wrapped for GPU + separate Vec<u16> for CPU.
-    let cap = 64usize;
+    let cap = 256usize;
     let kv_elems = 2 * cap * kv_dim;
     let kv_bytes = (kv_elems * 2 + PAGE - 1) & !(PAGE - 1);
     let kv_layout = std::alloc::Layout::from_size_align(kv_bytes, PAGE).unwrap();
@@ -1040,7 +1208,7 @@ fn rope_norm_end_to_end_gpu_paths_match_cpu() {
         .map(|i| ((i * 43 + 3) % 73) as f32 * 0.02 - 0.72)
         .collect();
     let rope1 = make_ropes(pos1, 1);
-    let out1 = gpu::decode_token(&gpu::TokenReq {
+    let one = gpu::TokenReq {
         layers: std::slice::from_ref(&layer),
         output_norm: &region[on_off..on_off + on_len],
         output: (GgmlType::Q6K, &region[out_off..out_off + out_len], vocab),
@@ -1063,8 +1231,8 @@ fn rope_norm_end_to_end_gpu_paths_match_cpu() {
         pos: pos1,
         scale,
         argmax: false,
-    })
-    .expect("GPU decode_token(m=1, rope_norm=true) must succeed");
+    };
+    let out1 = gpu::decode_token(&one).expect("GPU decode_token(m=1, rope_norm=true) must succeed");
     let gpu::TokenOut::Logits(got_logits1) = out1 else {
         panic!("expected TokenOut::Logits");
     };
@@ -1143,12 +1311,168 @@ fn rope_norm_end_to_end_gpu_paths_match_cpu() {
         }
     }
 
+    // Continue the same KV stream across the matvec / matrix boundary and
+    // both FP32 tiles. Only the last row produces logits, but every row
+    // must be visible to subsequent requests.
+    let mut pos = pos3 + m_v;
+    for m in [2, 3, 8, 9, 15, 16] {
+        let x: Vec<f32> = (0..m * hidden)
+            .map(|i| ((i * 29 + pos) % 71) as f32 * 0.02 - 0.7)
+            .collect();
+        let rope = make_ropes(pos, m);
+        let prompt = gpu::TokenReq {
+            x: &x,
+            rope: &rope,
+            m,
+            pos,
+            ..one
+        };
+        if m == 16 {
+            assert!(gpu::try_prompt_tokens(&gpu::TokenReq {
+                rope: &rope[..rope.len() - 1],
+                ..prompt
+            })
+            .unwrap()
+            .is_none());
+            assert!(gpu::try_decode_token(&prompt).unwrap().is_none());
+        }
+        let Some(gpu::TokenOut::Logits(got)) = gpu::try_prompt_tokens(&prompt).unwrap() else {
+            panic!("short prefill declined {m} rows");
+        };
+        assert_eq!(got.len(), vocab);
+        for (r, row) in x.chunks_exact(hidden).enumerate() {
+            let pairs = &rope[r * (hd / 2)..(r + 1) * (hd / 2)];
+            let (_, want) = cpu_full_step(row, pos + r, pairs, &mut cpu_kv);
+            if r + 1 == m {
+                for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                    assert!(
+                        (g - w).abs() < 2e-2 + 1e-2 * w.abs(),
+                        "short prefill({m} rows at {pos}) logit[{i}]: GPU {g} vs CPU {w}"
+                    );
+                }
+            }
+        }
+        pos += m;
+    }
+
+    // The same Q/K/V shapes also fit two 256-wide query heads sharing
+    // one KV head. With zero Q and K, attention is a simple mean. Repeat
+    // the same 128-row V pattern twice, with all signal in lanes 128..255.
+    // A merge that launches only 128 lanes leaves a stale high half.
+    kv_slice.fill(0);
+    let mut value = [0u16];
+    f16::from_f32(&[0.25], &mut value);
+    for t in 0..cap {
+        if (1..127).contains(&(t % 128)) {
+            for d in 128..256 {
+                let at = (v_off + t * kv_dim + d) * 2;
+                kv_slice[at..at + 2].copy_from_slice(&value[0].to_ne_bytes());
+            }
+        }
+    }
+    let wide = gpu::TokenLayer {
+        q_norm: None,
+        k_norm: None,
+        ..layer
+    };
+    let zeros = vec![0.0; hidden];
+    let attend = |pos| {
+        let req = gpu::TokenReq {
+            layers: std::slice::from_ref(&wide),
+            x: &zeros,
+            pos,
+            n_heads: 2,
+            n_kv_heads: 1,
+            head_dim: 256,
+            scale: 1.0 / 16.0,
+            rope_norm: false,
+            rope: &[[0., 1.]; 32],
+            rot_dim: 64,
+            ..one
+        };
+        let gpu::TokenOut::Logits(logits) = gpu::decode_token(&req).expect("256-wide attention")
+        else {
+            panic!("expected logits");
+        };
+        logits
+    };
+    let reference = attend(127);
+    assert!(reference.iter().any(|x| x.abs() > 1e-3));
+    let _ = attend(0); // overwrite scratch with the all-zero attention result
+    let split = attend(255);
+    for (&got, &want) in split.iter().zip(&reference) {
+        assert!(
+            (got - want).abs() < 1e-4 + 1e-4 * want.abs(),
+            "split head: {got} vs {want}"
+        );
+    }
+
+    // Gemma 3 uses full-width NeoX rotation on both local and global
+    // layers, sandwich norms and GeGLU. The current row has a zero value.
+    // The window includes it, even at a split-attention boundary.
+    let gemma = gpu::TokenLayer {
+        post_attn_norm: Some(&attn_norm_f),
+        post_ffn_norm: Some(&ffn_norm_f),
+        gelu: true,
+        swa_rope: true,
+        ..wide
+    };
+    let local = [[0., 1.]; 128];
+    for (pos, window) in [(127usize, 64usize), (128, 2), (255, 127), (255, 1)] {
+        let req = gpu::TokenReq {
+            layers: std::slice::from_ref(&gemma),
+            x: &zeros,
+            pos,
+            n_heads: 2,
+            n_kv_heads: 1,
+            head_dim: 256,
+            scale: 1. / 16.,
+            rope_norm: false,
+            rope: &local,
+            rot_dim: 256,
+            ..one
+        };
+        assert!(gpu::try_decode_token(&req).unwrap().is_none());
+        let gpu::TokenOut::Logits(got) = gpu::try_decode_token_swa(&req, &local, window)
+            .unwrap()
+            .expect("local attention")
+        else {
+            panic!("expected logits")
+        };
+        let count = (pos + 1 - window..=pos)
+            .filter(|t| (1..127).contains(&(t % 128)))
+            .count();
+        let mean = 0.25 * count as f32 / window as f32;
+        let avg: Vec<_> = (0..512)
+            .map(|i| if i % 256 >= 128 { mean } else { 0. })
+            .collect();
+        let mut x = dot_rows(&wo_r, &avg);
+        ops::rmsnorm(&mut x, &attn_norm_f, eps);
+        let mut h = x.clone();
+        ops::rmsnorm(&mut h, &ffn_norm_f, eps);
+        let mut g = dot_rows(&wg_r, &h);
+        ops::geglu_tanh(&mut g, &dot_rows(&wu_r, &h));
+        let mut f = dot_rows(&wd_r, &g);
+        ops::rmsnorm(&mut f, &ffn_norm_f, eps);
+        for (x, v) in x.iter_mut().zip(f) {
+            *x += v;
+        }
+        ops::rmsnorm(&mut x, &out_norm_f, eps);
+        assert_eq!(got.len(), vocab);
+        for (i, (&a, b)) in got.iter().zip(dot_rows(&out_r, &x)).enumerate() {
+            assert!(
+                (a - b).abs() < 2e-2 + 1e-2 * b.abs(),
+                "window {window} at {pos}, logit {i}: GPU {a} vs CPU {b}"
+            );
+        }
+    }
+
     drop(gpu_kv);
     unsafe { std::alloc::dealloc(kv_ptr, kv_layout) };
 }
 
 #[test]
-fn gpu_embed_decode_token_matches_cpu_for_all_ten_formats() {
+fn gpu_embed_decode_token_matches_cpu_for_all_supported_formats() {
     let Some(region) = attached_region() else {
         return;
     };
@@ -1339,4 +1663,63 @@ fn verify_debug_dense_small_hidden_is_sound() {
     assert!(matches!(out, gpu::TokenOut::Rows { .. }));
     drop(gpu_kv);
     unsafe { std::alloc::dealloc(kv_ptr, kv_layout) };
+}
+
+#[test]
+fn metal_rope_prefix_is_keyed_by_geometry_and_position() {
+    if attached_region().is_none() {
+        return;
+    }
+    fn table(theta: f32, pairs: usize, start: usize, rows: usize) -> Vec<[f32; 2]> {
+        let mut values = vec![[f32::NAN; 2]; pairs * rows];
+        gpu::rope_table(theta, pairs, start, &mut values).expect("valid Metal RoPE request");
+        assert!(values.iter().flatten().all(|x| x.is_finite()));
+        values
+    }
+    let base = 1e6;
+    let full = table(base, 64, 0, 320);
+    assert_eq!(table(base, 64, 0, 7), full[..7 * 64]);
+    assert_eq!(table(base, 64, 120, 7), full[120 * 64..127 * 64]);
+    assert_eq!(&table(base, 64, 0, 640)[..full.len()], full.as_slice());
+    let shorter = table(base, 32, 0, 12);
+    assert_eq!(shorter[32..], table(base, 32, 1, 11));
+    assert_ne!(shorter, full[..12 * 32]);
+    let local = table(1e4, 32, 0, 12);
+    assert_ne!(shorter, local);
+    assert_eq!(local[32..], table(1e4, 32, 1, 11));
+    assert_eq!(table(base, 64, 0, 320), full);
+
+    // Alternate Gemma's two bases across a cache boundary. An extension
+    // requested at position 300 must never serve the rows starting at 0.
+    let global = table(base, 128, 0, 640);
+    let window = table(1e4, 128, 300, 1);
+    assert_ne!(window, global[300 * 128..301 * 128]);
+    assert_eq!(table(base, 128, 299, 7), global[299 * 128..306 * 128]);
+    let end = table(1e4, 128, 555, 1);
+    let local = table(1e4, 128, 0, 640);
+    assert_eq!(window, local[300 * 128..301 * 128]);
+    assert_eq!(end, local[555 * 128..556 * 128]);
+    assert_eq!(table(1e4, 128, 550, 90), local[550 * 128..]);
+    assert_eq!(
+        table(base, 128, 640, 2),
+        table(base, 128, 0, 642)[640 * 128..]
+    );
+    // A request close to the maximum representable position can still
+    // use the last row even though a full 256-row extension would wrap.
+    assert_eq!(table(1e4, 128, u32::MAX as usize - 1, 1).len(), 128);
+
+    let mut one = [[3.0; 2]; 64];
+    for (theta, pairs, offset) in [
+        (f32::NAN, 64, 0),
+        (-1., 64, 0),
+        (0., 64, 0),
+        (base, 0, 0),
+        (base, 16, 0),
+        (base, 256, 0),
+        (base, 64, u32::MAX as usize),
+    ] {
+        assert!(gpu::rope_table(theta, pairs, offset, &mut one).is_none());
+    }
+    assert!(gpu::rope_table(base, 64, 0, &mut one[..63]).is_none());
+    assert_eq!(one, [[3.; 2]; 64]);
 }

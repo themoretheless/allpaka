@@ -31,7 +31,7 @@ impl TurnGuardrails {
             .map(|prepared| Arc::new(prepared.clone()));
         let mut guarded_input = None;
         if let Some(prepared) = &guardrails {
-            let text = last_user_text(&s.lock().unwrap())
+            let text = last_user_text(&s.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
                 .unwrap_or_default()
                 .to_string();
             enforce_guardrail(prepared.input(&text)?, trace, parent_span)?;

@@ -244,4 +244,40 @@ mod tests {
         assert!(exact_prefix_snapshot(&mut cache, first, &[1, 2]).is_none());
         assert!(exact_prefix_snapshot(&mut cache, second, &[1, 2, 3]).is_none());
     }
+
+    #[test]
+    fn partial_hits_restore_the_deepest_checkpoint_below_the_resident_prefix() {
+        let mut cache = PrefixCache::new(4096);
+        let namespace = model_prefix_namespace("hybrid");
+        for (tokens, logits) in [(4usize, 4.0f32), (8, 8.0)] {
+            cache.insert(
+                prefix_key(namespace, &(0..tokens as u32).collect::<Vec<_>>()),
+                PrefixSnap {
+                    tokens,
+                    // A recurrent-state checkpoint is what a hybrid model
+                    // restores; its KV is already resident in the session.
+                    ssm_state: Some(vec![logits]),
+                    logits: Arc::from([logits]),
+                },
+                64,
+            );
+        }
+        let prompt: Vec<u32> = (0..12).collect();
+        let hit = resident_prefix_snapshot(&mut cache, namespace, &prompt[..12]).unwrap();
+        assert_eq!(hit.tokens, 8);
+        assert_eq!(&*hit.logits, &[8.0]);
+        let hit = resident_prefix_snapshot(&mut cache, namespace, &prompt[..6]).unwrap();
+        assert_eq!(hit.tokens, 4);
+        // A shorter resident prefix than the deepest checkpoint must not
+        // restore state beyond the KV it can pair with.
+        assert!(resident_prefix_snapshot(&mut cache, namespace, &prompt[..3]).is_none());
+        // Only an exact, full-length match skips prefill entirely.
+        assert!(exact_prefix_snapshot(&mut cache, namespace, &prompt[..12]).is_none());
+        assert_eq!(
+            exact_prefix_snapshot(&mut cache, namespace, &prompt[..8])
+                .unwrap()
+                .tokens,
+            8
+        );
+    }
 }

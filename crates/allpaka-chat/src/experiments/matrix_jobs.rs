@@ -113,7 +113,10 @@ impl Manager {
         if bytes.len() > MAX_BYTES {
             bail!("Matrix job exceeds 2 MiB");
         }
-        let _lock = self.writes.lock().unwrap();
+        let _lock = self
+            .writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let path = self.path(&job.id)?;
         if !path.try_exists()? {
             let ids = self.ids()?;
@@ -222,7 +225,10 @@ impl Manager {
         mut job: Job,
         prepared: Vec<(Start, Snapshot, provider::Provider)>,
     ) -> Result<Value> {
-        let mut active = self.active.lock().unwrap();
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if active.contains_key(&job.id) || active.len() >= 2 {
             bail!("Matrix job already active or two jobs are running");
         }
@@ -259,7 +265,13 @@ impl Drop for JobGuard {
         if let Err(error) = self.manager.save(&self.job) {
             eprintln!("Matrix job persistence failed: {error}");
         }
-        if let Some(token) = self.manager.active.lock().unwrap().remove(&self.job.id) {
+        if let Some(token) = self
+            .manager
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.job.id)
+        {
             token.close();
         }
     }
@@ -379,7 +391,13 @@ async fn execute_job(
                 verify_variant(&run, &request, &snapshot)?;
                 break;
             }
-            if !app.experiments.active.lock().unwrap().contains_key(&id) {
+            if !app
+                .experiments
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&id)
+            {
                 let final_run = app.experiments.load(&id)?;
                 if final_run.status == RunStatus::Running {
                     bail!("Experiment stopped without a terminal receipt");
@@ -516,7 +534,11 @@ pub(crate) async fn cancel(
     crate::blocking(move || {
         let result = (|| -> Result<Value> {
             app.matrix_jobs.load(&id)?;
-            let active = app.matrix_jobs.active.lock().unwrap();
+            let active = app
+                .matrix_jobs
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let requested = active.get(&id).is_some_and(CancelToken::cancel_active);
             Ok(json!({"cancel_requested":requested}))
         })();
@@ -590,7 +612,13 @@ pub(crate) async fn retry(
             ) {
                 bail!("Only interrupted, failed or cancelled jobs can be retried");
             }
-            if app.matrix_jobs.active.lock().unwrap().contains_key(&id) {
+            if app
+                .matrix_jobs
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&id)
+            {
                 bail!("Original matrix job is still active");
             }
             let prepared = prepare(&app, &original.project_id, &original.variants)?;
@@ -610,7 +638,13 @@ pub(crate) async fn retry(
             for (index, (request, snapshot, _)) in prepared.iter().enumerate() {
                 let mut reusable = false;
                 if let Some(run_id) = original.run_ids[index].as_ref() {
-                    if app.experiments.active.lock().unwrap().contains_key(run_id) {
+                    if app
+                        .experiments
+                        .active
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .contains_key(run_id)
+                    {
                         bail!("Original experiment is still active");
                     }
                     if app.experiments.path(run_id)?.exists() {

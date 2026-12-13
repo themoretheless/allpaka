@@ -79,6 +79,8 @@ pub(crate) enum Value {
     Str(String),
     /// A string array the caller asked to keep (vocabulary, merges).
     StrArray(Vec<String>),
+    /// SentencePiece merge priorities. Each score corresponds to a vocabulary ID.
+    Scores(Vec<f32>),
     /// A small u32 array (rope dimension sections and the like); large
     /// arrays are still skipped rather than materialised.
     U32Array(Vec<u32>),
@@ -112,6 +114,7 @@ impl Value {
             }
             Value::Str(v) => format!("\"{v}\""),
             Value::StrArray(items) => format!("[{} strings]", items.len()),
+            Value::Scores(items) => format!("[{} scores]", items.len()),
             Value::U32Array(items) => {
                 let head = items
                     .iter()
@@ -135,7 +138,7 @@ pub(crate) struct Header {
     /// offsets in the table are relative to this.
     pub data_offset: u64,
     /// The vocabulary pieces, materialised despite their size because the
-    /// tokenizer needs them. Every other array is still skipped.
+    /// tokenizer needs them.
     pub tokens: Option<Vec<String>>,
     /// BPE merge rules, in rank order.
     pub merges: Option<Vec<String>>,
@@ -172,6 +175,13 @@ impl Header {
     pub(crate) fn field_u32_arr(&self, key: &str) -> Option<&[u32]> {
         match self.field(key)? {
             Value::U32Array(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn scores(&self) -> Option<&[f32]> {
+        match self.field("tokenizer.ggml.scores")? {
+            Value::Scores(values) => Some(values),
             _ => None,
         }
     }
@@ -217,8 +227,20 @@ pub(crate) fn parse(r: &mut (impl Read + Seek)) -> Result<Header> {
 
     for i in 0..kv_count {
         let key = read_string(r).map_err(|e| e.with_context(format!("reading key {i}")))?;
-        let keep_array = key == "tokenizer.ggml.tokens" || key == "tokenizer.ggml.merges";
-        let value = read_value(r, keep_array)
+        // Avoid materialising the extra token-type table for byte-level BPE.
+        // Metadata order is arbitrary, so keep the array if model is still unknown.
+        let key_to_keep = if matches!(
+            key.as_str(),
+            "tokenizer.ggml.scores" | "tokenizer.ggml.token_type"
+        ) && field_index
+            .get("tokenizer.ggml.model")
+            .is_some_and(|i| matches!(&fields[*i].1, Value::Str(model) if model != "llama"))
+        {
+            ""
+        } else {
+            &key
+        };
+        let value = read_value(r, key_to_keep)
             .map_err(|e| e.with_context(format!("reading value for {key:?}")))?;
         if let Value::StrArray(items) = value {
             if key == "tokenizer.ggml.tokens" {
@@ -368,7 +390,7 @@ pub fn read(path: &Path) -> Result<GgufInfo> {
 
 const MAX_ARRAY_DEPTH: usize = 32;
 
-fn read_value(r: &mut (impl Read + Seek), keep_array: bool) -> Result<Value> {
+fn read_value(r: &mut (impl Read + Seek), key: &str) -> Result<Value> {
     let kind = read_u32(r)?;
     Ok(match kind {
         0 => Value::Uint(read_exact_n::<1>(r)?[0] as u64),
@@ -380,7 +402,7 @@ fn read_value(r: &mut (impl Read + Seek), keep_array: bool) -> Result<Value> {
         6 => Value::Float(f32::from_le_bytes(read_exact_n::<4>(r)?) as f64),
         7 => Value::Int(read_exact_n::<1>(r)?[0] as i64),
         8 => Value::Str(read_string(r)?),
-        9 if keep_array => {
+        9 if matches!(key, "tokenizer.ggml.tokens" | "tokenizer.ggml.merges") => {
             let elem_type = read_u32(r)?;
             if elem_type != 8 {
                 return Err(GgufError::Format(format!(
@@ -403,8 +425,19 @@ fn read_value(r: &mut (impl Read + Seek), keep_array: bool) -> Result<Value> {
         9 => {
             let elem_type = read_u32(r)?;
             let len = read_u64(r)?;
-            if elem_type == 4 && len <= 1024 {
-                let mut items = Vec::with_capacity(len as usize);
+            if key == "tokenizer.ggml.scores" && elem_type == 6 && len <= 4 << 20 {
+                let mut items = Vec::with_capacity(len.min(65536) as usize);
+                for _ in 0..len {
+                    items.push(f32::from_le_bytes(read_exact_n::<4>(r)?));
+                }
+                return Ok(Value::Scores(items));
+            }
+            if (elem_type == 4 && len <= 1024)
+                || (key == "tokenizer.ggml.token_type"
+                    && matches!(elem_type, 4 | 5)
+                    && len <= 4 << 20)
+            {
+                let mut items = Vec::with_capacity(len.min(65536) as usize);
                 for _ in 0..len {
                     items.push(read_u32(r)?);
                 }

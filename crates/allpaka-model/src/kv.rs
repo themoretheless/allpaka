@@ -128,7 +128,7 @@ pub struct SsmCache {
     /// accepted prefix - without a replay.
     slot_shared: Option<allpaka_backend::gpu::SharedRegion>,
     slot_store: Option<Region>,
-    slots_armed: bool,
+    slots_armed: Option<usize>,
     pub conv_channels: usize,
     pub d_conv: usize,
     pub dt_rank: usize,
@@ -183,7 +183,7 @@ impl SsmCache {
             shared,
             slot_store: None,
             slot_shared: None,
-            slots_armed: false,
+            slots_armed: None,
             conv_channels,
             d_conv,
             dt_rank,
@@ -220,12 +220,26 @@ impl SsmCache {
             self.slot_shared = unsafe { allpaka_backend::gpu::wrap_region(store.as_bytes()) };
             self.slot_store = Some(store);
         }
-        self.slots_armed = true;
+        self.slots_armed = Some(slots);
     }
 
     /// Stop writing slots (the next plain prefill leaves them stale).
     pub fn disarm_slots(&mut self) {
-        self.slots_armed = false;
+        self.slots_armed = None;
+    }
+
+    /// CPU and GPU verification both write one full slot per row. Check
+    /// the armed count even when a larger allocation happens to be reused.
+    pub(crate) fn slots_fit(&self, rows: usize) -> bool {
+        self.slots_armed.is_none_or(|count| rows <= count)
+    }
+
+    pub(crate) fn needs_host_slots(&self) -> bool {
+        self.recording_slots() && self.slot_shared.is_none()
+    }
+
+    pub(crate) fn recording_slots(&self) -> bool {
+        self.slots_armed.is_some()
     }
 
     /// Both GPU regions in one borrow for the fused prefill: the state
@@ -247,9 +261,7 @@ impl SsmCache {
 
     /// The wrapped slot buffer and the slot stride in elements, when armed.
     pub fn slots_region(&self) -> Option<(&allpaka_backend::gpu::SharedRegion, usize)> {
-        if !self.slots_armed {
-            return None;
-        }
+        self.slots_armed?;
         Some((self.slot_shared.as_ref()?, self.total_elems()))
     }
 
@@ -302,7 +314,7 @@ impl SsmCache {
                 allpaka_backend::gpu::upload_region_range(sh, 0, bytes);
             }
         }
-        self.slots_armed = false;
+        self.slots_armed = None;
     }
 
     fn floats(&self) -> &[f32] {
@@ -383,9 +395,7 @@ impl SsmCache {
         usize,
         usize,
     )> {
-        if !self.slots_armed {
-            return None;
-        }
+        self.slots_armed?;
         let slot = self.slot_of(li);
         let n_conv = (self.d_conv - 1) * self.conv_channels;
         let n_state = self.dt_rank * self.d_state * self.d_state;
@@ -519,6 +529,9 @@ pub fn slot_tail_rows(capacity: usize) -> usize {
 }
 
 impl KvCache {
+    /// Both keys and values in the attention cache use this storage format.
+    pub const FORMAT: &'static str = "f16";
+
     pub(crate) fn backing_bytes(&self) -> usize {
         self.store.layout.size()
     }
@@ -989,6 +1002,20 @@ mod tests {
             .slot_store
             .as_ref()
             .is_some_and(|s| !s.as_bytes().is_empty()));
+    }
+
+    #[test]
+    fn rollback_limit_follows_rearming_even_when_the_allocation_is_reused() {
+        let mut ssm = SsmCache::new(2, 3, 8, 2, 4);
+        assert!(ssm.slots_fit(8));
+        ssm.arm_slots(8);
+        assert!(ssm.slots_fit(8));
+        assert!(!ssm.slots_fit(9));
+        ssm.arm_slots(2);
+        assert!(ssm.slots_fit(2));
+        assert!(!ssm.slots_fit(3));
+        ssm.disarm_slots();
+        assert!(ssm.slots_fit(8));
     }
 
     /// Rollback slots are handed out as `&[f32]` before any row writes them,

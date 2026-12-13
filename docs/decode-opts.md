@@ -16,7 +16,7 @@ tok/s) and keep Qwen MoE wins from regressing.
 | `ALLPAKA_Q4_NR0` / `Q5_NR0` / `Q8_NR0` | 2 | `{1,2,4}` | rows/SIMD-group for `_mv` kernels. Micro/e2e: **leave at 2** (Q8[4096×1408] peaks at NR0=2; 1/4 regress or noise) |
 | `ALLPAKA_SHARED_TAIL` | OFF | `=1` | fold GLM shared Q8_0 down into indexed expert down (−21 disp/tok). **tok/s noise** vs concurrent separate down |
 | `ALLPAKA_SHARED_STAGGER` | OFF | `=1` | GLM: expert Q4 gate/up → barrier → expert Q8 down ∥ shared Q5 gate/up → barrier → shared Q8 down. **Unmeasured in-agent** (Metal=nil); enable for Terminal A/B via `scripts/glm-ab-stagger.sh`. Off under `SHARED_TAIL` |
-| `ALLPAKA_MV_TG` | 128 | `{64,128,256}` | matvec threadgroup size (geometry only; NR0 stays 2) |
+| `ALLPAKA_MV_TG` | 64 for dense single-token decode, 128 otherwise | `{64,128,256}` | Override matvec threadgroup size for both paths. The row reduction is unchanged. |
 | `ALLPAKA_MV_ID` | **ON** | `=0` | llama `mul_mv_id` grid for INDEXED Q4/Q8 `_mv` (`grid.z = slots`). Flat 1D opt-out for A/B |
 | dense SwiGLU fuse | **OFF** | `ALLPAKA_SWFUSE=1` | same `SWIGLU_X` as MoE on the one dense FFN layer; q8_0 measures 0.99x, so nothing is lost by leaving it off |
 
@@ -78,8 +78,10 @@ scripts/glm-ab-stagger.sh
 # compares MV_ID on/off, SHARED_STAGGER=1, llama
 ```
 
-Ship rule: keep `MV_ID` default ON only if cool GLM decode ≥ llama; otherwise
-`ALLPAKA_MV_ID=0` (or revert) and Metal-capture Q8/Q4 in-graph BW — no new fuse knobs.
+Use the paired GLM measurements to choose the faster `MV_ID` setting.
+Qualification requires at least 1.01× llama.cpp for prefill and 1.15× for
+decode on a cool machine. If either phase misses, capture the in-graph
+Q8/Q4 bandwidth before trying further fusion.
 MEGA stays disabled (`mega_enabled()` is always false): its in-kernel
 `mega_sync` busy-waited on a device `atomic_uint` across threadgroups and froze
 the Mac. Judge progress on cool-machine sustained A/B, not hot paired runs.

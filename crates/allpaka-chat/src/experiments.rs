@@ -800,7 +800,10 @@ impl Manager {
         if bytes.len() > MAX_RUN_BYTES {
             bail!("Experiment artifact exceeds 32 MiB");
         }
-        let _writer = self.writes.lock().unwrap();
+        let _writer = self
+            .writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let path = self.path(&run.id)?;
         if !path.try_exists()? {
             let mut count = 0usize;
@@ -827,7 +830,13 @@ impl Manager {
                 let file_len = file_meta.len();
                 let file_mtime = file_meta.modified().ok();
                 let weight = if let Some((_, _, cached_weight)) = file_mtime
-                    .and_then(|_| self.reservations.lock().unwrap().get(id).copied())
+                    .and_then(|_| {
+                        self.reservations
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .get(id)
+                            .copied()
+                    })
                     .filter(|(cl, cm, _)| *cl == file_len && *cm == file_mtime)
                 {
                     cached_weight
@@ -995,7 +1004,10 @@ impl Manager {
     ) -> Result<Run> {
         validate(&request, &snapshot)?;
         request.metrics.sort();
-        let mut active = self.active.lock().unwrap();
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if active.len() >= 4 {
             bail!("Four experiments are already running");
         }
@@ -1082,7 +1094,13 @@ impl Drop for RunGuard {
         if let Err(e) = self.manager.save(&self.run) {
             eprintln!("Experiment persistence failed: {e}");
         }
-        if let Some(token) = self.manager.active.lock().unwrap().remove(&self.run.id) {
+        if let Some(token) = self
+            .manager
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.run.id)
+        {
             token.close();
         }
         self.manager.notify.notify_waiters();

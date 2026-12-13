@@ -63,6 +63,9 @@ jobs:
         # tests too, run this workflow on a self-hosted runner that has
         # models/qwen3-0.6b-Q8_0.gguf and RAG_MCP_BIN/RAG_DB_PATH set.
 
+      - name: llama.cpp throughput target tests
+        run: python3 scripts/test-llama-target.py
+
       - name: CLI without default features
         run: cargo build -p allpaka-cli --no-default-features
 
@@ -70,6 +73,9 @@ jobs:
         run: |
           node --check crates/allpaka-chat/web/app.js
           node --check crates/allpaka-chat/web/harness-ext.js
+          node --check crates/allpaka-chat/web/coordinator.js
+          node --check crates/allpaka-chat/web/swarm-teams.js
+          node --check crates/allpaka-chat/web/studio-client.js
           node scripts/test-studio-content.cjs
           node scripts/test-studio-key-save.cjs
           bash scripts/studio-ui-tests/run.sh
@@ -86,7 +92,36 @@ jobs:
           python3 scripts/test-studio-callback-ci.py
           python3 scripts/test-studio-guardrails.py
           python3 scripts/test-studio-online-worker.py
+          python3 scripts/test-studio-pair.py
           python3 scripts/test-distributed.py
+
+  # The desktop apps are separate workspaces: their window stacks (wry/tao,
+  # Forma) must not reach headless inference builds. They still gate the
+  # packaged bundles, so compile and test them here with their own locks.
+  desktop:
+    runs-on: macos-latest
+    env:
+      RUSTFLAGS: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            apps/model-manager/target
+            apps/studio/target
+          key: desktop-${{ runner.os }}-${{ hashFiles('apps/studio/Cargo.lock', 'apps/model-manager/Cargo.lock') }}
+          restore-keys: desktop-${{ runner.os }}-
+
+      - name: Model manager tests
+        run: cargo test --locked --manifest-path apps/model-manager/Cargo.toml
+
+      - name: Studio window host tests
+        run: cargo test --locked --manifest-path apps/studio/Cargo.toml
 
   # Опциональный разбор отказа. Показывает, почему упало, и предлагает команды;
   # сам ничего не чинит. Раскомментируйте, чтобы получать отчёт артефактом.

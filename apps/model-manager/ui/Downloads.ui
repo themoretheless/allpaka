@@ -1,0 +1,198 @@
+component Downloads {
+    contextType: 'crate::DownloadsVm';
+
+    // Studio preview values. The native form observes the Rust view model.
+    state window_width: Int = 992;
+    state window_height: Int = 688;
+    state light: Bool = false;
+    state tab: String = 'catalog';
+    state provider: String = 'hf';
+    state search_hint: String = 'Поиск по модели, квантизации или автор/репозиторий';
+    state running_title: String = 'Работают';
+    state probe_text: String = 'Проверить запуск';
+    state checking: Bool = false;
+    state show_origin: Bool = true;
+    state origin_text: String = 'Открыть · Hugging Face';
+    state queue_title: String = 'Загрузки';
+    state library_title: String = 'На диске';
+    state query: String = '';
+    state heading: String = 'Каталог GGUF  ·  29';
+    state storage: String = 'Папка моделей';
+    state free: String = 'Место на диске';
+    state show_repo: Bool = false;
+    state several_indexes: Bool = false;
+    state repo_busy: Bool = false;
+    state repo_text: String = 'Открыть';
+    state more: Bool = false;
+    state previous: Bool = false;
+    state selected: Bool = true;
+    state expanded: Bool = true;
+    state transfer: Bool = false;
+    state progress: Int = 1;
+    state note: String = '';
+    state subnote: String = '';
+    state can_cancel: Bool = false;
+    state ready: Bool = false;
+    state cancel_text: String = 'Отменить загрузку';
+    state hash: String = 'SHA-256   9465e63a22ad…';
+    state revision: String = 'Ревизия   23749fefcc72';
+    state stats: String = '1 файл GGUF';
+    state idle_text: String = 'Выберите модель в каталоге';
+    state idle_action: String = 'Перейти в каталог';
+    state empty: String = 'Модели не найдены';
+    // Ask Studio to evaluate the list expression. A bare array default is coerced to text.
+    state items: List = true ? [
+        { id: 'qwen', title: 'Qwen3 0.6B', detail: 'Q8_0  ·  Qwen', size: '610 МиБ', accessible: 'Qwen3 0.6B · Q8_0  ·  Qwen · 610 МиБ', selected: true },
+        { id: 'gemma', title: 'Gemma 3 270M IT', detail: 'Q6_K  ·  unsloth', size: '270 МиБ', accessible: 'Gemma 3 270M IT · Q6_K  ·  unsloth · 270 МиБ', selected: false },
+        { id: 'smol', title: 'SmolLM2 360M Instruct', detail: 'Q8_0  ·  bartowski', size: '369 МиБ', accessible: 'SmolLM2 360M Instruct · Q8_0  ·  bartowski · 369 МиБ', selected: false },
+        { id: 'llama', title: 'Llama 3.2 1B Instruct', detail: 'Q4_K_M  ·  bartowski', size: '770 МиБ', accessible: 'Llama 3.2 1B Instruct · Q4_K_M  ·  bartowski · 770 МиБ', selected: false },
+        { id: 'gem1', title: 'Gemma 3 1B IT', detail: 'Q4_K_M  ·  unsloth', size: '769 МиБ', accessible: 'Gemma 3 1B IT · Q4_K_M  ·  unsloth · 769 МиБ', selected: false },
+        { id: 'coder', title: 'Qwen2.5 Coder 0.5B Instruct', detail: 'Q8_0  ·  bartowski', size: '506 МиБ', accessible: 'Qwen2.5 Coder 0.5B Instruct · Q8_0  ·  bartowski · 506 МиБ', selected: false }
+    ] : [];
+    state title: String = 'Qwen3 0.6B';
+    state source: String = 'Qwen/Qwen3-0.6B-GGUF';
+    state quant: String = 'Q8_0  ·  610 МиБ';
+    state status: String = 'Можно скачать';
+    state action: String = 'Скачать  ·  610 МиБ';
+
+    tokens {
+        light.canvas: #f4f1ea;
+        dark.canvas: #1f1e1b;
+        light.text: #252420;
+        dark.text: #efece4;
+        light.muted: #635e55;
+        dark.muted: #bcb6ab;
+        light.accent: #913d0c;
+        dark.accent: #ffae75;
+        gap: 16;
+    }
+    Column {
+        width: state.window_width; height: state.window_height; clip: true;
+        padding: 24; gap: tokens.gap;
+        background: state.light ? tokens.light.canvas : tokens.dark.canvas;
+
+        Row {
+            height: 40; gap: 8;
+            Mark { width: 32; height: 32; }
+            Caption { width: *; height: 32; text: 'Allpaka'; fontSize: 24; color: state.light ? tokens.light.text : tokens.dark.text; }
+            Section { key: 'catalog'; text: 'Каталог'; width: 94; height: 36; value: 'catalog'; group <-> state.tab; changed -> state.navigate(); }
+            Section { key: 'queue'; text: state.queue_title; width: 116; height: 36; value: 'queue'; group <-> state.tab; changed -> state.navigate(); }
+            Section { key: 'library'; text: state.library_title; width: 116; height: 36; value: 'library'; group <-> state.tab; changed -> state.navigate(); }
+            Section { key: 'running'; text: state.running_title; width: 116; height: 36; value: 'running'; group <-> state.tab; changed -> state.navigate(); }
+            Button { key: 'theme'; width: 116; height: 36; text: state.light ? 'Тёмная тема' : 'Светлая тема'; clicked -> state.toggle_theme(); }
+        }
+
+        Row {
+            height: *; gap: tokens.gap;
+            Column {
+                width: *; gap: 12;
+                if state.tab == 'catalog' {
+                    Row {
+                        height: 34; gap: 4;
+                        Section { key: 'hf'; text: 'Hugging Face'; width: 114; height: 34; value: 'hf'; group <-> state.provider; changed -> state.change_provider(); }
+                        Section { key: 'ms'; text: 'ModelScope'; width: 106; height: 34; value: 'ms'; group <-> state.provider; changed -> state.change_provider(); }
+                        Section { key: 'ollama'; text: 'Ollama'; width: 84; height: 34; value: 'ollama'; group <-> state.provider; changed -> state.change_provider(); }
+                        Section { key: 'https'; text: 'HTTPS'; width: 80; height: 34; value: 'https'; group <-> state.provider; changed -> state.change_provider(); }
+                    }
+                }
+                Row {
+                    height: 40; gap: 8;
+                    Filter { key: 'search'; placeholder: state.search_hint; width: *; height: 40; value <-> state.query; changed -> state.filter(); submitted -> state.lookup(); }
+                    if state.tab == 'library' || state.tab == 'running' {
+                        Button { key: 'reload'; text: 'Обновить'; width: 98; height: 40; clicked -> state.reload(); }
+                    }
+                    if state.show_repo {
+                        Button { key: 'repo'; text: state.repo_text; width: 98; height: 40; disabled: state.repo_busy; clicked -> state.lookup(); }
+                    }
+                    if state.several_indexes {
+                        Button { key: 'nextIndex'; text: 'Следующий'; width: 108; height: 40; clicked -> state.next_index(); }
+                    }
+                    if state.query != '' && !state.show_repo {
+                        Button { key: 'clear'; text: 'Сбросить'; width: 100; height: 40; clicked -> state.clear(); }
+                    }
+                }
+                Row {
+                    height: 28; gap: 8;
+                    Caption { key: 'headingLabel'; text: state.heading; width: *; height: 24; fontSize: 16; }
+                    if state.previous {
+                        Button { key: 'previous'; text: 'Назад'; width: 72; height: 28; clicked -> state.previous_page(); }
+                    }
+                    if state.more {
+                        Button { key: 'next'; text: 'Дальше'; width: 80; height: 28; clicked -> state.next_page(); }
+                    }
+                }
+                Scroll {
+                    key: 'results'; height: *;
+                    Column {
+                        gap: 4;
+                        for item in state.items key item.id {
+                            ModelRow {
+                                key: 'choice'; width: *; height: 64;
+                                text: item.accessible;
+                                title: item.title; detail: item.detail; size: item.size;
+                                selected <-> item.selected;
+                                changed -> state.choose();
+                            }
+                        } empty {
+                            Caption { key: 'emptyLabel'; width: *; text: state.empty; height: 48; color: state.light ? tokens.light.muted : tokens.dark.muted; }
+                        }
+                    }
+                }
+            }
+
+            Stack {
+                width: 328;
+                Panel { width: *; height: *; }
+                Column {
+                    padding: 20; gap: 8;
+                    if state.selected {
+                        Caption { width: 288; key: 'variant'; text: state.quant; color: state.light ? tokens.light.accent : tokens.dark.accent; height: 20; fontSize: 14; }
+                        Caption { width: 288; key: 'modelTitle'; text: state.title; height: 28; fontSize: 18; }
+                        Caption { width: 288; fontSize: 13; height: 20; color: state.light ? tokens.light.muted : tokens.dark.muted; key: 'source'; text: state.source; }
+                        Caption { width: 288; key: 'stats'; text: state.stats; height: 20; }
+                        if state.expanded {
+                            Caption { width: 288; fontSize: 13; height: 20; color: state.light ? tokens.light.muted : tokens.dark.muted; key: 'revision'; text: state.revision; }
+                            Caption { width: 288; fontSize: 13; height: 20; color: state.light ? tokens.light.muted : tokens.dark.muted; key: 'checksum'; text: state.hash; }
+                        }
+                        if state.expanded && state.show_origin {
+                            Button { width: 288; height: 36; key: 'origin'; text: state.origin_text; clicked -> state.origin(); }
+                        }
+                        Column { height: *; }
+                        Caption { width: 288; key: 'statusLine'; text: state.status; height: 24; }
+                        if state.transfer {
+                            Progress { width: 288; key: 'progress'; height: 6; text: state.status; filled: state.progress; }
+                        }
+                        if state.note != '' {
+                            Caption { width: 288; fontSize: 13; height: 20; color: state.light ? tokens.light.muted : tokens.dark.muted; key: 'note'; text: state.note; }
+                        }
+                        if state.subnote != '' {
+                            Caption { width: 288; fontSize: 13; height: 20; color: state.light ? tokens.light.muted : tokens.dark.muted; key: 'subnote'; text: state.subnote; }
+                        }
+                        Button { width: 288; height: 40; primary: true; key: 'mainAction'; text: state.action; clicked -> state.perform(); }
+                        if state.can_cancel {
+                            Button { width: 288; height: 36; key: 'cancel'; text: state.cancel_text; clicked -> state.cancel(); }
+                        }
+                        if state.ready {
+                            Row {
+                                width: 288; height: 36; gap: 8;
+                                Button { width: 156; height: 36; key: 'probe'; text: state.probe_text; disabled: state.checking; clicked -> state.probe(); }
+                                Button { width: 124; height: 36; key: 'copyPath'; text: 'Копировать путь'; clicked -> state.copy_path(); }
+                            }
+                        }
+                    } else {
+                        Caption { width: 288; text: state.idle_text; height: 36; }
+                        Button { width: 288; height: 40; primary: true; key: 'goCatalog'; text: state.idle_action; clicked -> state.show_catalog(); }
+                        Column { height: *; }
+                    }
+                }
+            }
+        }
+
+        Row {
+            height: 36; gap: 12;
+            Caption { key: 'storageLabel'; width: *; text: state.storage; color: state.light ? tokens.light.muted : tokens.dark.muted; }
+            Caption { key: 'freeLabel'; width: 176; text: state.free; color: state.light ? tokens.light.muted : tokens.dark.muted; }
+            Button { key: 'folderButton'; width: 152; height: 36; text: 'Открыть папку'; clicked -> state.folder(); }
+        }
+    }
+}

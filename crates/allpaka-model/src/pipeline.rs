@@ -32,6 +32,12 @@ enum Request {
         key: String,
         context: usize,
     },
+    /// Replace the connection's session on the same TCP connection. The gateway
+    /// keeps idle stage connections across HTTP requests, so a new request
+    /// reuses the sockets and only pays one metadata round trip.
+    Reset {
+        context: usize,
+    },
     Token {
         position: usize,
         token: u32,
@@ -213,6 +219,10 @@ impl WireFrame for Request {
                 write_u32(out, *m as u32);
                 write_f32_slice(out, values);
             }
+            Request::Reset { context } => {
+                write_u8(out, 6);
+                write_u64(out, *context as u64);
+            }
         }
     }
 
@@ -250,6 +260,9 @@ impl WireFrame for Request {
                     values,
                 }
             }
+            6 => Request::Reset {
+                context: read_u64(&mut bytes)? as usize,
+            },
             other => bail!("unknown pipeline request tag {other}"),
         };
         if !bytes.is_empty() {
@@ -389,7 +402,7 @@ pub fn serve_connection(
     {
         bail!("stage metadata does not match model");
     }
-    let context = match receive_limited::<Request>(&mut stream, MAX_OPEN_FRAME)? {
+    let mut context = match receive_limited::<Request>(&mut stream, MAX_OPEN_FRAME)? {
         Request::Open {
             key: supplied,
             context,
@@ -411,6 +424,19 @@ pub fn serve_connection(
     send(&mut stream, &Response::Info(info.clone()))?;
     loop {
         let request = receive::<Request>(&mut stream)?;
+        if let Request::Reset { context: requested } = request {
+            if requested == 0 || requested > max_context {
+                send(
+                    &mut stream,
+                    &Response::Error("invalid pipeline reset context".into()),
+                )?;
+                bail!("pipeline reset rejected");
+            }
+            session = model.new_session(requested);
+            context = requested;
+            send(&mut stream, &Response::Info(info.clone()))?;
+            continue;
+        }
         let result: Result<Vec<f32>> = match request {
             Request::Token { position, token } if info.first == 0 => (|| {
                 if position != session.pos() || position >= context {
@@ -581,6 +607,37 @@ impl Pipeline {
 
     pub fn info(&self) -> &StageInfo {
         &self.infos[0]
+    }
+
+    /// Start a fresh session on this connection's existing sockets. The stage
+    /// server replaces its KV session and returns the same metadata as
+    /// `connect`; a rejected or broken exchange invalidates the pipeline so the
+    /// caller reconnects instead of replaying into stale state.
+    pub fn reset(&mut self, context: usize) -> Result<()> {
+        if self.failed || context == 0 {
+            bail!("pipeline cannot be reset");
+        }
+        let result = self.reset_stages(context);
+        if result.is_err() {
+            self.failed = true;
+        }
+        result?;
+        self.position = 0;
+        self.context = context;
+        Ok(())
+    }
+
+    fn reset_stages(&mut self, context: usize) -> Result<()> {
+        for (index, (stream, expected)) in self.streams.iter_mut().zip(&self.infos).enumerate() {
+            send(stream, &Request::Reset { context })?;
+            match receive::<Response>(stream)? {
+                Response::Info(info) if info == *expected => {}
+                Response::Info(_) => bail!("pipeline stage {index} changed metadata"),
+                Response::Error(error) => bail!("pipeline stage {index}: {error}"),
+                _ => bail!("unexpected pipeline response to reset"),
+            }
+        }
+        Ok(())
     }
 
     pub fn forward(&mut self, token: u32) -> Result<Vec<f32>> {
@@ -780,6 +837,7 @@ mod protocol_tests {
                 m: 2,
                 values: vec![0.1, 0.2, 0.3, 0.4, -0.1, -0.2, -0.3, -0.4],
             },
+            Request::Reset { context: 2048 },
         ];
         for req in requests {
             let mut buf = Vec::new();
@@ -835,6 +893,84 @@ mod protocol_tests {
         assert_eq!(h.join().unwrap(), 1);
         assert_eq!(t.join().unwrap(), 1);
     }
+
+    #[test]
+    fn reset_reuses_the_socket_and_starts_a_new_session() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            configure(&stream).unwrap();
+            assert!(matches!(
+                receive::<Request>(&mut stream).unwrap(),
+                Request::Open { .. }
+            ));
+            send(&mut stream, &Response::Info(info(0, 2))).unwrap();
+            assert_eq!(
+                receive::<Request>(&mut stream).unwrap(),
+                Request::Token {
+                    position: 0,
+                    token: 5
+                }
+            );
+            send(&mut stream, &Response::Values(vec![0.1; 8])).unwrap();
+            assert_eq!(
+                receive::<Request>(&mut stream).unwrap(),
+                Request::Reset { context: 16 }
+            );
+            send(&mut stream, &Response::Info(info(0, 2))).unwrap();
+            // The same connection must serve the fresh session from position 0.
+            assert_eq!(
+                receive::<Request>(&mut stream).unwrap(),
+                Request::Token {
+                    position: 0,
+                    token: 6
+                }
+            );
+            send(&mut stream, &Response::Values(vec![0.2; 8])).unwrap();
+        });
+        let mut pipeline = Pipeline::connect(&[address], "key", 4).unwrap();
+        pipeline.forward(5).unwrap();
+        pipeline.reset(16).unwrap();
+        assert_eq!(pipeline.position, 0);
+        assert_eq!(pipeline.context, 16);
+        pipeline.forward(6).unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_rejected_reset_invalidates_the_pipeline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            configure(&stream).unwrap();
+            assert!(matches!(
+                receive::<Request>(&mut stream).unwrap(),
+                Request::Open { .. }
+            ));
+            send(&mut stream, &Response::Info(info(0, 2))).unwrap();
+            assert_eq!(
+                receive::<Request>(&mut stream).unwrap(),
+                Request::Reset { context: 4 }
+            );
+            send(&mut stream, &Response::Error("session capacity".into())).unwrap();
+        });
+        let mut pipeline = Pipeline::connect(&[address], "key", 4).unwrap();
+        assert!(pipeline
+            .reset(4)
+            .unwrap_err()
+            .to_string()
+            .contains("session capacity"));
+        assert!(pipeline.failed);
+        assert!(pipeline
+            .forward(1)
+            .unwrap_err()
+            .to_string()
+            .contains("invalidated"));
+        handle.join().unwrap();
+    }
+
     #[test]
     fn a_dropped_worker_invalidates_the_session() {
         let (address, worker) = worker(info(0, 2), Vec::new());

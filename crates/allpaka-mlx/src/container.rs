@@ -329,3 +329,142 @@ impl MlxSafetensors {
         &self.tensors
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("allpaka-mlx-{tag}-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A minimal single-header safetensors file. No alignment padding: the
+    /// parser uses the declared header length, as the format allows.
+    fn safetensors(entries: &[(&str, &str, Vec<u64>, Vec<u8>)]) -> Vec<u8> {
+        let mut offset = 0u64;
+        let mut header = serde_json::Map::new();
+        let mut payload = Vec::new();
+        for (name, dtype, shape, data) in entries {
+            header.insert(
+                (*name).to_string(),
+                json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [offset, offset + data.len() as u64],
+                }),
+            );
+            offset += data.len() as u64;
+            payload.extend_from_slice(data);
+        }
+        let header = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+        let mut out = (header.len() as u64).to_le_bytes().to_vec();
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    #[test]
+    fn single_file_tensor_table_and_data_offsets_are_exact() {
+        let dir = temp_dir("single");
+        let weights = [1.0f32, -2.0, 3.5, 0.0];
+        let bytes: Vec<u8> = weights.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(
+            dir.join("model.safetensors"),
+            safetensors(&[("w", "F32", vec![2, 2], bytes.clone())]),
+        )
+        .unwrap();
+
+        let file = load(&dir).unwrap();
+        assert_eq!(file.len(), 1);
+        assert!(!file.is_empty());
+        let tensor = file.tensor_by_name("w").unwrap();
+        assert_eq!(tensor.dtype, "F32");
+        assert_eq!(tensor.shape, vec![2, 2]);
+        assert_eq!(tensor.bytes, 16);
+        assert_eq!(tensor_data(&file, tensor).unwrap(), bytes.as_slice());
+        assert!(file.tensor_by_name("missing").is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sharded_index_joins_each_tensor_to_its_own_shard() {
+        let dir = temp_dir("sharded");
+        let first = safetensors(&[("a", "F16", vec![1], vec![1, 2])]);
+        let second = safetensors(&[("b", "F16", vec![2], vec![3, 4, 5, 6])]);
+        std::fs::write(dir.join("model-00001-of-00002.safetensors"), &first).unwrap();
+        std::fs::write(dir.join("model-00002-of-00002.safetensors"), &second).unwrap();
+        std::fs::write(
+            dir.join("model.safetensors.index.json"),
+            json!({"weight_map": {
+                "a": "model-00001-of-00002.safetensors",
+                "b": "model-00002-of-00002.safetensors",
+            }})
+            .to_string(),
+        )
+        .unwrap();
+
+        let file = load(&dir).unwrap();
+        assert_eq!(file.len(), 2);
+        let a = file.tensor_by_name("a").unwrap();
+        assert_eq!(tensor_data(&file, a).unwrap(), [1, 2]);
+        let b = file.tensor_by_name("b").unwrap();
+        assert_eq!(tensor_data(&file, b).unwrap(), [3, 4, 5, 6]);
+        // The prefixed name addresses the same tensor in its shard.
+        let prefixed = file
+            .tensor_by_name("0/model-00001-of-00002.safetensors/a")
+            .unwrap();
+        assert_eq!(prefixed.offset, a.offset);
+        assert_eq!(
+            file.tensor_by_name("1/model-00002-of-00002.safetensors/b")
+                .unwrap()
+                .offset,
+            b.offset
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shard_paths_that_leave_the_checkpoint_are_rejected() {
+        let dir = temp_dir("escape");
+        std::fs::write(
+            dir.join("model.safetensors.index.json"),
+            json!({"weight_map": {"a": "../outside.safetensors"}}).to_string(),
+        )
+        .unwrap();
+        assert!(load(&dir).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_declared_size_that_does_not_match_dtype_and_shape_is_rejected() {
+        let dir = temp_dir("mismatch");
+        // F32 with shape [2] declares four elements' worth of bytes, stores four bytes.
+        std::fs::write(
+            dir.join("model.safetensors"),
+            safetensors(&[("w", "F32", vec![2], vec![0; 4])]),
+        )
+        .unwrap();
+        assert!(load(&dir).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn truncated_headers_are_rejected_and_unknown_dtypes_keep_their_bytes() {
+        let dir = temp_dir("empty");
+        std::fs::write(dir.join("model.safetensors"), [0u8; 4]).unwrap();
+        assert!(load(&dir).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!(plain_dtype_size("BF16"), Some(2));
+        assert_eq!(plain_dtype_size("F32"), Some(4));
+        assert_eq!(plain_dtype_size("Q4_0"), None);
+    }
+}

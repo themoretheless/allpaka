@@ -43,7 +43,7 @@ pub fn prefill_begin(xs: &[f32]) -> Option<()> {
         gpu.pf_active = true;
         gpu.pf_pending_add = None;
         gpu.pf_len = xs.len();
-        gpu.pf_ffn_done = false;
+        gpu.pf_router = None;
         gpu.pf_rope_n = 0;
         gpu.pf_rope_src = 0;
         // Prefill kernels overwrite arena addresses a decode matvec may have
@@ -119,6 +119,7 @@ pub fn prefill_end(xs: &mut [f32]) -> Option<()> {
             return None;
         }
         gpu.pf_flush_add()?;
+        gpu.pf_router = None;
         if gpu.pf_capturing {
             gpu.pf_capturing = false;
             // See decode_fused.rs: no zero variant; AUTO_FREE_ON_LAUNCH is a no-op here.
@@ -189,7 +190,7 @@ pub fn prefill_abort() {
             gpu.drop_pf_graph();
         }
         gpu.pf_active = false;
-        gpu.pf_ffn_done = false;
+        gpu.pf_router = None;
         gpu.pf_pending_add = None;
         Some(())
     });
@@ -301,8 +302,8 @@ fn upload_rope_pinned(gpu: &mut CudaGpu, rope: &[f32], at: usize) -> Option<()> 
 
 /// Dense fused prefill attention: keep activations on device (Metal-style).
 /// No mid-layer D2H; Q/K RMSNorm + RoPE + store_kv + attend + WO + residual
-/// and FFN-norm all stream-ordered. Returns empty Vec for dense (`n_expert==0`)
-/// or router logits for MoE.
+/// and FFN-norm all stream-ordered. An empty return keeps the normalized
+/// rows and optional router logits resident for the grouped FFN.
 pub(super) fn try_prefill_attn_fused_dev(
     req: &PrefillAttnReq,
     fusion: &PrefillFusion<'_>,
@@ -384,12 +385,9 @@ pub(super) fn try_prefill_attn_fused_dev(
                     n_out: q_dim,
                 },
                 m,
-                x_already_in_arena: true,
-                x_elems: &[],
+                input: GemmInput::Prefill,
                 y_off: q_at,
-                reuse_x_f16: false,
-                x_from_pf_hs: true,
-                x_dev_override: None,
+                reuse_x: false,
             },
         )?;
         launch_gemm_dequant(
@@ -405,12 +403,9 @@ pub(super) fn try_prefill_attn_fused_dev(
                     n_out: kv,
                 },
                 m,
-                x_already_in_arena: true,
-                x_elems: &[],
+                input: GemmInput::Prefill,
                 y_off: k_at,
-                reuse_x_f16: true,
-                x_from_pf_hs: true,
-                x_dev_override: None,
+                reuse_x: true,
             },
         )?;
         launch_gemm_dequant(
@@ -426,12 +421,9 @@ pub(super) fn try_prefill_attn_fused_dev(
                     n_out: kv,
                 },
                 m,
-                x_already_in_arena: true,
-                x_elems: &[],
+                input: GemmInput::Prefill,
                 y_off: v_at,
-                reuse_x_f16: true,
-                x_from_pf_hs: true,
-                x_dev_override: None,
+                reuse_x: true,
             },
         )?;
 
@@ -921,11 +913,6 @@ pub(super) fn try_prefill_attn_fused_dev(
             }
         } // drop DevicePtr guards
 
-        let attn_dev = {
-            let (p, g) = DevicePtr::device_ptr(&gpu.y_arena, &stream);
-            drop(g);
-            p + (attn_at * 4) as u64
-        };
         launch_gemm_dequant(
             gpu,
             &GemmReq {
@@ -939,12 +926,9 @@ pub(super) fn try_prefill_attn_fused_dev(
                     n_out: hidden,
                 },
                 m,
-                x_already_in_arena: true,
-                x_elems: &[],
+                input: GemmInput::Y(attn_at),
                 y_off: proj_at,
-                reuse_x_f16: false,
-                x_from_pf_hs: false,
-                x_dev_override: Some(attn_dev),
+                reuse_x: false,
             },
         )?;
         crate::gpu::cuda::ggml::prepare_for_cudarc();
@@ -967,147 +951,122 @@ pub(super) fn try_prefill_attn_fused_dev(
                 rmsnorm_pf_x_into_hs(gpu, fusion.ffn_norm, hidden, m, req.eps)?;
             }
         }
-        if fusion.n_expert == 0 {
-            // No sync: dense FFN continues from pf_hs on-device.
-            return Some(Vec::new());
-        }
-        // MoE: need router logits on host path — sync once then D2H hs for router.
-        gpu.sync()?;
-        let hs = gpu
-            .stream
-            .clone_dtoh(&gpu.pf_hs.slice(0..m * hidden))
-            .ok()?;
-        run_matvec(
-            gpu,
-            GgmlType::F32,
-            fusion.router,
-            hidden,
-            fusion.n_expert,
-            &hs,
-            m,
-        )
+        prefill_router(gpu, fusion, hidden, m)
     })
 }
 
-/// Dense FFN from `pf_hs` without D2H: gate/up/swiglu/down + residual into `pf_x`.
+/// Leave the router output at the start of y_arena until the FFN consumes
+/// it. Keep the same F32 matvec / cuBLASLt threshold as run_matvec, without
+/// downloading and re-uploading m * hidden normalized activations.
+fn prefill_router(
+    gpu: &mut CudaGpu,
+    fusion: &PrefillFusion,
+    hidden: usize,
+    m: usize,
+) -> Option<Vec<f32>> {
+    gpu.pf_router = None;
+    let experts = fusion.n_expert;
+    if experts == 0 {
+        return Some(Vec::new());
+    }
+    let input = m.checked_mul(hidden)?;
+    let output = m.checked_mul(experts)?;
+    if gpu.pf_capturing || input == 0 || input > gpu.pf_len || input > gpu.pf_hs.len() {
+        return None;
+    }
+    u32::try_from(input.max(output)).ok()?;
+    let w = weight(gpu, (GgmlType::F32, fusion.router), hidden, experts, 1, 0)?;
+    gpu.ensure_arenas(0, output.checked_mul(4)?)?;
+    if m >= MM_MIN_M {
+        launch_gemm_dequant(
+            gpu,
+            &GemmReq {
+                w,
+                m,
+                input: GemmInput::Prefill,
+                y_off: 0,
+                reuse_x: false,
+            },
+        )?;
+    } else {
+        let f = gpu.func_owned("matvec_f32")?;
+        let cfg = runtime::matvec_launch_cfg(w.ty, experts as u32, m as u32);
+        let x = gpu.pf_hs.slice(..input);
+        let mut y = gpu.y_arena.slice_mut(..output);
+        // SAFETY: the validated F32 weight and the two separate buffers
+        // cover all rows in this launch.
+        unsafe {
+            gpu.stream
+                .launch_builder_pdl(&f)
+                .arg(&gpu.chunks[w.loc.chunk].buf)
+                .arg(&x)
+                .arg(&mut y)
+                .arg(&(hidden as u32))
+                .arg(&(experts as u32))
+                .arg(&w.loc.off)
+                .arg(&(m as u32))
+                .launch_pdl(cfg)
+        }
+        .ok()?;
+    }
+    gpu.pf_router = Some((m, hidden, experts));
+    Some(Vec::new())
+}
+
+/// Dense FFN from `pf_hs` without D2H. The caller verified the identity CSR.
 pub(super) fn try_dense_ffn_pf(req: &GroupedFfnReq) -> Option<Vec<f32>> {
     let comb = req.fused.as_ref()?;
     let m = comb.m;
-    if req.n_expert > 1 || req.shared.is_some() || req.route.is_some() {
-        return None;
-    }
-    if req.groups.len() != 1 || req.groups[0] != [0, 0, m as u32] {
-        return None;
-    }
-    if req.tok.len() != m {
-        return None;
-    }
-    for (i, &t) in req.tok.iter().enumerate() {
-        if t as usize != i {
-            return None;
-        }
-    }
     let hidden = req.hidden;
     let ffn = req.ffn;
+    let len = m.checked_mul(hidden)?;
+    let intermediate = m.checked_mul(ffn)?;
+    u32::try_from(len.max(intermediate)).ok()?;
+    if len == 0 || intermediate == 0 {
+        return None;
+    }
+    let gate_at = 0usize;
+    let up_at = intermediate.checked_add(3)? & !3;
+    let down_at = up_at.checked_mul(2)?;
     with_gpu(|gpu| {
-        if !gpu.pf_active || gpu.pf_len < m * hidden {
+        if !gpu.pf_active || gpu.pf_len < len || gpu.pf_router.is_some() {
             return None;
         }
-        let gate_at = 0usize;
-        let up_at = m * ffn;
-        let down_at = up_at + m * ffn;
-        gpu.ensure_arenas(m * ffn.max(hidden) * 4, (down_at + m * hidden) * 4)?;
-        let (g_c, g_o) = resolve_w(gpu, req.gate.1)?;
-        let (u_c, u_o) = resolve_w(gpu, req.up.1)?;
-        let (d_c, d_o) = resolve_w(gpu, req.down.1)?;
+        let gate = weight(gpu, req.gate, hidden, ffn, 1, 0)?;
+        let up = weight(gpu, req.up, hidden, ffn, 1, 0)?;
+        let down = weight(gpu, req.down, ffn, hidden, 1, 0)?;
+        gpu.pf_flush_add()?;
+        gpu.ensure_arenas(0, down_at.checked_add(len)?.checked_mul(4)?)?;
         launch_gemm_dequant(
             gpu,
             &GemmReq {
-                w: DevWeight {
-                    ty: req.gate.0,
-                    loc: WeightLoc {
-                        chunk: g_c,
-                        off: g_o,
-                    },
-                    n_in: hidden,
-                    n_out: ffn,
-                },
+                w: gate,
                 m,
-                x_already_in_arena: true,
-                x_elems: &[],
+                input: GemmInput::Prefill,
                 y_off: gate_at,
-                reuse_x_f16: false,
-                x_from_pf_hs: true,
-                x_dev_override: None,
+                reuse_x: false,
             },
         )?;
         launch_gemm_dequant(
             gpu,
             &GemmReq {
-                w: DevWeight {
-                    ty: req.up.0,
-                    loc: WeightLoc {
-                        chunk: u_c,
-                        off: u_o,
-                    },
-                    n_in: hidden,
-                    n_out: ffn,
-                },
+                w: up,
                 m,
-                x_already_in_arena: true,
-                x_elems: &[],
+                input: GemmInput::Prefill,
                 y_off: up_at,
-                reuse_x_f16: true,
-                x_from_pf_hs: true,
-                x_dev_override: None,
+                reuse_x: true,
             },
         )?;
-        crate::gpu::cuda::ggml::prepare_for_cudarc();
+        activate_pair(gpu, gate_at, up_at, intermediate, comb.gelu)?;
         let stream = Arc::clone(&gpu.stream);
-        {
-            let (ybase, _yg) = DevicePtr::device_ptr(&gpu.y_arena, &stream);
-            {
-                let f = gpu.func_owned(if comb.gelu { "geglu_tanh" } else { "swiglu" })?;
-                let n = (m * ffn) as u32;
-                let cfg = CudaGpu::cfg_1d(n, 256);
-                let gp = ybase + (gate_at * 4) as u64;
-                let up_p = ybase + (up_at * 4) as u64;
-                unsafe {
-                    stream
-                        .launch_builder_pdl(&f)
-                        .arg(&gp)
-                        .arg(&up_p)
-                        .arg(&n)
-                        .launch_pdl(cfg)
-                }
-                .ok()?;
-            }
-        }
-        crate::gpu::cuda::ggml::mark_cudarc_dirty();
-        let gate_dev = {
-            let (p, g) = DevicePtr::device_ptr(&gpu.y_arena, &stream);
-            drop(g);
-            p + (gate_at * 4) as u64
-        };
         launch_gemm_dequant(
             gpu,
             &GemmReq {
-                w: DevWeight {
-                    ty: req.down.0,
-                    loc: WeightLoc {
-                        chunk: d_c,
-                        off: d_o,
-                    },
-                    n_in: ffn,
-                    n_out: hidden,
-                },
+                w: down,
                 m,
-                x_already_in_arena: true,
-                x_elems: &[],
+                input: GemmInput::Y(gate_at),
                 y_off: down_at,
-                reuse_x_f16: false,
-                x_from_pf_hs: false,
-                x_dev_override: Some(gate_dev),
+                reuse_x: false,
             },
         )?;
         crate::gpu::cuda::ggml::prepare_for_cudarc();
@@ -1123,8 +1082,7 @@ pub(super) fn try_dense_ffn_pf(req: &GroupedFfnReq) -> Option<Vec<f32>> {
             // Fold the residual into the next layer's attention RMSNorm.
             let (p, g) = DevicePtr::device_ptr(&gpu.y_arena, &stream);
             drop(g);
-            gpu.pf_flush_add()?;
-            gpu.pf_pending_add = Some((p + (down_at * 4) as u64, m * hidden));
+            gpu.pf_pending_add = Some((p + (down_at * 4) as u64, len));
         } else {
             let f_add = gpu.func_owned("residual_add")?;
             let n = (m * hidden) as u32;
@@ -1347,7 +1305,7 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
             if !gpu.pf_active {
                 return None;
             }
-            gpu.ensure_arenas(proj.len() * 4, 4)?;
+            gpu.ensure_arenas(0, proj.len().checked_mul(4)?)?;
             gpu.pf_flush_add()?;
             gpu.stream
                 .memcpy_htod(&proj, &mut gpu.y_arena.slice_mut(0..proj.len()))
@@ -1369,15 +1327,7 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
                 .ok()?;
             }
             rmsnorm_pf_x_into_hs(gpu, f.ffn_norm, hidden, req.m, req.eps)?;
-            gpu.sync()?;
-            if f.n_expert == 0 {
-                return Some(Vec::new());
-            }
-            let hs = gpu
-                .stream
-                .clone_dtoh(&gpu.pf_hs.slice(0..req.m * hidden))
-                .ok()?;
-            run_matvec(gpu, GgmlType::F32, f.router, hidden, f.n_expert, &hs, req.m)
+            prefill_router(gpu, f, hidden, req.m)
         });
     }
     Some(proj)
@@ -1395,23 +1345,7 @@ pub fn prefill_gdn_block(req: &PrefillGdnReq) -> Option<Vec<f32>> {
                     return None;
                 }
                 rmsnorm_pf_x_into_hs(gpu, f.ffn_norm, req.hidden, req.m, req.eps)?;
-                gpu.sync()?;
-                if f.n_expert == 0 {
-                    return Some(Vec::new());
-                }
-                let hs = gpu
-                    .stream
-                    .clone_dtoh(&gpu.pf_hs.slice(0..req.m * req.hidden))
-                    .ok()?;
-                run_matvec(
-                    gpu,
-                    GgmlType::F32,
-                    f.router,
-                    req.hidden,
-                    f.n_expert,
-                    &hs,
-                    req.m,
-                )
+                prefill_router(gpu, f, req.hidden, req.m)
             });
         }
         return Some(vec![0f32; req.m * req.hidden]);
@@ -1762,7 +1696,7 @@ pub fn prefill_gdn_block(req: &PrefillGdnReq) -> Option<Vec<f32>> {
             if !gpu.pf_active {
                 return None;
             }
-            gpu.ensure_arenas(proj.len() * 4, req.m * f.n_expert.max(1) * 4)?;
+            gpu.ensure_arenas(0, proj.len().checked_mul(4)?)?;
             gpu.pf_flush_add()?;
             gpu.stream
                 .memcpy_htod(&proj, &mut gpu.y_arena.slice_mut(0..proj.len()))
@@ -1784,15 +1718,7 @@ pub fn prefill_gdn_block(req: &PrefillGdnReq) -> Option<Vec<f32>> {
                 .ok()?;
             }
             rmsnorm_pf_x_into_hs(gpu, f.ffn_norm, hidden, req.m, req.eps)?;
-            gpu.sync()?;
-            if f.n_expert == 0 {
-                return Some(Vec::new());
-            }
-            let hs = gpu
-                .stream
-                .clone_dtoh(&gpu.pf_hs.slice(0..req.m * hidden))
-                .ok()?;
-            run_matvec(gpu, GgmlType::F32, f.router, hidden, f.n_expert, &hs, req.m)
+            prefill_router(gpu, f, hidden, req.m)
         });
     }
     Some(proj)

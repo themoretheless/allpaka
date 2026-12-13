@@ -149,7 +149,10 @@ impl Store {
         Ok(Self {
             root: Arc::new(root),
             writes: Default::default(),
-            verified: Default::default(),
+            // The listing reads every entry in this store on each request, so the
+            // shared verified cache needs room for the catalog to be worth anything.
+            // Byte comparison is kept: this is an integrity cache, not a metadata one.
+            verified: Arc::new(crate::storage::VerifiedStore::with_capacity(128)),
         })
     }
     fn directory(&self, id: &str) -> Result<PathBuf> {
@@ -192,7 +195,10 @@ impl Store {
         )
     }
     fn save(&self, input: SavePrompt) -> Result<Snapshot> {
-        let _writer = self.writes.lock().unwrap();
+        let _writer = self
+            .writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let id = input.id.unwrap_or_else(new_id);
         let latest = self.latest(&id)?;
         if latest != input.base_version {
@@ -261,7 +267,10 @@ impl Store {
         if limit == 0 || limit > 100 || offset > 1000 {
             bail!("Invalid prompt history page");
         }
-        let _writer = self.writes.lock().unwrap();
+        let _writer = self
+            .writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let directory = self.directory(id)?;
         let mut versions = Vec::new();
         for (visited, entry) in std::fs::read_dir(directory)?.enumerate() {

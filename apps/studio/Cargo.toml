@@ -1,0 +1,27 @@
+[package]
+name = "allpaka-studio"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.90"
+publish = false
+
+# Keep desktop dependencies out of headless inference and CUDA installations.
+[workspace]
+
+[dependencies]
+anyhow = "1"
+allpaka-chat = { path = "../../crates/allpaka-chat", features = ["desktop-models"] }
+tao = "0.37"
+wry = "0.57"
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["sync"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+muda = { version = "0.20", default-features = false }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = "symbols"
+

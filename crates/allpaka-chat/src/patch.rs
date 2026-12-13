@@ -86,7 +86,10 @@ impl CheckpointManager {
         targets: &[(String, String, String, PathBuf)],
     ) -> Result<String> {
         let dir = session_dir(data, session_id)?;
-        let _guard = self.io_lock.lock().unwrap();
+        let _guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         std::fs::create_dir_all(&dir)?;
 
         let mut seen = BTreeSet::new();
@@ -173,7 +176,10 @@ impl CheckpointManager {
 
     pub(crate) fn list(&self, data: &Path, session_id: &str) -> Result<Vec<CheckpointSummary>> {
         let dir = session_dir(data, session_id)?;
-        let _guard = self.io_lock.lock().unwrap();
+        let _guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.read_index_locked(&dir.join("index.json"))
     }
 
@@ -188,7 +194,10 @@ impl CheckpointManager {
             bail!("Invalid checkpoint ID");
         }
         let dir = session_dir(data, session_id)?;
-        let _guard = self.io_lock.lock().unwrap();
+        let _guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let record_path = dir.join(format!("{checkpoint_id}.json"));
         if !record_path.is_file() {
             bail!("Checkpoint `{checkpoint_id}` not found");
@@ -251,7 +260,10 @@ impl CheckpointManager {
         }
 
         let locks: Vec<_> = lock_roots.iter().map(|r| tools::mutation_lock(r)).collect();
-        let _held: Vec<_> = locks.iter().map(|l| l.lock().unwrap()).collect();
+        let _held: Vec<_> = locks
+            .iter()
+            .map(|l| l.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+            .collect();
 
         let mut restored = Vec::new();
         for op in ops {
@@ -296,7 +308,10 @@ impl CheckpointManager {
 
     pub(crate) fn delete_session(&self, data: &Path, session_id: &str) -> Result<()> {
         let dir = session_dir(data, session_id)?;
-        let _guard = self.io_lock.lock().unwrap();
+        let _guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if dir.exists() {
             std::fs::remove_dir_all(dir)?;
         }
@@ -313,7 +328,10 @@ impl CheckpointManager {
         session_id: &str,
     ) -> Result<Value> {
         let dir = session_dir(data, session_id)?;
-        let _guard = self.io_lock.lock().unwrap();
+        let _guard = self
+            .io_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let summaries = self.read_index_locked(&dir.join("index.json"))?;
         let mut earliest: BTreeMap<String, FileSnapshot> = BTreeMap::new();
         for summary in summaries {
@@ -1233,7 +1251,10 @@ pub(crate) fn apply_patch(
         .iter()
         .map(|r| tools::mutation_lock(r))
         .collect();
-    let _held: Vec<_> = root_locks.iter().map(|l| l.lock().unwrap()).collect();
+    let _held: Vec<_> = root_locks
+        .iter()
+        .map(|l| l.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+        .collect();
 
     let mut staged: Vec<StagedAction<'_>> = Vec::new();
     let mut checkpoint_targets: Vec<(String, String, String, PathBuf)> = Vec::new();
@@ -1455,7 +1476,11 @@ pub(crate) fn working_directory_tool(
     let action = args.get("action").and_then(Value::as_str).unwrap_or("get");
     match action {
         "get" => {
-            let current = s.lock().unwrap().working_dir.clone();
+            let current = s
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .working_dir
+                .clone();
             Ok(json!({
                 "working_dir": current.as_deref().unwrap_or("."),
                 "is_default": current.is_none(),
@@ -1491,7 +1516,7 @@ pub(crate) fn working_directory_tool(
             let stored =
                 (!normalized.is_empty() && normalized != ".").then_some(normalized.clone());
             {
-                let mut state = s.lock().unwrap();
+                let mut state = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 state.working_dir = stored.clone();
                 crate::save(app, &state)?;
             }
@@ -1502,7 +1527,7 @@ pub(crate) fn working_directory_tool(
         }
         "reset" => {
             {
-                let mut state = s.lock().unwrap();
+                let mut state = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 state.working_dir = None;
                 crate::save(app, &state)?;
             }

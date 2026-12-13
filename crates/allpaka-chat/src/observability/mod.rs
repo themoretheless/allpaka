@@ -35,6 +35,15 @@ pub(crate) use trace::*;
 
 type TraceCache = Arc<Mutex<std::collections::HashMap<String, (u64, Option<SystemTime>, Record)>>>;
 
+/// Largest trace record the store reads back.
+///
+/// A live trace is rewritten whole on every flush, so the file grows with the
+/// turn; at roughly 150 bytes per span this holds about 100k spans. The scan and
+/// recovery budgets (10k records, 64 MiB) still bound what a request walks at
+/// startup. Keep the writer and reader on this one number: a smaller reader
+/// limit silently hides long turns from Studio.
+pub(super) const MAX_TRACE_BYTES: u64 = 16 * 1024 * 1024;
+
 #[derive(Clone)]
 pub(crate) struct Store {
     root: Arc<PathBuf>,
@@ -63,10 +72,13 @@ fn atomic_write(path: &std::path::Path, record: &Record) -> Result<()> {
 }
 fn update_cache(cache: &TraceCache, path: &std::path::Path, record: &Record) {
     if let Ok(meta) = std::fs::symlink_metadata(path) {
-        cache.lock().unwrap().insert(
-            record.id.clone(),
-            (meta.len(), meta.modified().ok(), record.clone()),
-        );
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                record.id.clone(),
+                (meta.len(), meta.modified().ok(), record.clone()),
+            );
     }
 }
 #[cfg(test)]

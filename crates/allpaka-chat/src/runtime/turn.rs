@@ -22,7 +22,7 @@ pub(crate) async fn turn(
     retry_member: Option<String>,
 ) -> Result<TurnOutcome> {
     let (id, project) = {
-        let state = s.lock().unwrap();
+        let state = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         (state.id.clone(), state.settings.project_id.clone())
     };
     let trace = app.observability.begin(&id, &project)?;
@@ -125,7 +125,11 @@ pub(crate) async fn turn_traced(
     trace: &observability::Trace,
     parent_span: usize,
 ) -> Result<TurnOutcome> {
-    let mut settings = s.lock().unwrap().settings.clone();
+    let mut settings = s
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .settings
+        .clone();
     validate_settings(&settings, &app)?;
     let mut guardrails = TurnGuardrails::prepare(&app, &s, &mut settings, trace, parent_span)?;
     let ctx = TurnContext::prepare(&app, &s, &settings).await?;
@@ -173,7 +177,11 @@ pub(crate) async fn turn_traced(
         }
         guardrails.check_input(&history, trace, parent_span)?;
         // A budget stops the turn before the call that would start past it.
-        if let Some(spent) = settings.budget.exhausted(&s.lock().unwrap().usage_total) {
+        if let Some(spent) = settings.budget.exhausted(
+            &s.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .usage_total,
+        ) {
             bail!("Conversation budget reached ({spent}). Raise the budget to continue.");
         }
         let buffer_output = guardrails.buffers_output();
@@ -216,11 +224,16 @@ pub(crate) async fn turn_traced(
         if let Some(warn) = batch.thrash_warning {
             turn.push_message(Message::text("user", warn));
         }
-        if batch.no_progress && s.lock().unwrap().steering.is_empty() {
+        if batch.no_progress
+            && s.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .steering
+                .is_empty()
+        {
             return Ok(TurnOutcome::NoProgress);
         }
         let reminder = {
-            let guard = s.lock().unwrap();
+            let guard = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             maybe_plan_reminder(
                 settings.todo_reminder_interval,
                 &mut state.steps_since_plan_update,
@@ -232,7 +245,9 @@ pub(crate) async fn turn_traced(
             turn.push_message(Message::text("user", text));
         }
     }
-    if settings.mode == Mode::Goal && !plan::reported_ready(&s.lock().unwrap()) {
+    if settings.mode == Mode::Goal
+        && !plan::reported_ready(&s.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    {
         return Ok(TurnOutcome::GoalIncomplete);
     }
     bail!(
@@ -247,11 +262,16 @@ impl Turn<'_> {
     /// stop hooks' one pre-completion check).
     async fn finish(&self, state: &mut StepState, rag_answer: Option<&str>) -> Option<TurnOutcome> {
         let (app, s, ctx) = (self.app, self.s, self.ctx);
-        if !s.lock().unwrap().steering.is_empty() {
+        if !s
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .steering
+            .is_empty()
+        {
             return None;
         }
         if self.settings.mode == Mode::Goal {
-            let mut session = s.lock().unwrap();
+            let mut session = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if !plan::reported_ready(&session) {
                 if state.goal_continuation_revision == Some(session.plan_revision) {
                     return Some(TurnOutcome::GoalIncomplete);
@@ -271,7 +291,7 @@ impl Turn<'_> {
             && state.verify_retries < 2
         {
             let (sid, wd) = {
-                let st = s.lock().unwrap();
+                let st = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 (st.id.clone(), st.working_dir.clone())
             };
             if let Ok(report) = crate::verify::run_verification(
@@ -285,7 +305,9 @@ impl Turn<'_> {
             )
             .await
             {
-                s.lock().unwrap().last_verification = Some(report.clone());
+                s.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .last_verification = Some(report.clone());
                 persist(app, s);
                 if !report.ok {
                     state.verify_retries += 1;
@@ -318,9 +340,10 @@ impl Turn<'_> {
             }
         }
         if let (Some(rag_id), Some(answer)) = (&ctx.rag_plugin_id, rag_answer) {
-            let title = last_user_text(&s.lock().unwrap())
-                .map(|text| text.chars().take(80).collect::<String>())
-                .unwrap_or_else(|| "allpaka answer".into());
+            let title =
+                last_user_text(&s.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+                    .map(|text| text.chars().take(80).collect::<String>())
+                    .unwrap_or_else(|| "allpaka answer".into());
             rag::auto_file_answer(app, rag_id, &title, answer).await;
         }
         Some(TurnOutcome::Complete)

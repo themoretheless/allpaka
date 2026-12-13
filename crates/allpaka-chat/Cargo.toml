@@ -4,13 +4,24 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+desktop-models = ["dep:allpaka-model-hub"]
+
 [dependencies]
+allpaka-model-hub = { workspace = true, optional = true }
 anyhow.workspace = true
 fs2 = "0.4.3"
 sha2 = "0.11"
 serde.workspace = true
 serde_json.workspace = true
 axum = "0.7"
+hyper = { version = "1", features = ["http1", "http2", "client", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+base64 = "0.22"
+rcgen = { version = "0.13.2", default-features = false, features = ["ring"] }
+ring = "0.17"
+socket2 = "0.6"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "process", "io-util"] }
 futures-util = "0.3"

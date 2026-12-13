@@ -12,6 +12,8 @@ mod context;
 mod conversation_search;
 mod credentials;
 mod data_lock;
+#[cfg(feature = "desktop-models")]
+mod desktop_models;
 mod documents;
 mod evaluation;
 mod experiments;
@@ -64,6 +66,7 @@ mod state_file;
 pub mod storage;
 mod strict_json;
 mod swarm;
+mod swarm_teams;
 mod terminal;
 mod tools;
 mod types;
@@ -295,6 +298,11 @@ where
 #[derive(Clone, Debug)]
 pub struct StudioOptions {
     pub bind: SocketAddr,
+    pub worker_only: bool,
+    pub lan: bool,
+    pub join: Option<String>,
+    pub worker_cert: Option<PathBuf>,
+    pub worker_key: Option<PathBuf>,
     pub workspace: PathBuf,
     pub data_dir: Option<PathBuf>,
     pub profile: Option<String>,
@@ -308,6 +316,11 @@ impl Default for StudioOptions {
     fn default() -> Self {
         Self {
             bind: SocketAddr::from(([127, 0, 0, 1], 8100)),
+            worker_only: false,
+            lan: false,
+            join: None,
+            worker_cert: None,
+            worker_key: None,
             workspace: PathBuf::from("."),
             data_dir: None,
             profile: None,
@@ -329,8 +342,54 @@ pub fn run(bind: SocketAddr, workspace: PathBuf, data_dir: Option<PathBuf>) -> R
 }
 
 pub fn run_with_options(opts: StudioOptions) -> Result<()> {
+    run_service(opts, None)
+}
+
+/// Embed the same authenticated Studio API in the desktop process. Only
+/// report the bound loopback address after history and routes are ready.
+pub struct DesktopWindow {
+    pub ready: std::sync::mpsc::Sender<Result<SocketAddr>>,
+    pub closed: tokio::sync::oneshot::Receiver<()>,
+}
+
+pub fn run_desktop(opts: StudioOptions, window: DesktopWindow) -> Result<()> {
+    if opts.worker_only
+        || opts.join.is_some()
+        || opts.headless
+        || opts.prompt.is_some()
+        || opts.acp
+        || opts.dump_config
+    {
+        bail!("Desktop Studio needs a local Studio server");
+    }
+    run_service(opts, Some(window))
+}
+
+fn run_service(opts: StudioOptions, desktop: Option<DesktopWindow>) -> Result<()> {
     let non_server = opts.dump_config || opts.acp || opts.headless || opts.prompt.is_some();
-    if !non_server && !opts.bind.ip().is_loopback() {
+    if let Some(invite) = &opts.join {
+        if non_server
+            || opts.worker_only
+            || opts.lan
+            || opts.worker_cert.is_some()
+            || opts.worker_key.is_some()
+        {
+            bail!("--join only connects local models to the inviting coordinator");
+        }
+        return tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?
+            .block_on(remote_worker::join(invite));
+    }
+    if opts.worker_only && non_server {
+        bail!("--worker-only requires server mode");
+    }
+    if !opts.worker_only && (opts.lan || opts.worker_cert.is_some() || opts.worker_key.is_some()) {
+        bail!("Worker TLS and LAN discovery require --worker-only");
+    }
+    if opts.worker_only {
+        remote_worker::validate_server(&opts)?;
+    } else if !non_server && !opts.bind.ip().is_loopback() {
         bail!("Studio is a local single-user service: bind to a loopback address");
     }
     let workspace = opts
@@ -465,8 +524,15 @@ pub fn run_with_options(opts: StudioOptions) -> Result<()> {
                 plugins: plugin_registry,
                 harness_jobs: Default::default(),
                 interactions: Default::default(),
-                ext: Default::default(),
+                ext: ext::RuntimeExt {
+                    #[cfg(feature = "desktop-models")]
+                    desktop_models: desktop.as_ref().map(|_| desktop_models::Manager::default()),
+                    ..Default::default()
+                },
             };
+            if opts.worker_only {
+                return remote_worker::serve(app, listener.unwrap(), opts.lan, opts.worker_cert, opts.worker_key).await;
+            }
             app.judge_runs.recover()?;
             let recovered_traces = app.observability.recover()?;
             let recovered_runs = app.experiments.recover()?;
@@ -475,7 +541,7 @@ pub fn run_with_options(opts: StudioOptions) -> Result<()> {
             harness_refine::recover(&app.data)?;
             if opts.dump_config {
                 let profiles = bundles::all_profiles(&app)?;
-                let projects_snap = app.projects.lock().unwrap().clone();
+                let projects_snap = app.projects.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                 let providers_snap: Vec<Value> = app
                     .providers
                     .lock()
@@ -519,7 +585,7 @@ pub fn run_with_options(opts: StudioOptions) -> Result<()> {
                     let outcome = turn_traced(app.clone(), shared.clone(), None, &trace, span.id()).await;
                     span.finish(if outcome.is_ok() { "completed" } else { "failed" }, &Value::Null);
                     let reply = {
-                        let s = shared.lock().unwrap();
+                        let s = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         let _ = save(&app, &s);
                         s.messages
                             .iter()
@@ -559,6 +625,9 @@ pub fn run_with_options(opts: StudioOptions) -> Result<()> {
                     if session.plan_revision!=old_plan_revision {save(&app,&session)?;}
                     if session.status == SessionStatus::Running {
                         session.status = SessionStatus::Paused;
+                        if let Some(message) = session.messages.last_mut() {
+                            message.stop_dialogue("Сервер перезапущен");
+                        }
                         session.error = Some(
                             "Server restarted. Partial output retained; resume explicitly.".into(),
                         );
@@ -584,7 +653,13 @@ pub fn run_with_options(opts: StudioOptions) -> Result<()> {
                 app.workspace.display(),
                 app.data.display()
             );
-            axum::serve(listener.unwrap(), router).await?;
+            let server = axum::serve(listener.unwrap(), router);
+            if let Some(window) = desktop {
+                window.ready.send(Ok(addr)).map_err(|_| anyhow::anyhow!("Window closed during startup"))?;
+                server.with_graceful_shutdown(async move {let _ = window.closed.await;}).await?;
+            } else {
+                server.await?;
+            }
             Ok(())
         })
 }

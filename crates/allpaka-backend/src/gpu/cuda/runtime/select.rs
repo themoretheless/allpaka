@@ -1,5 +1,5 @@
 //! Per-format kernel names, launch geometry and dequant format codes.
-//! The codes are the CUDA kernel ABI and differ from the Metal ones.
+//! Dequantization codes are shared with the Metal embedding kernels.
 
 use super::*;
 
@@ -8,6 +8,7 @@ pub fn matvec_kernel(ty: GgmlType) -> Option<&'static str> {
         GgmlType::F32 => "matvec_f32",
         GgmlType::F16 => "matvec_f16",
         GgmlType::BF16 => "matvec_bf16",
+        GgmlType::Iq4Nl => "matvec_iq4_nl",
         GgmlType::Q5_0 => "matvec_q5_0",
         GgmlType::Q8_0 => "matvec_q8_0",
         GgmlType::Q2K => "matvec_q2_k",
@@ -43,39 +44,7 @@ pub fn matvec_launch_cfg(ty: GgmlType, n_out: u32, m: u32) -> LaunchConfig {
     }
 }
 
-pub(crate) use crate::gpu::common::row_bytes;
-
-/// `fmt` codes the CUDA dequant kernels switch on. They must match the
-/// `// fmt:` line above `dequant_rows_f16` in `kernels.rs`; a test parses it.
-/// Metal numbers its formats differently (`metal::decode::fmt`).
-pub mod fmt {
-    pub const Q4K: u32 = 0;
-    pub const Q5K: u32 = 1;
-    pub const Q6K: u32 = 2;
-    pub const Q8_0: u32 = 3;
-    pub const Q2K: u32 = 4;
-    pub const Q3K: u32 = 5;
-    pub const Q5_0: u32 = 6;
-    pub const F16: u32 = 7;
-    pub const F32: u32 = 8;
-    pub const BF16: u32 = 9;
-}
-
-pub fn dq_fmt(ty: GgmlType) -> Option<u32> {
-    Some(match ty {
-        GgmlType::Q4K => fmt::Q4K,
-        GgmlType::Q5K => fmt::Q5K,
-        GgmlType::Q6K => fmt::Q6K,
-        GgmlType::Q8_0 => fmt::Q8_0,
-        GgmlType::Q2K => fmt::Q2K,
-        GgmlType::Q3K => fmt::Q3K,
-        GgmlType::Q5_0 => fmt::Q5_0,
-        GgmlType::F16 => fmt::F16,
-        GgmlType::F32 => fmt::F32,
-        GgmlType::BF16 => fmt::BF16,
-        GgmlType::MlxQ4 | GgmlType::MlxQ8 | GgmlType::Other(_) => return None,
-    })
-}
+pub(crate) use crate::gpu::common::{dq_fmt, row_bytes};
 
 pub fn resolve_w(gpu: &CudaGpu, w: &[u8]) -> Option<(usize, u64)> {
     let addr = w.as_ptr() as usize;
@@ -132,6 +101,7 @@ mod dq_fmt_tests {
             (GgmlType::F16, "f16"),
             (GgmlType::F32, "f32"),
             (GgmlType::BF16, "bf16"),
+            (GgmlType::Iq4Nl, "iq4_nl"),
         ];
         assert_eq!(documented.len(), host.len());
         for (ty, name) in host {

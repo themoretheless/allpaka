@@ -25,7 +25,7 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
         return None;
     }
     let m = req.m;
-    if m == 0 || m > 8 {
+    if m == 0 || m > BatchHead::Verify.max_rows() {
         return None;
     }
     if m == 1 && !decode_attention_capacity_safe(req.cache_capacity) {

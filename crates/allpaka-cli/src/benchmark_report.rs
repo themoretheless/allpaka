@@ -36,6 +36,11 @@ pub struct BenchmarkMetadata {
     pub model: String,
     pub model_fingerprint: String,
     pub device: String,
+    /// Older reports recorded only the backend.
+    #[serde(default)]
+    pub device_name: Option<String>,
+    #[serde(default)]
+    pub kv_format: Option<String>,
     pub runtime_profile: String,
     pub resolved_overrides: BTreeMap<String, String>,
 }
@@ -50,6 +55,9 @@ pub struct Measurement {
     /// Exact input stream consumed by this phase, for workload compatibility.
     #[serde(default)]
     pub input_tokens: Vec<u32>,
+    /// Greedy choices suppressed by the replay policy, absent in legacy runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_tokens: Vec<u32>,
     pub samples_tok_s: Vec<f64>,
     pub summary: Distribution,
     pub fast_path: FastPathStats,
@@ -68,6 +76,7 @@ impl Measurement {
             tokens,
             context_tokens: None,
             input_tokens: Vec::new(),
+            excluded_tokens: Vec::new(),
             samples_tok_s,
             summary,
             fast_path: FastPathStats::default(),
@@ -169,6 +178,7 @@ impl RegressionPolicy {
         if baseline.tokens != candidate.tokens
             || baseline.context_tokens != candidate.context_tokens
             || baseline.input_tokens != candidate.input_tokens
+            || baseline.excluded_tokens != candidate.excluded_tokens
         {
             reasons.push("incompatible token workload or starting context".into());
         }
@@ -232,6 +242,23 @@ mod tests {
                 .evaluate(&baseline, &candidate)
                 .passed
         );
+    }
+
+    #[test]
+    fn greedy_exclusions_invalidate_an_unmasked_baseline() {
+        let base = Measurement::new("decode", 32, vec![100.0]);
+        let mut candidate = base.clone();
+        candidate.excluded_tokens = vec![1, 106];
+        let policy = RegressionPolicy::default();
+        assert!(!policy.evaluate(&base, &candidate).passed);
+        let json = serde_json::to_string(&candidate).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Measurement>(&json).unwrap(),
+            candidate
+        );
+        assert!(!serde_json::to_string(&base)
+            .unwrap()
+            .contains("excluded_tokens"));
     }
 
     #[test]

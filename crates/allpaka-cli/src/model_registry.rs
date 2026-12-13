@@ -6,6 +6,7 @@ use std::sync::Arc;
 #[derive(Debug)]
 struct ModelEntry<T> {
     model: Arc<T>,
+    file_key: Option<String>,
     bytes: u64,
     last_used: u64,
 }
@@ -42,6 +43,16 @@ impl<T> ModelRegistry<T> {
         self.entries.keys().map(String::as_str)
     }
 
+    pub fn set_file_key(&mut self, name: &str, key: String) {
+        if let Some(entry) = self.entries.get_mut(name) {
+            entry.file_key = Some(key);
+        }
+    }
+
+    pub fn file_key(&self, name: &str) -> Option<&str> {
+        self.entries.get(name)?.file_key.as_deref()
+    }
+
     pub fn get(&mut self, name: &str) -> Option<Arc<T>> {
         self.clock = self.clock.wrapping_add(1);
         let entry = self.entries.get_mut(name)?;
@@ -71,6 +82,7 @@ impl<T> ModelRegistry<T> {
             name,
             ModelEntry {
                 model: Arc::new(model),
+                file_key: None,
                 bytes,
                 last_used: self.clock,
             },

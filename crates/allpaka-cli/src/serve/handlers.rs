@@ -50,8 +50,8 @@ pub(super) fn prompt_predict(
     let raw_messages = req["messages"].as_array().map_or(&[][..], Vec::as_slice);
     let completion = predict_prompt_continuation(
         context.inference.tok,
-        &context.inference.chat.tokens,
         raw_messages,
+        &context.inference.chat.tokens,
         draft,
         max_k,
     );
@@ -137,13 +137,18 @@ pub(super) fn chat_completions(
         _ => None,
     };
     let tools = tool_specs.as_deref();
-    if tools.is_some() && matches!(context.inference.template, Template::Llama3 { .. }) {
-        // The Hermes convention below is what Qwen (ChatML) was trained on;
-        // pretending Llama 3 understands it would fail silently.
+    if tools.is_some()
+        && !matches!(
+            context.inference.template,
+            Template::ChatMl { .. } | Template::Glm { .. }
+        )
+    {
+        // Only platforms with existing support for the tool loop should
+        // receive the server's tool convention.
         return respond(
             stream,
             400,
-            &json!({"error": "tools are only supported with the ChatML template"}),
+            &json!({"error": "tools require a ChatML or GLM template", "code":"tools_unsupported"}),
         );
     }
     let tool_choice = ToolChoice::parse(&req["tool_choice"]);

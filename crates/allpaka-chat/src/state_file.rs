@@ -17,7 +17,7 @@ use std::{
     sync::{Mutex, MutexGuard, OnceLock},
 };
 
-const MAX_STATE_BYTES: usize = 65536;
+pub(crate) const MAX_STATE_BYTES: usize = 65536;
 
 pub(crate) struct StateGuard {
     _thread: MutexGuard<'static, ()>,

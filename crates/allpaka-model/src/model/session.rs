@@ -3,11 +3,37 @@
 use super::{DecodeOptions, Model};
 use crate::kv::KvCache;
 
+/// Preserve the order of RoPE operations used by the CPU. Multiplying a
+/// pre-rounded inverse frequency by pos can change a Q8 code downstream.
+#[derive(Clone)]
+pub(super) struct CpuRope {
+    pub(super) step: f32,
+    pub(super) scale: f32,
+    pub(super) factors: Option<std::sync::Arc<[f32]>>,
+}
+impl CpuRope {
+    pub(super) fn append(&self, cache: &mut Vec<[f32; 2]>, pos: usize, pairs: usize) {
+        let mut angle = pos as f32;
+        for i in 0..pairs {
+            let value = if let Some(factors) = &self.factors {
+                angle / factors[i]
+            } else {
+                angle
+            };
+            cache.push((value * self.scale).sin_cos().into());
+            angle *= self.step;
+        }
+    }
+}
+
 /// Mutable decode state: the cache plus the implicit position.
 pub struct Session {
     pub(crate) kv: KvCache,
     pub(crate) rope_cache: Vec<[f32; 2]>,
     pub(crate) rope_cache_pairs: usize,
+    #[cfg(target_os = "macos")]
+    metal_rope_base: Option<f32>,
+    cpu_rope: Option<CpuRope>,
     /// Present only for models with gated-delta-net layers (qwen35moe).
     pub ssm: Option<crate::kv::SsmCache>,
     pub(crate) decode: DecodeOptions,
@@ -56,8 +82,38 @@ impl Session {
         }
         let have = self.rope_cache.len() / self.rope_cache_pairs;
         if have < needed_positions {
+            #[cfg(target_os = "macos")]
+            if let Some(theta) = self.metal_rope_base {
+                // Amortize a single GPU wait over a block of decode positions.
+                // Use the same table for batched prefill and individual steps.
+                let end = needed_positions
+                    .saturating_add(255)
+                    .min(self.capacity())
+                    .max(needed_positions);
+                let start = self.rope_cache.len();
+                self.rope_cache
+                    .resize(end * self.rope_cache_pairs, [0.0; 2]);
+                if allpaka_backend::gpu::rope_table(
+                    theta,
+                    self.rope_cache_pairs,
+                    have,
+                    &mut self.rope_cache[start..],
+                )
+                .is_some()
+                {
+                    return;
+                }
+                self.rope_cache.truncate(start);
+                self.metal_rope_base = None;
+            }
             self.rope_cache
                 .reserve((needed_positions - have) * self.rope_cache_pairs);
+            if let Some(cpu) = &self.cpu_rope {
+                for pos in have..needed_positions {
+                    cpu.append(&mut self.rope_cache, pos, self.rope_cache_pairs);
+                }
+                return;
+            }
             for pos in have..needed_positions {
                 for &freq in rope_inv_freq {
                     self.rope_cache.push((pos as f32 * freq).sin_cos().into());
@@ -68,6 +124,18 @@ impl Session {
 }
 
 impl<'a> Model<'a> {
+    #[cfg(target_os = "macos")]
+    fn metal_rope_base(&self) -> Option<f32> {
+        let width = self.config.rope_dim as usize;
+        let theta = self.config.rope_freq_base;
+        // GGUF frequency factors and sliding-window scaling must survive.
+        // Only regenerate frequencies when the loaded table is standard.
+        (matches!(width, 64 | 128 | 256)
+            && allpaka_backend::gpu::is_attached()
+            && self.rope_inv_freq == allpaka_backend::ops::rope_inv_freq(width, theta))
+        .then_some(theta)
+    }
+
     /// A session whose KV cache has one extra layer for the MTP block
     /// (index n_layers); plain sessions do not pay for it.
     pub fn new_session_mtp(&self, context_tokens: usize) -> Session {
@@ -87,6 +155,9 @@ impl<'a> Model<'a> {
             kv: KvCache::with_active_layers(&kv_active, self.config.kv_dim(), context_tokens),
             rope_cache: Vec::new(),
             rope_cache_pairs: self.config.rope_dim as usize / 2,
+            #[cfg(target_os = "macos")]
+            metal_rope_base: self.metal_rope_base(),
+            cpu_rope: self.cpu_rope.clone(),
             ssm: self.config.ssm.as_ref().map(|s| {
                 crate::kv::SsmCache::with_active_layers(
                     &ssm_active,
@@ -116,6 +187,9 @@ impl<'a> Model<'a> {
             kv: KvCache::with_active_layers(&kv_active, self.config.kv_dim(), context_tokens),
             rope_cache: Vec::new(),
             rope_cache_pairs: self.config.rope_dim as usize / 2,
+            #[cfg(target_os = "macos")]
+            metal_rope_base: self.metal_rope_base(),
+            cpu_rope: self.cpu_rope.clone(),
             ssm: self.config.ssm.as_ref().map(|s| {
                 crate::kv::SsmCache::with_active_layers(
                     &ssm_active,

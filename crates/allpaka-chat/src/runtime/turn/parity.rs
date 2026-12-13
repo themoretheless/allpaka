@@ -45,7 +45,11 @@ impl Turn<'_> {
                     "glob_files is unavailable in restricted sessions"
                 ))));
             }
-            let wd = s.lock().unwrap().working_dir.clone();
+            let wd = s
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .working_dir
+                .clone();
             return Ok(Some(crate::patch::glob_files(
                 project,
                 wd.as_deref(),
@@ -72,7 +76,11 @@ impl Turn<'_> {
             let allow = !settings.mode.is_read_only()
                 && settings.allow_writes
                 && project.roots.iter().any(|r| r.writable);
-            let wd = s.lock().unwrap().working_dir.clone();
+            let wd = s
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .working_dir
+                .clone();
             return Ok(Some(crate::patch::apply_patch(
                 project,
                 wd.as_deref(),
@@ -476,7 +484,10 @@ impl Turn<'_> {
                     "{name} requires a non-ephemeral Auto/Goal turn with command execution enabled"
                 ))));
             }
-            let scheduled_origin = s.lock().unwrap().scheduled_origin;
+            let scheduled_origin = s
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .scheduled_origin;
             return Ok(Some(crate::schedule::execute_tool(
                 app,
                 settings,
@@ -521,7 +532,11 @@ impl Turn<'_> {
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
             };
-            let wd = s.lock().unwrap().working_dir.clone();
+            let wd = s
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .working_dir
+                .clone();
             let proj = project.clone();
             let data = app.data.clone();
             return Ok(Some(
@@ -565,7 +580,11 @@ impl Turn<'_> {
                         .filter_map(|v| v.as_str().map(str::to_owned))
                         .collect()
                 });
-            let wd = s.lock().unwrap().working_dir.clone();
+            let wd = s
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .working_dir
+                .clone();
             let res = crate::verify::run_verification(
                 app,
                 Some(session_id),
@@ -577,7 +596,9 @@ impl Turn<'_> {
             )
             .await;
             if let Ok(ref report) = res {
-                s.lock().unwrap().last_verification = Some(report.clone());
+                s.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .last_verification = Some(report.clone());
                 crate::persist(app, s);
             }
             return Ok(Some(res.and_then(|r| Ok(serde_json::to_value(r)?))));
@@ -593,7 +614,12 @@ impl Turn<'_> {
             .first()
             .map(|r| r.path.clone())
             .context("No project root available")?;
-        let wd = self.s.lock().unwrap().working_dir.clone();
+        let wd = self
+            .s
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .working_dir
+            .clone();
         Ok(match wd.as_deref() {
             Some(w) => crate::ext::resolve_project_root(&self.ctx.project, w, false)
                 .and_then(|(r, rel)| tools::resolve(&r.path, &rel, false))

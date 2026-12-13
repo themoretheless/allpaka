@@ -256,7 +256,12 @@ pub(crate) struct SpillQuery {
 }
 
 fn ensure_session_exists(app: &App, id: &str) -> std::result::Result<(), crate::ApiError> {
-    if !app.sessions.lock().unwrap().contains_key(id) {
+    if !app
+        .sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(id)
+    {
         return Err(not_found("Conversation not found"));
     }
     Ok(())

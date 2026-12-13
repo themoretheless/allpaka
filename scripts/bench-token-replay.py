@@ -5,20 +5,20 @@
         --model <model.gguf> --out <report.json> [--prompt-file text.txt]
         [--new-tokens 128] [--rounds 3]
 
-The prompt is tokenized once, by llama-server, and the same ids go to both
-engines: `allpaka bench --engine` reads them from ALLPAKA_BENCH_TOKENS, and
-llama-server gets them as a token array on /completion. Both prefill the
-stream into an empty cache and decode greedily from its end. Rounds alternate
-the engines; each engine runs in its own fresh process per round.
+llama-server tokenizes the prompt once. Both engines start with the same
+token IDs and empty caches. Fixed-length greedy generation suppresses the
+same end-of-generation IDs from the first prediction onward. Each round
+uses fresh processes and alternates the engines' starting order.
 
-The report (schema `allpaka.token-replay/1`) records the prompt ids, each
-engine's rates and decoded tokens per round, and a comparability verdict:
+The report (schema `allpaka.token-replay/2`) records the prompt IDs, each
+engine's rates, exclusions and decoded tokens per round, and these checks.
 
-  prompt_identical   the same ids were prefilled by both (by construction)
-  decode_identical   both decoded the same tokens; if not, the first
-                     position where they part ways
-  comparable         prompt identical and decode identical, so prefill and
-                     decode rates measure the same work
+  prompt_identical   both engines consumed the requested prompt
+  decode_identical   both engines selected the same tokens
+  exclusions_match   the same end tokens were suppressed in every round
+  comparable         matched settings and complete, identical streams
+  target_met         comparable, with median ratios >= 1.01x prefill and
+                     >= 1.15x decode (exit status 3 otherwise)
 
 For MoE models the same tokens do not mean the same expert routing: that is
 recorded as a caveat, not checked.
@@ -26,66 +26,19 @@ recorded as a caveat, not checked.
 import argparse
 import json
 import os
-import socket
 import statistics
 import subprocess
 import tempfile
-import time
-import urllib.request
 
-SCHEMA = 'allpaka.token-replay/1'
+from llama_server import LlamaServer
+from llama_target import MINIMUM_RATIOS, PHASES, check_environment, same_accelerator, target, valid_rate
+
+SCHEMA = 'allpaka.token-replay/2'
 DEFAULT_PROMPT = (
     'You are reviewing a pull request that changes how a key-value cache is allocated on a GPU. '
     'Explain, step by step, what could go wrong when a session is rebuilt in place with a larger '
     'capacity, which state might still refer to the old buffer, and how you would test for it. '
 ) * 12
-
-
-def free_port():
-    with socket.socket() as s:
-        s.bind(('127.0.0.1', 0))
-        return s.getsockname()[1]
-
-
-def post(port, path, body, timeout=600):
-    request = urllib.request.Request(f'http://127.0.0.1:{port}{path}', data=json.dumps(body).encode(),
-                                     headers={'Content-Type': 'application/json'})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return json.loads(response.read())
-
-
-class LlamaServer:
-    def __init__(self, binary, model):
-        self.port = free_port()
-        self.process = subprocess.Popen([binary, '-m', model, '--port', str(self.port), '-ngl', '99',
-                                         '-c', '40960'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(1200):
-            if self.process.poll() is not None:
-                raise SystemExit('llama-server exited')
-            try:
-                with urllib.request.urlopen(f'http://127.0.0.1:{self.port}/health', timeout=2) as r:
-                    if r.status == 200:
-                        return
-            except OSError:
-                time.sleep(0.5)
-        raise SystemExit('llama-server did not become ready')
-
-    def tokenize(self, text):
-        return [t if isinstance(t, int) else t['id'] for t in
-                post(self.port, '/tokenize', {'content': text, 'add_special': True})['tokens']]
-
-    def completion(self, ids, n):
-        reply = post(self.port, '/completion', {
-            'prompt': ids, 'n_predict': n, 'temperature': 0, 'top_k': 1, 'cache_prompt': False,
-            'return_tokens': True, 'ignore_eos': True})
-        timings = reply['timings']
-        return {'prefill_tok_s': round(timings['prompt_per_second'], 1),
-                'decode_tok_s': round(timings['predicted_per_second'], 1),
-                'tokens': reply.get('tokens', [])}
-
-    def close(self):
-        self.process.kill()
-        self.process.wait()
 
 
 def run_allpaka(binary, model, ids_path, n, report_path):
@@ -96,14 +49,27 @@ def run_allpaka(binary, model, ids_path, n, report_path):
         raise SystemExit(f'allpaka bench failed:\n{done.stderr[-2000:]}')
     with open(report_path) as f:
         report = json.load(f)
-    by_name = {m['name']: m for m in report['measurements']}
+    measurements = report['measurements']
+    by_name = {m['name']: m for m in measurements}
+    if report['metadata']['device'] not in ('metal', 'cuda') or len(by_name) != len(measurements):
+        raise SystemExit('expected one GPU measurement per phase')
     decode = by_name['decode']
     # Decode inputs are the first token and then each generated one but the
     # last; the generated stream is the inputs shifted by one.
     inputs = decode['input_tokens']
-    return {'prefill_tok_s': round(by_name['prefill']['summary']['median'], 1),
-            'decode_tok_s': round(decode['summary']['median'], 1),
-            'tokens': inputs, 'prompt_tokens': by_name['prefill']['input_tokens']}
+    prefill = by_name['prefill']
+    if (prefill['context_tokens'] != 0 or prefill['tokens'] != len(prefill['input_tokens'])
+            or decode['context_tokens'] != len(prefill['input_tokens'])
+            or decode['tokens'] != n or decode['fast_path']['successes'] != n
+            or decode['fast_path']['attempts'] != n or decode['fast_path']['declines']):
+        raise SystemExit('allpaka did not run the requested GPU replay workload')
+    meta = report['metadata']
+    return {'accelerator': dict(backend=meta['device'], device_name=meta['device_name'],
+                                kv_format=meta['kv_format']),
+            'prefill_tok_s': prefill['summary']['median'],
+            'decode_tok_s': decode['summary']['median'],
+            'tokens': inputs, 'prompt_tokens': prefill['input_tokens'],
+            'excluded_tokens': decode.get('excluded_tokens', [])}
 
 
 def first_difference(a, b):
@@ -111,6 +77,56 @@ def first_difference(a, b):
         if x != y:
             return i
     return None if len(a) == len(b) else min(len(a), len(b))
+
+
+def summarize(model, ids, n, rounds):
+    if not rounds or not ids or n < 1:
+        raise ValueError('nonempty prompt, decode and rounds required')
+    engines = ('allpaka', 'llama')
+    rates = ('prefill_tok_s', 'decode_tok_s')
+    medians = {}
+    for engine in engines:
+        medians[engine] = {}
+        for key in rates:
+            values = [row[engine][key] for row in rounds]
+            if not all(valid_rate(v) for v in values):
+                raise ValueError(f'invalid {engine} {key}')
+            medians[engine][key] = statistics.median(values)
+    prompt_identical = all(row['allpaka']['prompt_tokens'] == ids for row in rounds)
+    differences = [first_difference(row['allpaka']['tokens'], row['llama']['tokens']) for row in rounds]
+    split = min((i for i in differences if i is not None), default=None)
+    stable = all(row[e]['tokens'] == rounds[0][e]['tokens'] for e in engines for row in rounds)
+    complete = all(len(row[e]['tokens']) == n for e in engines for row in rounds)
+    matching_gpu = same_accelerator([pair[e] for pair in rounds for e in engines])
+    excluded = rounds[0]['llama'].get('excluded_tokens', [])
+    exclusions_match = all(row[e].get('excluded_tokens', []) == excluded
+                           and not set(excluded).intersection(row[e]['tokens'])
+                           for row in rounds for e in engines)
+    comparable = (matching_gpu and prompt_identical and exclusions_match
+                  and split is None and stable and complete)
+    report = {
+        'schema': SCHEMA,
+        'model': os.path.basename(model),
+        'prompt_tokens': ids,
+        'new_tokens': n,
+        'rounds': [{engine: {k: v for k, v in row[engine].items() if k != 'prompt_tokens'}
+                    for engine in row} for row in rounds],
+        'median': medians,
+        'comparability': {
+            'gpu_and_kv_identical': matching_gpu,
+            'prompt_identical': prompt_identical,
+            'exclusions_match': exclusions_match,
+            'decode_identical': split is None,
+            'decode_first_difference': split,
+            'streams_stable_across_rounds': stable,
+            'streams_complete': complete,
+            'comparable': comparable,
+            'caveats': ['For MoE models identical tokens do not imply identical expert routing.'],
+        },
+    }
+    rates = [{phase: medians[e][f'{phase}_tok_s'] for phase in PHASES} for e in engines]
+    report.update(target(*rates, comparable=comparable))
+    return report
 
 
 def main():
@@ -123,18 +139,30 @@ def main():
     p.add_argument('--new-tokens', type=int, default=128)
     p.add_argument('--rounds', type=int, default=3)
     a = p.parse_args()
+    if a.rounds < 1 or not 1 <= a.new_tokens <= 32768:
+        p.error('positive rounds and 1..32768 new tokens required')
+    check_environment()
     text = open(a.prompt_file, encoding='utf-8').read() if a.prompt_file else DEFAULT_PROMPT
 
-    work = tempfile.mkdtemp(prefix='allpaka-replay-')
-    llama = LlamaServer(a.llama_server, a.model)
+    with tempfile.TemporaryDirectory(prefix='allpaka-replay-') as work:
+        run_replay(a, text, work)
+
+
+def run_replay(a, text, work):
+    llama = LlamaServer(a.llama_server, a.model, 2048)
     try:
         ids = llama.tokenize(text)
-        llama.completion(ids, 8)  # warm-up, not recorded
+        excluded = llama.excluded_tokens
+        if not excluded:
+            raise SystemExit('cannot confirm which end tokens llama-server suppresses')
     finally:
         llama.close()
+    if not 1 <= len(ids) <= 32768:
+        raise SystemExit('prompt must contain 1..32768 tokens')
+    context = max(2048, len(ids) + max(8, a.new_tokens) + 1)
     ids_path = os.path.join(work, 'prompt.json')
     with open(ids_path, 'w') as f:
-        json.dump(ids, f)
+        json.dump({'tokens': ids, 'excluded_tokens': excluded}, f)
 
     rounds = []
     for r in range(a.rounds):
@@ -145,8 +173,10 @@ def main():
                 row['allpaka'] = run_allpaka(a.allpaka, a.model, ids_path, a.new_tokens,
                                              os.path.join(work, f'allpaka-{r}.json'))
             else:
-                server = LlamaServer(a.llama_server, a.model)
+                server = LlamaServer(a.llama_server, a.model, context)
                 try:
+                    if server.excluded_tokens != excluded:
+                        raise SystemExit('llama-server changed its end tokens between rounds')
                     server.completion(ids, 8)
                     row['llama'] = server.completion(ids, a.new_tokens)
                 finally:
@@ -155,42 +185,24 @@ def main():
         print(f"round {r + 1}: allpaka pp {row['allpaka']['prefill_tok_s']} tg {row['allpaka']['decode_tok_s']}"
               f" | llama pp {row['llama']['prefill_tok_s']} tg {row['llama']['decode_tok_s']}", flush=True)
 
-    ours, theirs = rounds[0]['allpaka'], rounds[0]['llama']
-    prompt_identical = all(r['allpaka']['prompt_tokens'] == ids for r in rounds)
-    split = first_difference(ours['tokens'], theirs['tokens'])
-    stable = all(r['allpaka']['tokens'] == ours['tokens'] and r['llama']['tokens'] == theirs['tokens']
-                 for r in rounds)
-    median = lambda engine, key: statistics.median(r[engine][key] for r in rounds)
-    report = {
-        'schema': SCHEMA,
-        'model': os.path.basename(a.model),
-        'prompt_tokens': ids,
-        'new_tokens': a.new_tokens,
-        'rounds': [{engine: {k: v for k, v in row[engine].items() if k != 'prompt_tokens'}
-                    for engine in row} for row in rounds],
-        'median': {engine: {'prefill_tok_s': median(engine, 'prefill_tok_s'),
-                            'decode_tok_s': median(engine, 'decode_tok_s')} for engine in ('allpaka', 'llama')},
-        'comparability': {
-            'prompt_identical': prompt_identical,
-            'decode_identical': split is None,
-            'decode_first_difference': split,
-            'streams_stable_across_rounds': stable,
-            'comparable': prompt_identical and split is None,
-            'caveats': ['For MoE models identical tokens do not imply identical expert routing.'],
-        },
-    }
+    report = summarize(a.model, ids, a.new_tokens, rounds)
+    report['llama_server'] = dict(context=context, slots=1, type_k='f16', type_v='f16')
     with open(a.out, 'w') as f:
         json.dump(report, f, indent=2)
         f.write('\n')
     c = report['comparability']
-    print(f"prompt identical: {c['prompt_identical']}; decode identical: {c['decode_identical']}"
+    split = c['decode_first_difference']
+    print(f"prompt identical: {c['prompt_identical']}; exclusions match: {c['exclusions_match']}; "
+          f"decode identical: {c['decode_identical']}"
           + ('' if split is None else f' (first difference at token {split})')
           + f"; comparable: {c['comparable']}")
-    m = report['median']
-    print(f"median prefill {m['allpaka']['prefill_tok_s']} vs {m['llama']['prefill_tok_s']} "
-          f"({m['allpaka']['prefill_tok_s'] / m['llama']['prefill_tok_s'] * 100:.0f}%), "
-          f"decode {m['allpaka']['decode_tok_s']} vs {m['llama']['decode_tok_s']} "
-          f"({m['allpaka']['decode_tok_s'] / m['llama']['decode_tok_s'] * 100:.0f}%)")
+    for phase in ('prefill', 'decode'):
+        key = f'{phase}_tok_s'
+        print(f"{phase} {report['median']['allpaka'][key]:.2f} vs {report['median']['llama'][key]:.2f} "
+              f"({report[phase + '_ratio']:.5f}x)")
+    if not report['target_met']:
+        print(f"Replay did not meet both targets {MINIMUM_RATIOS}")
+        raise SystemExit(3)
 
 
 if __name__ == '__main__':

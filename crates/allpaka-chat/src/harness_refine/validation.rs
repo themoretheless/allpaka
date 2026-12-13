@@ -366,7 +366,10 @@ pub(super) async fn validate_champion(
         base_tree,
         champion_tree,
         requested_runs: plan.validation_runs,
-        rollout_count: *ledger.rollouts.lock().unwrap(),
+        rollout_count: *ledger
+            .rollouts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
         wins,
         losses,
         ties,

@@ -1,0 +1,14 @@
+[package]
+name = "allpaka-model-hub"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Model manager command line and library discovery shared with Allpaka"
+
+[dependencies]
+clap.workspace = true
+allpaka-gguf.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,16 +1,28 @@
-//! The one-buffer GPU verify (`verify_tokens`, encode_verify_tokens) against
+//! The one-buffer GPU verify (`verify_tokens`, encode_token_rows) against
 //! the CPU-reference batch path (`forward_batch_full_hn`): two fresh sessions
 //! through the same prefill and the same 4-token batch must agree on row 0's
 //! argmax (later rows run the batch path's half-precision tile matmuls, so
 //! their argmax is a printed signal only). Hidden rows are printed as a
-//! regression signal. The decode-exact contract is the second test.
+//! regression signal. Both forced and greedy inputs must match serial decode.
+//! Set ALLPAKA_TEST_VERIFY_MODEL to a dense or hybrid GGUF to
+//! exercise the same checks with a different projection layout.
 
 #![cfg(target_os = "macos")]
 
 use allpaka_gguf::GgufFile;
 use allpaka_model::Model;
 
-const MODEL: &str = "../../models/Qwen3.6-35B-A3B-MTP-UD-Q4_K_M.gguf";
+fn test_model() -> Option<std::path::PathBuf> {
+    if let Some(path) = std::env::var_os("ALLPAKA_TEST_VERIFY_MODEL") {
+        return Some(path.into());
+    }
+    let path = std::path::PathBuf::from("../../models/Qwen3.6-35B-A3B-MTP-UD-Q4_K_M.gguf");
+    if !path.is_file() {
+        eprintln!("SKIP: set ALLPAKA_TEST_VERIFY_MODEL to run GPU verification");
+        return None;
+    }
+    Some(path)
+}
 
 fn argmax(logits: &[f32]) -> u32 {
     logits
@@ -21,16 +33,51 @@ fn argmax(logits: &[f32]) -> u32 {
         .unwrap_or(0)
 }
 
+fn verification_prompt(vocab: u32) -> [u32; 10] {
+    // Preserve the original stream on Qwen while keeping the first
+    // token inside Mistral's smaller vocabulary.
+    [33963, 728, 264, 2716, 1103, 314, 2250, 5839, 7736, 13].map(|token| token % vocab)
+}
+
+#[test]
+fn declined_verify_does_not_advance_the_session() {
+    let Some(path) = test_model() else {
+        return;
+    };
+    let f = GgufFile::open(&path).expect("verification GGUF");
+    let model = Model::load(&f).unwrap();
+    let mut session = model.new_session_mtp(2);
+    let before = session.ssm.as_ref().map(|s| s.snapshot());
+    if let Some(ssm) = session.ssm.as_mut() {
+        ssm.arm_slots(1);
+        let two = [271, 198];
+        assert!(model.verify_tokens(&two, &mut session).unwrap().is_none());
+        assert!(model.forward_batch_hidden(&two, &mut session).is_err());
+        assert_eq!(session.pos(), 0);
+        session.ssm.as_mut().unwrap().disarm_slots();
+    }
+    for input in [&[][..], &[271], &[271, 198, 13], &[271; 9]] {
+        assert!(model.verify_tokens(input, &mut session).unwrap().is_none());
+        assert_eq!(session.pos(), 0);
+        if let Some(state) = &session.ssm {
+            assert!(
+                Some(&state.snapshot()) == before.as_ref(),
+                "declined verify changed recurrent state for {} inputs",
+                input.len()
+            );
+        }
+    }
+}
+
 #[test]
 fn gpu_verify_matches_the_batch_path() {
-    if !std::path::Path::new(MODEL).is_file() {
-        eprintln!("SKIP: {MODEL} not present (CI runners have no models)");
+    let Some(path) = test_model() else {
         return;
-    }
-    let f = GgufFile::open(std::path::Path::new(MODEL)).expect("Qwen3.6 model present");
+    };
+    let f = GgufFile::open(&path).expect("verification GGUF");
     let model = Model::load(&f).unwrap();
-    let prompt = [33963u32, 728, 264, 2716, 1103, 314, 2250, 5839, 7736, 13];
-    let batch = [271u32, 198, 20052, 5044];
+    let prompt = verification_prompt(model.config.vocab);
+    let batch = [271u32, 198, 20052, 5044].map(|token| token % model.config.vocab);
 
     // Reference: fresh session, CPU batch path.
     let mut s1 = model.new_session_mtp(64);
@@ -78,12 +125,21 @@ fn gpu_verify_matches_the_batch_path() {
         );
         let big = diffs.iter().filter(|(_, d)| *d > 0.05).count();
         let worst = diffs[0].1;
-        eprintln!("row {i}: channels >0.05: {big}/2048, max diff {worst:.4}");
+        eprintln!("row {i}: channels >0.05: {big}/{hidden}, max diff {worst:.4}");
         // The reference is the CPU/batch path: beyond row 0 its tile-matmul
         // kernels stage weights and activations as HALF, so on hidden values
         // of magnitude ~30 the gap reaches ~5 - the hidden numbers above are
         // a printed regression signal, not an assertion. The argmax equality
         // is the hard check here; decode-exactness is the second test below.
+    }
+    // A rejected draft can contain tokens outside the greedy stream. Replay
+    // precisely these inputs one at a time, including rows on which the
+    // half-precision batch path made a different choice.
+    let mut serial = model.new_session_mtp(64);
+    model.forward_batch_hidden(&prompt, &mut serial).unwrap();
+    for (row, (&input, &verified)) in batch.iter().zip(&argmax_gpu).enumerate() {
+        let expected = argmax(&model.forward(input, &mut serial).unwrap());
+        assert_eq!(verified, expected, "forced decode at row {row}");
     }
 }
 
@@ -96,42 +152,51 @@ fn gpu_verify_matches_the_batch_path() {
 /// the batched kernels.
 #[test]
 fn verify_rows_match_greedy_decode() {
-    if !std::path::Path::new(MODEL).is_file() {
-        eprintln!("SKIP: {MODEL} not present (CI runners have no models)");
+    let Some(path) = test_model() else {
         return;
-    }
-    let f = GgufFile::open(std::path::Path::new(MODEL)).expect("Qwen3.6 model present");
+    };
+    let f = GgufFile::open(&path).expect("verification GGUF");
     let model = Model::load(&f).unwrap();
-    let prompt = [33963u32, 728, 264, 2716, 1103, 314, 2250, 5839, 7736, 13];
+    let prompt = verification_prompt(model.config.vocab);
     let hidden = model.config.hidden as usize;
 
-    // Plain greedy stream, 8 tokens, GPU decode path.
+    // One successor for every row, including the last row of a full tile.
     let mut sa = model.new_session_mtp(64);
     let xs = model.forward_batch_hidden(&prompt, &mut sa).unwrap();
     let mut logits = model
         .lm_head(&model.output_normed(&xs[(prompt.len() - 1) * hidden..]))
         .unwrap();
     let mut stream = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..9 {
         let t = argmax(&logits);
         stream.push(t);
         logits = model.forward(t, &mut sa).unwrap();
     }
     eprintln!("stream: {stream:?}");
 
-    for m in [5usize, 3, 2] {
+    for m in [8usize, 5, 3, 2] {
         let mut sb = model.new_session_mtp(64);
         model.forward_batch_hidden(&prompt, &mut sb).unwrap();
         let batch = &stream[..m];
-        let (rows, _hidden) = model
+        let (rows, states) = model
             .verify_tokens(batch, &mut sb)
             .unwrap()
             .expect("verify_tokens engages on this machine");
+        assert_eq!(rows.len(), m);
+        assert_eq!(sb.pos(), prompt.len() + m);
+        assert_eq!(states.len(), m * hidden);
+        assert!(states.iter().all(|x| x.is_finite()));
         eprintln!(
             "m={m}: batch {batch:?} rows {rows:?} want {:?}",
-            &stream[1..m]
+            &stream[1..=m]
         );
         for (r, &got) in rows.iter().enumerate() {
+            // A caller accepting a draft uses these hidden rows for
+            // the next prediction. Check their stride and normalization.
+            let projected = model
+                .lm_head(&states[r * hidden..(r + 1) * hidden])
+                .unwrap();
+            assert_eq!(argmax(&projected), got, "hidden row {r} at m={m}");
             let want = stream[r + 1];
             assert_eq!(got, want, "m={m} row {r}: verify {got} != decode {want}");
         }

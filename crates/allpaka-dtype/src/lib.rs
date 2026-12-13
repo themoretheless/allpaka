@@ -57,6 +57,8 @@ pub enum GgmlType {
     F16,
     /// bfloat16 (ggml id 30): e.g. qwen35moe MTP router weights.
     BF16,
+    /// Nonlinear 4-bit codebook, one half scale per 32 values.
+    Iq4Nl,
     Q5_0,
     Q8_0,
     Q2K,
@@ -87,6 +89,7 @@ impl GgmlType {
             12 => GgmlType::Q4K,
             13 => GgmlType::Q5K,
             14 => GgmlType::Q6K,
+            20 => GgmlType::Iq4Nl,
             other => GgmlType::Other(other),
         }
     }
@@ -96,7 +99,7 @@ impl GgmlType {
     pub const fn block_elements(self) -> Option<u64> {
         match self {
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 => Some(1),
-            GgmlType::Q5_0 | GgmlType::Q8_0 => Some(32),
+            GgmlType::Iq4Nl | GgmlType::Q5_0 | GgmlType::Q8_0 => Some(32),
             GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K => {
                 Some(256)
             }
@@ -112,6 +115,7 @@ impl GgmlType {
             GgmlType::F32 => Some(4),
             GgmlType::F16 | GgmlType::BF16 => Some(2),
             GgmlType::Q8_0 => Some(34),
+            GgmlType::Iq4Nl => Some(18),
             GgmlType::Q5_0 => Some(22),
             GgmlType::Q2K => Some(84),
             GgmlType::Q3K => Some(110),

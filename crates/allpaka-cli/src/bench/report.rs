@@ -68,7 +68,10 @@ pub(super) fn print_capability_report(
     println!("    residency: windows={weight_windows} set={residency_set}");
     println!("    encoders: concurrent, resource-barriers=enabled");
     println!("    kv: page-aligned-f16, checked-at-session-runtime");
-    println!("    prefill: gpu-counters-enabled");
+    println!(
+        "    prefill: gpu-counters-enabled chunk={}",
+        model.prompt_chunk_size()
+    );
     println!("    decode: checked-whole-token-fast-path");
     println!("    tensor-types:");
     let mut census = BTreeMap::<String, (usize, u64, bool)>::new();
@@ -80,6 +83,7 @@ pub(super) fn print_capability_report(
         let metal_matmul = matches!(
             tensor.ggml_type,
             allpaka_gguf::GgmlType::F32
+                | allpaka_gguf::GgmlType::Iq4Nl
                 | allpaka_gguf::GgmlType::Q5_0
                 | allpaka_gguf::GgmlType::Q8_0
                 | allpaka_gguf::GgmlType::Q2K
@@ -147,6 +151,8 @@ pub(super) fn write_engine_report(
             } else {
                 "cpu".into()
             },
+            device_name: allpaka_backend::gpu::device_name(),
+            kv_format: Some(allpaka_model::KvCache::FORMAT.into()),
             runtime_profile: std::env::var("ALLPAKA_PROFILE").unwrap_or_else(|_| "auto".into()),
             resolved_overrides: overrides,
         },

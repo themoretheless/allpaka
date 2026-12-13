@@ -3,11 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>allpaka · Studio</title>
+  <title>Allpaka Studio</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/content.js" defer></script>
   <script src="/files.js" defer></script>
   <script src="/harness-ext.js" defer></script>
+  <script src="/coordinator.js" defer></script>
+  <script src="/swarm-teams.js" defer></script>
+  <script src="/studio-client.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -31,6 +34,8 @@
 
   <button id="new-chat" class="new-chat"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg> Новый чат</button>
 
+  <button id="coordinator-open" type="button"><svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="1" width="6" height="5" rx="1.5"/><path d="M10 6v4m-6 4v-4h12v4"/><rect x="1" y="14" width="6" height="5" rx="1.5"/><rect x="13" y="14" width="6" height="5" rx="1.5"/></svg>Координатор</button>
+  <button type="button" id="client-open"><i class="coord-dot" id="client-light"></i>Мои агенты<span id="client-count"></span></button>
   <input id="search" type="search" placeholder="Найти разговор…" aria-label="Поиск чатов">
 
   <div class="history-controls">
@@ -130,7 +135,7 @@
 
     <div class="composer">
       <div class="prompt-wrap">
-        <textarea id="prompt" rows="3" placeholder="Задача, вопрос или уточнение…" aria-label="Сообщение"></textarea>
+        <textarea id="prompt" rows="3" placeholder="Задача или вопрос…  Enter — отправить, Shift+Enter — новая строка" aria-label="Сообщение" enterkeyhint="send"></textarea>
         <div class="prompt-ghost" id="prompt-ghost" aria-hidden="true"></div>
       </div>
       <div id="command-menu" hidden></div>
@@ -155,6 +160,7 @@
     <label>Модель<select id="provider"></select></label>
     <label class="model-field">Model ID<input id="model" list="models" placeholder="Выберите или введите model ID" autocomplete="off"><datalist id="models"></datalist></label>
     <button id="load-models" title="Загрузить модели провайдера">Обновить</button>
+    <button type="button" id="desktop-open" hidden>Запустить модель на этом компьютере</button>
     <label title="Запасной провайдер при ошибке или лимите основного">Резерв<select id="fallback-provider"><option value="">Нет</option></select></label>
     <label class="model-field" title="Model ID запасного провайдера">Резерв ID<input id="fallback-model" maxlength="200" placeholder="Запасной Model ID" autocomplete="off"></label>
   </div>
@@ -232,16 +238,149 @@
       <span title="Заполнение окна контекста"><i id="context-gauge"></i> <b id="context-reading">—</b></span>
     </div>
     <div class="composer-foot"><span id="mode-help">Chat · чтение контекста и ответы</span>
-        <span class="composer-hint">⌘ ↵</span></div>
+        <span class="composer-hint">Enter ↑ · Shift+Enter ↵</span></div>
 
-    <details id="swarm-config" hidden>
-      <summary>Swarm · участники, волны и синтез</summary>
-      <p class="muted">Каждый участник — отдельный агент со своим провайдером, моделью и ролью. Участники только читают подключённый контекст; запись в Swarm-режиме недоступна. Итог собирает синтезатор в один MASTER-ответ.</p>
-      <div id="swarm-members"></div>
-      <div class="swarm-actions">
-        <button id="swarm-add-member" type="button">＋ Участник</button>
-        <button id="swarm-fill-defaults" type="button">Заполнить по умолчанию</button>
+    <div class="team-bar">
+      <select id="team-quick" aria-label="Команда для этого чата" title="Выбрать команду для следующего запроса">
+        <option value="">Одна модель</option>
+      </select>
+      <button type="button" id="swarm-config" hidden>Настроить команду</button>
+      <small id="team-note" role="status"></small>
+    </div>
+  </section>
+</main>
+
+<dialog id="studio-client" aria-labelledby="client-heading">
+  <header class="coord-header">
+    <div><h2 id="client-heading">Мои агенты</h2><small id="client-host" class="muted"></small></div>
+    <button type="button" id="client-close" aria-label="Закрыть список агентов">×</button>
+  </header>
+  <div class="client-body">
+    <div class="coord-heading"><h3 id="client-state" role="status">Проверяю подключение…</h3>
+      <button type="button" id="client-disconnect" hidden>Отключиться</button></div>
+    <p id="client-error" role="alert" hidden></p>
+    <section id="client-settings">
+      <p class="muted">Выберите модель на этом компьютере. Координатор сможет передавать ей текстовые задачи. Файлы и команды недоступны.</p>
+      <div class="client-fields">
+        <label>Порт модели<input id="client-port" type="number" min="1" max="65535" placeholder="8099"></label>
+        <label>Запущенная модель<select id="client-model"></select></label>
+        <button type="button" id="client-models">Обновить</button>
       </div>
+      <p id="client-model-state" class="muted" role="status"></p>
+      <div class="client-save">
+        <button type="button" id="client-save" disabled>Запомнить порт и модель</button>
+        <button type="button" id="client-forget" hidden>Сбросить</button>
+        <small id="client-saved" class="muted" role="status"></small>
+      </div>
+      <details id="desktop-models" hidden>
+        <summary>Модели на этом компьютере</summary>
+        <div class="desktop-group">
+          <div class="coord-heading">
+            <button type="button" id="desktop-downloads" hidden>Менеджер загрузок</button>
+            <button type="button" id="desktop-list">Обновить библиотеку</button>
+          </div>
+          <div id="desktop-pick">
+            <label>Скачанные модели<select id="desktop-file"></select></label>
+            <button type="button" class="primary" id="desktop-start" disabled>Запустить</button>
+          </div>
+          <p id="desktop-state" class="muted" role="status"></p>
+          <div class="client-save">
+            <button type="button" id="desktop-use" hidden>Чат с этой моделью</button>
+            <button type="button" id="desktop-stop" hidden>Остановить модель</button>
+          </div>
+          <small class="muted">Запущенная отсюда модель доступна только на этом компьютере и остановится при выходе из Studio.</small>
+        </div>
+      </details>
+      <div class="coord-heading"><h3>Координаторы в сети</h3><button type="button" id="client-search">Найти</button></div>
+      <div id="client-offers"></div>
+      <label>Приглашение<input id="client-url" placeholder="allpaka://…" autocomplete="off" spellcheck="false" maxlength="160"></label>
+      <button type="button" id="client-connect" class="primary">Подключиться к координатору</button>
+    </section>
+    <section id="client-active" hidden>
+      <p id="client-model-name"></p>
+      <div id="client-verify" hidden>
+        <p>Сверьте код с окном координатора на другом компьютере. Подтвердите совпадение на обеих машинах.</p>
+        <div id="client-code" class="coord-confirmation"></div>
+        <button type="button" id="client-accept" class="primary">Код совпадает</button>
+      </div>
+      <div id="client-history">
+        <div id="client-agents"></div>
+        <div class="coord-heading"><h3>Работа на этом компьютере</h3><small id="client-calls"></small></div>
+        <div id="client-jobs"></div>
+      </div>
+    </section>
+  </div>
+</dialog>
+
+<dialog id="coordinator" aria-labelledby="coordinator-heading">
+  <header class="coord-header">
+    <div><h2 id="coordinator-heading">Координатор</h2>
+    <p class="muted">Соберите команду один раз и выбирайте её в любом чате.</p></div>
+    <button type="button" id="coord-close" aria-label="Закрыть координатор">×</button>
+  </header>
+  <div class="coord-columns">
+    <section class="coord-fleet" aria-label="Узлы сети">
+      <label class="coord-destination">Назначить модель<select id="coord-assign" aria-label="Кому назначить модель"></select></label>
+      <div class="coord-heading"><h3>Компьютеры</h3><button type="button" id="coord-refresh">Обновить</button></div>
+      <p class="muted" id="coord-status" role="status"></p>
+      <div id="coord-nodes"></div>
+      <div id="coord-pending" aria-live="polite"></div>
+      <button type="button" id="coord-invite">Пригласить компьютер</button>
+      <button type="button" id="coord-join">Подключиться к координатору</button>
+      <div id="coord-invitation" hidden>
+        <p>На другой машине откройте Allpaka Studio → «Мои агенты». Выберите этот компьютер или вставьте приглашение. Оно действует три минуты.</p>
+        <code id="coord-join-command"></code>
+        <div class="swarm-actions">
+          <button type="button" id="coord-copy">Копировать</button>
+          <button type="button" id="coord-cancel">Отменить</button>
+        </div>
+      </div>
+      <section id="coord-apis" aria-labelledby="coord-api-title">
+        <h4 id="coord-api-title">Облачные API</h4>
+        <p class="muted">Задачу и реплики получит выбранный провайдер. Расход зависит от модели и числа раундов.</p>
+        <div id="coord-cloud"></div>
+      </section>
+      <div id="coord-nearby"></div>
+      <details id="coord-help"><summary>Автопоиск и ручное подключение</summary>
+        <p>Запустите модель на второй машине и укажите одинаковый секретный ключ в переменной <code>ALLPAKA_CLUSTER_KEY</code> на обеих машинах до запуска Studio.</p>
+        <p>В отдельном терминале второй машины выполните</p>
+        <code>allpaka studio --worker-only --lan</code>
+        <p>Для локальной сети нужны UDP 45871 и TCP 8100. Для другой сети укажите доверенный адрес HTTPS или локальный адрес SSH-туннеля в карточке агента.</p>
+      </details>
+    </section>
+    <section class="coord-team" aria-label="Команда">
+      <div class="team-editor">
+        <div class="team-fields">
+          <label>Сохранённые команды<select id="team-choice"><option value="">Новая команда</option></select></label>
+          <label>Название<input id="team-name" maxlength="80" placeholder="Название команды" autocomplete="off"></label>
+          <button type="button" id="team-save">Сохранить</button>
+          <button type="button" id="team-copy" hidden>Создать копию</button>
+          <button type="button" id="team-remove" hidden>Удалить</button>
+        </div>
+        <p id="team-status" class="muted" role="status"></p>
+      </div>
+      <div class="coord-heading"><h3 id="coord-team-title">Агенты</h3>
+        <div class="swarm-actions">
+          <button id="swarm-fill-defaults" type="button">Две роли</button>
+          <button id="swarm-add-member" type="button">＋ Агент</button>
+        </div>
+      </div>
+      <div id="swarm-members"></div>
+      <h3>Как работать вместе</h3>
+      <div class="swarm-options coord-dialogue">
+        <label>Обсуждение<select id="swarm-dialogue">
+          <option value="0">Без обсуждения</option>
+          <option value="1">1 раунд</option><option value="2">2 раунда</option>
+          <option value="3">3 раунда</option><option value="4">4 раунда</option><option value="5">5 раундов</option>
+        </select></label>
+        <label>Готовит итог<select id="swarm-synth-member"></select></label>
+      </div>
+      <p class="muted" id="coord-explain"></p>
+      <div class="swarm-options" id="coord-merge-model">
+        <label>Провайдер<select id="swarm-synth-provider"></select></label>
+        <label>Модель<input id="swarm-synth-model" placeholder="как у сессии" autocomplete="off"></label>
+      </div>
+      <details class="coord-limits"><summary>Исследование, лимиты и критик</summary>
       <div class="swarm-options">
         <label>Волн<select id="swarm-rounds">
           <option value="1" selected>1</option>
@@ -251,14 +390,17 @@
         <label title="Сколько символов отчёта участника попадает в синтез">Отчёт, КБ<input id="swarm-report-kb" type="number" min="1" max="24" value="6"></label>
         <label title="Дополнительный проход, который вычёркивает неподтверждённое"><input id="swarm-critic" type="checkbox"> Критик</label>
       </div>
-      <div class="swarm-options">
-        <label>Синтез: провайдер<select id="swarm-synth-provider"></select></label>
-        <label>Model ID<input id="swarm-synth-model" placeholder="как у сессии" autocomplete="off"></label>
-      </div>
-      <div id="swarm-cost" class="muted"></div>
-    </details>
-  </section>
-</main>
+      </details>
+    </section>
+  </div>
+  <footer class="coord-footer">
+    <div><div id="swarm-cost"></div><small class="muted">Клиенты увидят имена своих агентов. При отправке модели получат текст задачи и ответы коллег.</small></div>
+    <div class="swarm-actions">
+      <button type="button" id="coord-single" hidden>Одна модель</button>
+      <button type="button" id="coord-apply" class="primary">Перейти к задаче</button>
+    </div>
+  </footer>
+</dialog>
 
 <aside class="review-panel" aria-label="Ревью изменений">
   <div class="review-head">

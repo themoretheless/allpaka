@@ -1,8 +1,8 @@
 //! The Metal path: fused dequant-matvec kernels on Apple GPUs.
 //!
-//! Only matrix-vector products go to the GPU - they are where every byte and
-//! every FLOP of decode lives. Norms, RoPE and softmax stay on the CPU: they
-//! touch kilobytes, and a dispatch costs more than they do.
+//! Fused prefill and decode keep activations on the device across layers.
+//! The token path also handles normalization, RoPE and attention. Individual
+//! operations remain available to callers using a mixed CPU and GPU path.
 //!
 //! Weights are never copied. The GGUF mmap is wrapped in `bytesNoCopy` shared
 //! buffers (Apple Silicon memory is unified; the GPU reads the same pages the
@@ -53,6 +53,7 @@ mod verify;
 use verify::*;
 
 mod decode;
+mod decode_profile;
 pub use decode::*;
 
 mod prefill;
@@ -69,6 +70,11 @@ use mega::*;
 
 mod args;
 use args::*;
+
+#[cfg(test)]
+mod attention_tests;
+#[cfg(test)]
+mod gdn_tests;
 
 mod attn;
 pub use attn::*;
@@ -95,24 +101,24 @@ pub fn indexed_matvec_bandwidth(
     slots: usize,
     rounds: u32,
 ) -> Option<f64> {
-    let mut gpu = lock_gpu()?;
-    let mat = resolve(&gpu, ty, w)?;
+    if n_in == 0 || n_out == 0 || slots == 0 || rounds == 0 || n_in > u32::MAX as usize {
+        return None;
+    }
+    let expert_bytes = super::common::row_bytes(ty, n_in)?.checked_mul(n_out)?;
+    if w.len() < expert_bytes.checked_mul(slots)? {
+        return None;
+    }
     let lpr = lanes_per_row(ty, n_in);
+    let threads = n_out.checked_mul(slots)?.checked_mul(lpr)?;
+    if threads > u32::MAX as usize {
+        return None;
+    }
+    let mut gpu = lock_gpu()?;
+    let mut mat = resolve(&gpu, ty, w)?;
+    mat.kernel = indexed_kernel(mat.kernel, lpr, n_out, false);
     let state = gpu
         .pipeline_full(mat.kernel, 1, lpr, true, false)?
         .to_owned();
-    let expert_bytes = match ty {
-        GgmlType::Q2K => n_out * (n_in / 256) * 84,
-        GgmlType::Q3K => n_out * (n_in / 256) * 110,
-        GgmlType::Q4K => n_out * (n_in / 256) * 144,
-        GgmlType::Q5K => n_out * (n_in / 256) * 176,
-        GgmlType::Q6K => n_out * (n_in / 256) * 210,
-        GgmlType::Q8_0 => n_out * (n_in / 32) * 34,
-        _ => return None,
-    };
-    if w.len() < expert_bytes.saturating_mul(slots.max(1)) {
-        return None;
-    }
     let stride = expert_bytes as u64;
     // Stage x / ids / y in the shared arenas.
     let x_elems = n_in.max(slots);
@@ -129,7 +135,7 @@ pub fn indexed_matvec_bandwidth(
         }
         let yp = gpu.y_arena.contents() as *mut u32;
         for s in 0..slots {
-            *yp.add(s) = (s % slots.max(1)) as u32;
+            *yp.add(s) = s as u32;
         }
     }
     let before = gpu_time_stats();
@@ -163,7 +169,7 @@ pub fn indexed_matvec_bandwidth(
                 std::mem::size_of::<GpuIdxArgs>() as u64,
                 &idx as *const GpuIdxArgs as *const _,
             );
-            dispatch_mv_indexed(enc, ty, n_in, n_out, slots);
+            dispatch_mv_indexed(enc, &mat, n_in, n_out, slots);
             enc.end_encoding();
             cmd.commit();
             cmd.wait_until_completed();
@@ -236,9 +242,22 @@ struct MatRef {
     w_off: u64,
 }
 
+impl MatRef {
+    /// The value projection and tied head on Gemma 3 1B use the same
+    /// 36-block Q8_0 reduction. Keep indexed and tiled kernels separate.
+    fn vector_kernel(self, width: usize) -> &'static str {
+        if self.kernel == "matvec_q8_0_mv" && width == 36 * 32 {
+            "matvec_q8_0_grouped"
+        } else {
+            self.kernel
+        }
+    }
+}
+
 fn resolve(gpu: &Gpu, ty: GgmlType, w: &[u8]) -> Option<MatRef> {
     let kernel = match ty {
         GgmlType::Q5_0 => "matvec_q5_0",
+        GgmlType::Iq4Nl => "matvec_iq4_nl",
         GgmlType::Q8_0 => q8_kernel(),
         GgmlType::Q2K => q2_kernel(),
         GgmlType::Q3K => q3_kernel(),
@@ -278,7 +297,7 @@ fn encode_matvec(
     m: usize,
 ) -> u64 {
     let mut dispatched = 0u64;
-    if m >= MM_MIN_M {
+    if let Some(tile) = ProjectionTile::for_batch(mat.ty, n_in, m) {
         // One tile-matmul dispatch for the whole batch; `states` holds the
         // single mm pipeline the caller resolved under the same condition.
         enc.set_compute_pipeline_state(&states[0]);
@@ -287,20 +306,10 @@ fn encode_matvec(
         enc.set_buffer(2, Some(y_buf), y_off as u64);
         let n_in32 = n_in as u32;
         let n_out32 = n_out as u32;
-        let m32 = m as u32;
         enc.set_bytes(3, 4, &n_in32 as *const u32 as *const _);
         enc.set_bytes(4, 4, &n_out32 as *const u32 as *const _);
         enc.set_bytes(5, 8, &mat.w_off as *const u64 as *const _);
-        enc.set_bytes(6, 4, &m32 as *const u32 as *const _);
-        let (bm, bn) = mm_kernel_for(mat.ty, m).map_or((32, 32), |(_, bm, bn)| (bm, bn));
-        enc.dispatch_thread_groups(
-            MTLSize::new(
-                (n_out as u64).div_ceil(bm as u64),
-                (m as u64).div_ceil(bn as u64),
-                1,
-            ),
-            MTLSize::new(128, 1, 1),
-        );
+        tile.dispatch(enc, n_out, m);
         return 1;
     }
     for ((start, _), state) in tiles_for(m).into_iter().zip(states) {
@@ -382,12 +391,9 @@ pub fn ffn_batch(reqs: &[FfnReq]) -> Option<Vec<Vec<f32>>> {
     for (r, (gate, up, down)) in reqs.iter().zip(&mats) {
         let mut per_mat = Vec::with_capacity(3);
         for (mat, n_in) in [(gate, r.hidden), (up, r.hidden), (down, r.ffn)] {
-            // Same routing as matvec_batch: a big batch is one tile-matmul
-            // dispatch, a small one is exact matvec tiles.
-            if r.m >= MM_MIN_M {
-                per_mat.push(vec![gpu
-                    .pipeline(mm_kernel_for(mat.ty, r.m)?.0, 1, 1)?
-                    .to_owned()]);
+            // Use the same tiling as standalone projections.
+            if let Some(tile) = ProjectionTile::for_batch(mat.ty, n_in, r.m) {
+                per_mat.push(vec![gpu.pipeline(tile.kernel, 1, 1)?.to_owned()]);
             } else {
                 let lpr = lanes_per_row(mat.ty, n_in);
                 let mut tiles = Vec::new();
@@ -520,6 +526,62 @@ pub fn ffn_batch(reqs: &[FfnReq]) -> Option<Vec<Vec<f32>>> {
         return None;
     }
     Some(out)
+}
+
+/// Gemma's post-norm and residual feed directly into a second
+/// RMSNorm. Keep the intermediate in registers throughout both reductions.
+struct Sandwich<'a> {
+    gpu: &'a Gpu,
+    pipeline: &'a metal::ComputePipelineStateRef,
+    post: NormRef,
+    next: NormRef,
+    eps: f32,
+    hidden: usize,
+}
+
+impl Sandwich<'_> {
+    fn dispatch(&self, enc: &metal::ComputeCommandEncoderRef, delta: u64, start: u64, rows: usize) {
+        enc.set_compute_pipeline_state(self.pipeline);
+        enc.set_buffer(0, Some(&self.gpu.pf_x), start);
+        enc.set_buffer(1, Some(&self.gpu.y_arena), delta);
+        enc.set_buffer(2, Some(&self.gpu.pf_hs), start);
+        enc.set_buffer(
+            3,
+            Some(&self.gpu.chunks[self.next.chunk].buf),
+            self.next.off,
+        );
+        enc.set_bytes(4, 4, (&(self.hidden as u32) as *const u32).cast());
+        enc.set_bytes(5, 4, (&self.eps as *const f32).cast());
+        enc.set_buffer(
+            6,
+            Some(&self.gpu.chunks[self.post.chunk].buf),
+            self.post.off,
+        );
+        enc.dispatch_thread_groups(MTLSize::new(rows as u64, 1, 1), MTLSize::new(256, 1, 1));
+    }
+}
+
+/// Normalize an attention or FFN output before the residual add. With
+/// use_delta=0, norm_rows reads the entire row before scaling it in place.
+fn post_norm(
+    gpu: &Gpu,
+    enc: &metal::ComputeCommandEncoderRef,
+    at: u64,
+    weights: (&Buffer, u64),
+    hidden: usize,
+    rows: usize,
+    eps: f32,
+) {
+    enc.set_compute_pipeline_state(&gpu.pipelines[&("norm_rows", 1, 1)]);
+    for index in 0..=2 {
+        enc.set_buffer(index, Some(&gpu.y_arena), at);
+    }
+    enc.set_buffer(3, Some(weights.0), weights.1);
+    enc.set_bytes(4, 4, (&(hidden as u32) as *const u32).cast());
+    enc.set_bytes(5, 4, (&eps as *const f32).cast());
+    enc.set_bytes(6, 4, (&0u32 as *const u32).cast());
+    enc.dispatch_thread_groups(MTLSize::new(rows as u64, 1, 1), MTLSize::new(256, 1, 1));
+    enc.memory_barrier_with_resources(&[&gpu.y_arena]);
 }
 
 #[cfg(test)]

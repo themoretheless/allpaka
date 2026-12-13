@@ -626,7 +626,7 @@ fn main() {
         let hd = 128usize;
         let q_dim = n_heads * hd;
         let kv_dim = n_kv * hd;
-        let n_pos = m; // attend over the full causal prefix
+        let n_pos = m.next_multiple_of(8); // MMA reads whole K/V tiles
         let mut rng: u64 = 0x12345678;
         let mut rnd = move || {
             rng = rng
@@ -733,7 +733,7 @@ fn main() {
                 let mut s = 0f32;
                 for d in 0..hd {
                     // SAFETY: `cpu_at` is only called with row/head/dim decoded from an index
-                    // into `a` (`m * q_dim` long), so `row < m == n_pos` and `head < n_heads`.
+                    // into `a` (`m * q_dim` long), so `row < m <= n_pos` and `head < n_heads`.
                     // Then `t <= row`, `kvh < n_kv` and `d < hd` with
                     // `kv_dim == n_kv * hd`, so the index is below `n_pos * kv_dim` and inside the
                     // K half of `kv` (length `2 * n_pos * kv_dim`).
@@ -816,6 +816,7 @@ fn main() {
         for (name, gy) in [
             ("attend_rows_t8", (m as u64).div_ceil(8)),
             ("attend_mm", (m as u64).div_ceil(8)),
+            ("attend_mm16", (m as u64).div_ceil(16)),
         ] {
             let fun = lib.get_function(name, None).unwrap();
             let pipe = device

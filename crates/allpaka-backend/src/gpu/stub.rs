@@ -44,6 +44,10 @@ pub fn is_attached() -> bool {
     false
 }
 
+pub fn device_name() -> Option<String> {
+    None
+}
+
 pub fn memory_architecture() -> crate::memory::MemoryArchitecture {
     crate::memory::MemoryArchitecture::HostOnly
 }

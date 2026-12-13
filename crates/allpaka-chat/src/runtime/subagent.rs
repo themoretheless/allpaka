@@ -96,7 +96,9 @@ pub(crate) async fn run_subagent(
         },
         &Value::Null,
     );
-    let state = shared.lock().unwrap();
+    let state = shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let answer = state
         .messages
         .iter()
@@ -153,12 +155,12 @@ impl AgentEntry {
             "name": self.name,
             "role": self.role,
             "external_runtime": self.external_runtime,
-            "status": *self.status.lock().unwrap(),
+            "status": *self.status.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
             "created_at_ms": self.created_at_ms,
-            "finished_at_ms": *self.finished_at_ms.lock().unwrap(),
-            "answer": *self.answer.lock().unwrap(),
-            "error": *self.error.lock().unwrap(),
-            "mailbox_depth": self.mailbox.lock().unwrap().len(),
+            "finished_at_ms": *self.finished_at_ms.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            "answer": *self.answer.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            "error": *self.error.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            "mailbox_depth": self.mailbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len(),
         })
     }
 }
@@ -379,12 +381,19 @@ impl AgentTreeManager {
             .map(ToOwned::to_owned);
 
         {
-            let map = self.agents.lock().unwrap();
+            let map = self
+                .agents
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let active = map
                 .values()
                 .filter(|e| {
                     e.parent_session_id == parent_session_id
-                        && *e.status.lock().unwrap() == AgentRunStatus::Running
+                        && *e
+                            .status
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            == AgentRunStatus::Running
                 })
                 .count();
             if active >= MAX_ACTIVE_PER_SESSION {
@@ -442,23 +451,40 @@ impl AgentTreeManager {
             let e_task = entry.clone();
             let handle = tokio::spawn(async move {
                 let res = run_external_runtime_argv(&argv, &cwd, &payload, abort_rx).await;
-                let mut st = e_task.status.lock().unwrap();
+                let mut st = e_task
+                    .status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if *st != AgentRunStatus::Interrupted {
                     match res {
                         Ok(out) => {
-                            *e_task.answer.lock().unwrap() = Some(out);
+                            *e_task
+                                .answer
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(out);
                             *st = AgentRunStatus::Completed;
                         }
                         Err(err) => {
-                            *e_task.error.lock().unwrap() = Some(err.to_string());
+                            *e_task
+                                .error
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                Some(err.to_string());
                             *st = AgentRunStatus::Failed;
                         }
                     }
-                    *e_task.finished_at_ms.lock().unwrap() = Some(storage::now_ms());
+                    *e_task
+                        .finished_at_ms
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(storage::now_ms());
                 }
                 e_task.notify.notify_waiters();
             });
-            *entry.handle.lock().unwrap() = Some(handle);
+            *entry
+                .handle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
             let wait_now = args.get("wait").and_then(Value::as_bool).unwrap_or(false);
             if wait_now {
                 return self.wait(parent_session_id, &agent_id, 15_000).await;
@@ -484,7 +510,12 @@ impl AgentTreeManager {
                     .map(str::to_owned)
             });
         if let Some(pid) = effective_provider {
-            let known = app.providers.lock().unwrap().iter().any(|p| p.id == pid);
+            let known = app
+                .providers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|p| p.id == pid);
             if !known {
                 bail!("Unknown subagent provider `{pid}`");
             }
@@ -519,7 +550,11 @@ impl AgentTreeManager {
         }
         let mut child_session = Session::new(crate::evaluation::new_id(), child);
         if fork_context {
-            let parent_msgs = parent_session.lock().unwrap().messages.clone();
+            let parent_msgs = parent_session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .messages
+                .clone();
             let start = parent_msgs.len().saturating_sub(40);
             for mut m in parent_msgs[start..].iter().cloned() {
                 m.images.clear();
@@ -560,7 +595,10 @@ impl AgentTreeManager {
             .unwrap()
             .insert(agent_id.clone(), entry.clone());
         let handle = spawn_inprocess_turn(app, entry.clone(), child_shared);
-        *entry.handle.lock().unwrap() = Some(handle);
+        *entry
+            .handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
 
         if args.get("wait").and_then(Value::as_bool).unwrap_or(false) {
             return self.wait(parent_session_id, &agent_id, 15_000).await;
@@ -617,14 +655,21 @@ impl AgentTreeManager {
             bail!("Agent `{agent_id}` does not belong to this session");
         }
         if let Some(pid) = opts.provider.map(str::trim).filter(|s| !s.is_empty()) {
-            let known = app.providers.lock().unwrap().iter().any(|p| p.id == pid);
+            let known = app
+                .providers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|p| p.id == pid);
             if !known {
                 bail!("Unknown subagent provider `{pid}`");
             }
         }
         if let Some(child_shared) = &entry.session {
             let target_provider = {
-                let s = child_shared.lock().unwrap();
+                let s = child_shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 opts.provider
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -645,20 +690,32 @@ impl AgentTreeManager {
                 sent_at_ms: storage::now_ms(),
             });
         if opts.wake {
-            let mut st = entry.status.lock().unwrap();
+            let mut st = entry
+                .status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if *st == AgentRunStatus::Completed {
                 if let Some(child_shared) = &entry.session {
                     *st = AgentRunStatus::Running;
-                    *entry.finished_at_ms.lock().unwrap() = None;
-                    let drained: Vec<AgentMailboxMessage> =
-                        entry.mailbox.lock().unwrap().drain(..).collect();
+                    *entry
+                        .finished_at_ms
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    let drained: Vec<AgentMailboxMessage> = entry
+                        .mailbox
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .drain(..)
+                        .collect();
                     let body = drained
                         .iter()
                         .map(|m| m.message.as_str())
                         .collect::<Vec<_>>()
                         .join("\n\n");
                     {
-                        let mut cs = child_shared.lock().unwrap();
+                        let mut cs = child_shared
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         if let Some(pid) = opts.provider.map(str::trim).filter(|s| !s.is_empty()) {
                             cs.settings.provider = pid.to_owned();
                         }
@@ -671,7 +728,10 @@ impl AgentTreeManager {
                     }
                     let handle =
                         spawn_inprocess_turn(app.clone(), entry.clone(), child_shared.clone());
-                    *entry.handle.lock().unwrap() = Some(handle);
+                    *entry
+                        .handle
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
                 }
             }
         }
@@ -697,7 +757,12 @@ impl AgentTreeManager {
         let deadline = tokio::time::Instant::now()
             + std::time::Duration::from_millis(timeout_ms.clamp(10, 60_000));
         loop {
-            if *entry.status.lock().unwrap() != AgentRunStatus::Running {
+            if *entry
+                .status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                != AgentRunStatus::Running
+            {
                 break;
             }
             if tokio::time::timeout_at(deadline, entry.notify.notified())
@@ -723,22 +788,38 @@ impl AgentTreeManager {
         }
         let _ = entry.abort_tx.send(true);
         if let Some(child_shared) = &entry.session {
-            let mut s = child_shared.lock().unwrap();
+            let mut s = child_shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             s.status = SessionStatus::Paused;
             s.close_pending_tools();
         }
-        if let Some(handle) = entry.handle.lock().unwrap().take() {
+        if let Some(handle) = entry
+            .handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
             handle.abort();
         }
-        *entry.status.lock().unwrap() = AgentRunStatus::Interrupted;
-        *entry.finished_at_ms.lock().unwrap() = Some(storage::now_ms());
+        *entry
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = AgentRunStatus::Interrupted;
+        *entry
+            .finished_at_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(storage::now_ms());
         entry.notify.notify_waiters();
         Ok(entry.snapshot())
     }
 
     pub(crate) fn purge_session(&self, parent_session_id: &str) {
         let entries: Vec<_> = {
-            let mut map = self.agents.lock().unwrap();
+            let mut map = self
+                .agents
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let ids: Vec<String> = map
                 .values()
                 .filter(|e| e.parent_session_id == parent_session_id)
@@ -749,9 +830,17 @@ impl AgentTreeManager {
         for entry in entries {
             let _ = entry.abort_tx.send(true);
             if let Some(child) = &entry.session {
-                child.lock().unwrap().status = SessionStatus::Paused;
+                child
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .status = SessionStatus::Paused;
             }
-            if let Some(h) = entry.handle.lock().unwrap().take() {
+            if let Some(h) = entry
+                .handle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
                 h.abort();
             }
         }
@@ -765,7 +854,9 @@ fn spawn_inprocess_turn(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let trace_res = {
-            let s = child_shared.lock().unwrap();
+            let s = child_shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             app.observability.begin(&s.id, &s.settings.project_id)
         };
         let outcome = match trace_res {
@@ -777,7 +868,10 @@ fn spawn_inprocess_turn(
             }
             Err(e) => Err(e),
         };
-        let mut st = entry.status.lock().unwrap();
+        let mut st = entry
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if *st != AgentRunStatus::Interrupted {
             match outcome {
                 Ok(_) => {
@@ -790,15 +884,25 @@ fn spawn_inprocess_turn(
                         .find(|m| m.role == "assistant" && !m.content.trim().is_empty())
                         .map(|m| m.content.clone())
                         .unwrap_or_default();
-                    *entry.answer.lock().unwrap() = Some(answer);
+                    *entry
+                        .answer
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(answer);
                     *st = AgentRunStatus::Completed;
                 }
                 Err(err) => {
-                    *entry.error.lock().unwrap() = Some(format!("{err:#}"));
+                    *entry
+                        .error
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(format!("{err:#}"));
                     *st = AgentRunStatus::Failed;
                 }
             }
-            *entry.finished_at_ms.lock().unwrap() = Some(storage::now_ms());
+            *entry
+                .finished_at_ms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(storage::now_ms());
         }
         entry.notify.notify_waiters();
     })

@@ -13,13 +13,16 @@ impl Store {
         }
         let path = self.root.join(format!("{id}.json"));
         let metadata = std::fs::symlink_metadata(&path).context("Trace not found")?;
-        if !metadata.is_file() || metadata.len() > 1024 * 1024 {
+        if !metadata.is_file() || metadata.len() > MAX_TRACE_BYTES {
             bail!("Invalid trace record");
         }
         let mtime = metadata.modified().ok();
         if mtime.is_some() {
-            if let Some((cached_len, cached_mtime, cached_record)) =
-                self.cache.lock().unwrap().get(id)
+            if let Some((cached_len, cached_mtime, cached_record)) = self
+                .cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(id)
             {
                 if *cached_len == metadata.len() && *cached_mtime == mtime {
                     return Ok(cached_record.clone());
@@ -28,9 +31,9 @@ impl Store {
         }
         let mut bytes = Vec::new();
         std::fs::File::open(path)?
-            .take(1024 * 1024 + 1)
+            .take(MAX_TRACE_BYTES + 1)
             .read_to_end(&mut bytes)?;
-        if bytes.len() > 1024 * 1024 {
+        if bytes.len() > MAX_TRACE_BYTES as usize {
             bail!("Oversize trace record");
         }
         let record: Record = serde_json::from_slice(&bytes)?;
@@ -131,14 +134,14 @@ impl Store {
             let size = entry.metadata()?.len();
             count += 1;
             total_bytes += size;
-            if count > 10_000 || total_bytes > 64 * 1024 * 1024 || size > 1024 * 1024 {
+            if count > 10_000 || total_bytes > 64 * 1024 * 1024 || size > MAX_TRACE_BYTES {
                 bail!("Trace recovery scan limit reached");
             }
             let mut bytes = Vec::new();
             std::fs::File::open(&path)?
-                .take(1024 * 1024 + 1)
+                .take(MAX_TRACE_BYTES + 1)
                 .read_to_end(&mut bytes)?;
-            if bytes.len() > 1024 * 1024 {
+            if bytes.len() > MAX_TRACE_BYTES as usize {
                 bail!("Oversize trace during recovery");
             }
             let mut record: Record = serde_json::from_slice(&bytes)?;
@@ -183,6 +186,8 @@ impl Store {
             })),
             writer: Arc::new(Mutex::new(())),
             cache: self.cache.clone(),
+            inflight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         trace.persist()?;
         Ok(trace)
@@ -202,7 +207,7 @@ impl Store {
             if scanned_records > 10_000 || scanned_bytes > 64 * 1024 * 1024 {
                 bail!("Trace scan limit reached; retention is required");
             }
-            if entry.metadata()?.len() > 1024 * 1024 {
+            if entry.metadata()?.len() > MAX_TRACE_BYTES {
                 bail!("Oversize trace record");
             }
             let id = path

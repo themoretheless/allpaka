@@ -1,343 +1,354 @@
-//! Grouped MoE feed-forward for prefill: all routed experts of a chunk with
-//! optional shared expert and on-device combine.
+//! Device-resident feed-forward projections. The host selects the experts
+//! from router logits. Only the compact row map has to travel back.
 
 use super::*;
+use crate::gpu::ffn_plan::{ExpertPlan, FfnLayout};
+
+type Matrix<'a> = (GgmlType, &'a [u8]);
+
+/// Resolve each expert slice independently. Its byte offset includes the
+/// expert stride even if the full tensor spans multiple weight mappings.
+pub(super) fn weight(
+    gpu: &CudaGpu,
+    (ty, bytes): Matrix<'_>,
+    n_in: usize,
+    n_out: usize,
+    experts: usize,
+    id: usize,
+) -> Option<DevWeight> {
+    let stride = row_bytes(ty, n_in)?.checked_mul(n_out)?;
+    if id >= experts || bytes.len() != stride.checked_mul(experts)? || n_in == 0 || n_out == 0 {
+        return None;
+    }
+    let (chunk, off) = resolve_w(gpu, &bytes[id * stride..(id + 1) * stride])?;
+    Some(DevWeight {
+        ty,
+        loc: WeightLoc { chunk, off },
+        n_in,
+        n_out,
+    })
+}
+
+fn base(gpu: &CudaGpu, buf: &CudaSlice<f32>) -> u64 {
+    let (p, guard) = DevicePtr::device_ptr(buf, &gpu.stream);
+    drop(guard);
+    p
+}
+
+fn projection(
+    gpu: &mut CudaGpu,
+    w: DevWeight,
+    m: usize,
+    x_off: usize,
+    y_off: usize,
+    reuse_x: bool,
+) -> Option<u64> {
+    if m >= MM_MIN_M && dq_fmt(w.ty).is_some() {
+        launch_gemm_dequant(
+            gpu,
+            &GemmReq {
+                w,
+                m,
+                input: GemmInput::Y(x_off),
+                y_off,
+                reuse_x,
+            },
+        )?;
+        Some(2)
+    } else {
+        ggml::prepare_for_cudarc();
+        if !reuse_x {
+            gpu.invalidate_q8();
+        }
+        let io = ArenaMatvec {
+            y_base: base(gpu, &gpu.y_arena),
+            x_off,
+            y_off,
+            m,
+            add: false,
+        };
+        launch_matvec_y_ptr(gpu, w, io)?;
+        Some(1)
+    }
+}
+
+/// The activation kernels update the gate in place. Synchronize the
+/// producer streams by event before handing their products to cudarc.
+pub(super) fn activate_pair(
+    gpu: &mut CudaGpu,
+    gate: usize,
+    up: usize,
+    len: usize,
+    gelu: bool,
+) -> Option<()> {
+    ggml::prepare_for_cudarc();
+    let f = gpu.func_owned(if gelu { "geglu_tanh" } else { "swiglu" })?;
+    let n = u32::try_from(len).ok()?;
+    let cfg = CudaGpu::cfg_1d(n, 256);
+    let (mut gates, ups) = gpu.y_arena.try_split_at_mut(up)?;
+    let mut dst = gates.try_slice_mut(gate..gate.checked_add(len)?)?;
+    let src = ups.try_slice(0..len)?;
+    // SAFETY: the two disjoint ranges each hold len f32 activations.
+    unsafe {
+        gpu.stream
+            .launch_builder_pdl(&f)
+            .arg(&mut dst)
+            .arg(&src)
+            .arg(&n)
+            .launch_pdl(cfg)
+    }
+    .ok()?;
+    ggml::mark_cudarc_dirty();
+    Some(())
+}
+
+struct Expert<'a> {
+    weights: [Matrix<'a>; 3],
+    hidden: usize,
+    ffn: usize,
+    count: usize,
+}
+
+impl Expert<'_> {
+    /// Overwrite exactly this group's input rows with their down projection.
+    fn run(
+        &self,
+        gpu: &mut CudaGpu,
+        layout: FfnLayout,
+        id: usize,
+        start: usize,
+        m: usize,
+    ) -> Option<u64> {
+        let x = start * self.hidden;
+        let [gate, up, down] = self.weights;
+        let gate = weight(gpu, gate, self.hidden, self.ffn, self.count, id)?;
+        let up = weight(gpu, up, self.hidden, self.ffn, self.count, id)?;
+        let down = weight(gpu, down, self.ffn, self.hidden, self.count, id)?;
+        let mut calls = projection(gpu, gate, m, x, layout.gate, false)?;
+        calls += projection(gpu, up, m, x, layout.up, true)?;
+        activate_pair(gpu, layout.gate, layout.up, m * self.ffn, false)?;
+        calls += projection(gpu, down, m, layout.gate, x, false)?;
+        ggml::prepare_for_cudarc();
+        Some(calls + 1)
+    }
+}
+
+fn finish(gpu: &CudaGpu, start: Instant, calls: u64, len: usize) -> Option<Vec<f32>> {
+    let enc = start.elapsed().as_nanos() as u64;
+    let wait = Instant::now();
+    gpu.sync()?;
+    note_call(calls, enc, wait.elapsed().as_nanos() as u64);
+    if len == 0 {
+        return Some(Vec::new());
+    }
+    gpu.stream.clone_dtoh(&gpu.y_arena.slice(0..len)).ok()
+}
+
+pub fn ffn_batch(reqs: &[FfnReq]) -> Option<Vec<Vec<f32>>> {
+    if reqs.is_empty() {
+        return Some(Vec::new());
+    }
+    with_gpu(|gpu| {
+        let mut out = Vec::with_capacity(reqs.len());
+        for r in reqs {
+            let len = r.m.checked_mul(r.hidden)?;
+            if r.x.len() != len || gpu.pf_capturing {
+                return None;
+            }
+            let layout = FfnLayout::new(len, r.m.checked_mul(r.ffn)?, 0)?;
+            let expert = Expert {
+                weights: [
+                    (r.gate_ty, r.gate_w),
+                    (r.up_ty, r.up_w),
+                    (r.down_ty, r.down_w),
+                ],
+                hidden: r.hidden,
+                ffn: r.ffn,
+                count: 1,
+            };
+            let start = Instant::now();
+            ggml::prepare_for_cudarc();
+            gpu.pf_flush_add()?;
+            gpu.ensure_arenas(0, layout.len * 4)?;
+            gpu.stream
+                .memcpy_htod(r.x, &mut gpu.y_arena.slice_mut(..len))
+                .ok()?;
+            let calls = expert.run(gpu, layout, 0, 0, r.m)?;
+            out.push(finish(gpu, start, calls, len)?);
+        }
+        Some(out)
+    })
+}
 
 pub fn ffn_batch_grouped(req: &GroupedFfnReq) -> Option<Vec<f32>> {
-    // Dense fused prefill: FFN stays on-device from pf_hs.
-    if req.fused.is_some() && req.route.is_none() && req.shared.is_none() && req.n_expert <= 1 {
-        if let Some(out) = try_dense_ffn_pf(req) {
-            return Some(out);
-        }
+    if crate::gpu::types::dense_identity(req) {
+        return try_dense_ffn_pf(req);
     }
     if req
         .fused
         .as_ref()
         .is_some_and(|c| c.gelu || c.post_norm.is_some())
+        || req.hidden == 0
     {
         return None;
     }
-
-    // GPU routing: logits live in y_arena from the fused attn block; rebuild
-    // groups/tok/CSR on the host from pf_hs + those logits, then fall through.
-    let owned = if let Some(route) = &req.route {
-        let (hs, logits) = with_gpu(|gpu| {
-            if !gpu.pf_active {
-                return None;
-            }
-            let m = req.fused.as_ref()?.m;
-            let n_expert = req.n_expert;
-            let hs = gpu
-                .stream
-                .clone_dtoh(&gpu.pf_hs.slice(0..m * req.hidden))
-                .ok()?;
-            // Router was run at the end of prefill_attn_block into y_arena.
-            let logits = gpu
-                .stream
-                .clone_dtoh(&gpu.y_arena.slice(0..m * n_expert))
-                .ok()?;
-            Some((hs, logits))
-        })?;
-        let m = req.fused.as_ref()?.m;
-        let mut groups: Vec<Vec<(usize, f32)>> = vec![Vec::new(); req.n_expert];
-        for i in 0..m {
-            let row = &logits[i * req.n_expert..(i + 1) * req.n_expert];
-            let mut scored: Vec<(f32, usize)> = row
-                .iter()
-                .enumerate()
-                .map(|(e, &v)| {
-                    let mut s = if route.sigmoid {
-                        1.0 / (1.0 + (-v).exp())
-                    } else {
-                        v
-                    };
-                    if let Some(b) = route.bias {
-                        s += b.get(e).copied().unwrap_or(0.0);
-                    }
-                    (s, e)
-                })
-                .collect();
-            if !route.sigmoid {
-                let mx = scored.iter().map(|s| s.0).fold(f32::NEG_INFINITY, f32::max);
-                let mut sum = 0f32;
-                for s in &mut scored {
-                    s.0 = ((s.0 - mx) * route.scale).exp();
-                    sum += s.0;
-                }
-                for s in &mut scored {
-                    s.0 /= sum.max(1e-30);
-                }
-            } else if route.scale != 1.0 {
-                for s in &mut scored {
-                    s.0 *= route.scale;
-                }
-            }
-            scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let mut picks: Vec<(usize, f32)> = scored
-                .into_iter()
-                .take(route.n_used)
-                .map(|(w, e)| (e, w))
-                .collect();
-            if route.norm {
-                let wsum: f32 = picks.iter().map(|p| p.1).sum();
-                if wsum > 0.0 {
-                    for p in &mut picks {
-                        p.1 /= wsum;
-                    }
-                }
-            }
-            for (e, w) in picks {
-                groups[e].push((i, w));
-            }
-        }
-        let used: Vec<usize> = (0..req.n_expert)
-            .filter(|&e| !groups[e].is_empty())
-            .collect();
-        let mut table = Vec::with_capacity(used.len());
-        let mut tok = Vec::new();
-        let mut row0 = 0u32;
-        for &e in &used {
-            let rows = groups[e].len() as u32;
-            table.push([e as u32, row0, rows]);
-            for &(i, _) in &groups[e] {
-                tok.push(i as u32);
-            }
-            row0 += rows;
-        }
-        let total_rows = row0 as usize;
-        let mut hits: Vec<Vec<(u32, f32)>> = vec![Vec::new(); m];
-        for (gi, &e) in used.iter().enumerate() {
-            let r0 = table[gi][1];
-            for (ri, &(i, weight)) in groups[e].iter().enumerate() {
-                hits[i].push((r0 + ri as u32, weight));
-            }
-        }
-        if req.shared.is_some() {
-            for (i, h) in hits.iter_mut().enumerate() {
-                h.push(((total_rows + i) as u32, 1.0));
-            }
-        }
-        let mut tok_off = Vec::with_capacity(m + 1);
-        let mut hit_row = Vec::new();
-        let mut hit_w = Vec::new();
-        tok_off.push(0u32);
-        for h in &hits {
-            for &(r, w) in h {
-                hit_row.push(r);
-                hit_w.push(w);
-            }
-            tok_off.push(hit_row.len() as u32);
-        }
-        Some((hs, table, tok, total_rows, tok_off, hit_row, hit_w, m))
-    } else {
-        None
-    };
-
-    let (groups, tok, total_rows, fused_comb, act_src) =
-        if let Some((hs, ref table, ref tok, total_rows, ref tok_off, ref hit_row, ref hit_w, m)) =
-            owned
-        {
-            (
-                table.as_slice(),
-                tok.as_slice(),
-                total_rows,
-                Some(GroupedCombine {
-                    tok_off,
-                    hit_row,
-                    hit_w,
-                    m,
-                    next_norm: None,
-                    post_norm: None,
-                    gelu: false,
-                }),
-                Some(hs),
-            )
-        } else {
-            if req.groups.is_empty() || req.tok.len() != req.total_rows {
-                return None;
-            }
-            (req.groups, req.tok, req.total_rows, None, None)
-        };
-    let fused = fused_comb.as_ref().or(req.fused.as_ref());
-
-    if req.shared.is_some() && fused.is_none() {
-        return None;
-    }
-
-    // Fused prefill leaves normed activations in pf_hs; `x` is often empty.
-    // Cache `pf_hs` on the host once on dUMA so the shared-expert pass below
-    // does not perform a second PCIe D2H transfer of the same activation block.
-    let mut act_src = act_src;
-    if act_src.is_none() && fused.is_some() && req.x.is_empty() {
-        let m = fused.as_ref()?.m;
-        act_src = Some(with_gpu(|gpu| {
-            if !gpu.pf_active {
-                return None;
-            }
-            gpu.stream
-                .clone_dtoh(&gpu.pf_hs.slice(0..m * req.hidden))
-                .ok()
-        })?);
-    }
-
-    let mut gathered = vec![0f32; total_rows * req.hidden];
-    if let Some(hs) = act_src.as_ref() {
-        for (r, &t) in tok.iter().enumerate() {
-            let s = (t as usize) * req.hidden;
-            if s + req.hidden > hs.len() {
-                return None;
-            }
-            gathered[r * req.hidden..(r + 1) * req.hidden].copy_from_slice(&hs[s..s + req.hidden]);
-        }
-    } else {
-        let m_src = req.x.len() / req.hidden.max(1);
-        for (r, &t) in tok.iter().enumerate() {
-            if (t as usize) >= m_src {
-                return None;
-            }
-            let s = (t as usize) * req.hidden;
-            gathered[r * req.hidden..(r + 1) * req.hidden]
-                .copy_from_slice(&req.x[s..s + req.hidden]);
-        }
-    }
-
-    let gate_rb = req.gate.1.len() / req.n_expert.max(1);
-    let up_rb = req.up.1.len() / req.n_expert.max(1);
-    let down_rb = req.down.1.len() / req.n_expert.max(1);
-
-    let mut gate_out = vec![0f32; total_rows * req.ffn];
-    let mut up_out = vec![0f32; total_rows * req.ffn];
-    for g in groups {
-        let (eid, row0, rows) = (g[0] as usize, g[1] as usize, g[2] as usize);
-        if eid >= req.n_expert.max(1) || row0 + rows > total_rows {
+    with_gpu(|gpu| {
+        if gpu.pf_capturing {
             return None;
         }
-        let xg = &gathered[row0 * req.hidden..(row0 + rows) * req.hidden];
-        let go = with_gpu(|gpu| {
-            run_matvec(
-                gpu,
-                req.gate.0,
-                &req.gate.1[eid * gate_rb..(eid + 1) * gate_rb],
-                req.hidden,
-                req.ffn,
-                xg,
-                rows,
-            )
-        })?;
-        let uo = with_gpu(|gpu| {
-            run_matvec(
-                gpu,
-                req.up.0,
-                &req.up.1[eid * up_rb..(eid + 1) * up_rb],
-                req.hidden,
-                req.ffn,
-                xg,
-                rows,
-            )
-        })?;
-        gate_out[row0 * req.ffn..(row0 + rows) * req.ffn].copy_from_slice(&go);
-        up_out[row0 * req.ffn..(row0 + rows) * req.ffn].copy_from_slice(&uo);
-    }
-    crate::ops::swiglu(&mut gate_out, &up_out);
-
-    let mut down_out = vec![0f32; total_rows * req.hidden];
-    for g in groups {
-        let (eid, row0, rows) = (g[0] as usize, g[1] as usize, g[2] as usize);
-        let ag = &gate_out[row0 * req.ffn..(row0 + rows) * req.ffn];
-        let d = with_gpu(|gpu| {
-            run_matvec(
-                gpu,
-                req.down.0,
-                &req.down.1[eid * down_rb..(eid + 1) * down_rb],
-                req.ffn,
-                req.hidden,
-                ag,
-                rows,
-            )
-        })?;
-        down_out[row0 * req.hidden..(row0 + rows) * req.hidden].copy_from_slice(&d);
-    }
-
-    if let (Some(sh), Some(comb)) = (&req.shared, fused) {
-        let hs_owned;
-        let hs: &[f32] = if let Some(hs) = act_src.as_deref() {
-            hs
-        } else if !req.x.is_empty() && req.x.len() >= comb.m * req.hidden {
-            &req.x[..comb.m * req.hidden]
-        } else {
-            hs_owned = with_gpu(|gpu| {
-                if !gpu.pf_active {
-                    return None;
-                }
-                gpu.stream
-                    .clone_dtoh(&gpu.pf_hs.slice(0..comb.m * req.hidden))
-                    .ok()
-            })?;
-            &hs_owned
-        };
-        let g =
-            with_gpu(|gpu| run_matvec(gpu, sh.gate.0, sh.gate.1, req.hidden, sh.ffn, hs, comb.m))?;
-        let u = with_gpu(|gpu| run_matvec(gpu, sh.up.0, sh.up.1, req.hidden, sh.ffn, hs, comb.m))?;
-        let mut act = g;
-        crate::ops::swiglu(&mut act, &u);
-        let mut d = with_gpu(|gpu| {
-            run_matvec(gpu, sh.down.0, sh.down.1, sh.ffn, req.hidden, &act, comb.m)
-        })?;
-        if let Some((go_ty, go_w)) = sh.gate_out {
-            let logits = with_gpu(|gpu| run_matvec(gpu, go_ty, go_w, req.hidden, 1, hs, comb.m))?;
-            for (i, row) in d.chunks_exact_mut(req.hidden).enumerate() {
-                let w = 1.0f32 / (1.0f32 + (-logits[i]).exp());
-                for v in row {
-                    *v *= w;
-                }
-            }
-        }
-        down_out.extend_from_slice(&d);
-    }
-
-    if let Some(comb) = fused {
-        with_gpu(|gpu| {
-            if !gpu.pf_active {
+        ggml::prepare_for_cudarc();
+        let router = gpu.pf_router.take();
+        let owned;
+        let combine;
+        let (groups, tok, fused) = if let Some(route) = &req.route {
+            let m = req.fused.as_ref()?.m;
+            let n = m.checked_mul(req.n_expert)?;
+            if router != Some((m, req.hidden, req.n_expert))
+                || !gpu.pf_active
+                || m.checked_mul(req.hidden)? > gpu.pf_len
+                || n > gpu.y_arena.len()
+                || n == 0
+                || !req.x.is_empty()
+                || route.n_used.checked_mul(m)? != req.total_rows
+            {
                 return None;
             }
-            gpu.pf_flush_add()?;
-            gpu.ensure_arenas(down_out.len() * 4, 4)?;
-            gpu.stream
-                .memcpy_htod(&down_out, &mut gpu.y_arena.slice_mut(0..down_out.len()))
-                .ok()?;
-            let mut tok_off = unsafe { gpu.stream.alloc::<u32>(comb.tok_off.len()) }.ok()?;
-            let mut hit_row = unsafe { gpu.stream.alloc::<u32>(comb.hit_row.len()) }.ok()?;
-            let mut hit_w = unsafe { gpu.stream.alloc::<f32>(comb.hit_w.len()) }.ok()?;
-            gpu.stream.memcpy_htod(comb.tok_off, &mut tok_off).ok()?;
-            gpu.stream.memcpy_htod(comb.hit_row, &mut hit_row).ok()?;
-            gpu.stream.memcpy_htod(comb.hit_w, &mut hit_w).ok()?;
-            let f = gpu.func_owned("moe_combine_csr")?;
-            let m_u = comb.m as u32;
-            let hidden_u = req.hidden as u32;
-            let cfg = LaunchConfig {
-                grid_dim: (hidden_u.div_ceil(256), m_u, 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
+            let logits = gpu.stream.clone_dtoh(&gpu.y_arena.slice(..n)).ok()?;
+            owned = route.group(&logits, m, req.n_expert, req.shared.is_some())?;
+            combine = GroupedCombine {
+                tok_off: &owned.tok_off,
+                hit_row: &owned.hit_row,
+                hit_w: &owned.hit_w,
+                m,
+                next_norm: None,
+                post_norm: None,
+                gelu: false,
             };
-            let downs = gpu.y_arena.slice(0..down_out.len());
-            let mut xs = gpu.pf_x.slice_mut(0..comb.m * req.hidden);
+            (owned.table.as_slice(), owned.tok.as_slice(), Some(&combine))
+        } else {
+            (req.groups, req.tok, req.fused.as_ref())
+        };
+        if tok.len() != req.total_rows {
+            return None;
+        }
+        let m = fused.map_or(req.x.len() / req.hidden, |c| c.m);
+        let len = m.checked_mul(req.hidden)?;
+        if fused.is_some() && (!gpu.pf_active || gpu.pf_len < len || gpu.pf_x.len() < len) {
+            return None;
+        }
+        let device_input = req.x.is_empty();
+        if device_input && (fused.is_none() || gpu.pf_hs.len() < len)
+            || !device_input && req.x.len() != len
+        {
+            return None;
+        }
+        let plan = ExpertPlan::new(
+            req.hidden,
+            req.ffn,
+            req.n_expert,
+            m,
+            groups,
+            tok,
+            req.shared.as_ref().map(|s| s.ffn),
+            fused,
+        )?;
+        let layout = plan.layout;
+        let start = Instant::now();
+        gpu.pf_flush_add()?;
+        let meta = if device_input { 0 } else { len };
+        let x_len = meta.checked_add(plan.words.len())?;
+        gpu.ensure_arenas(x_len.checked_mul(4)?, layout.len * 4)?;
+        // x_arena also holds the prefill RoPE table on a preceding layer.
+        gpu.pf_rope_n = 0;
+        if !device_input {
+            gpu.stream
+                .memcpy_htod(req.x, &mut gpu.x_arena.slice_mut(..len))
+                .ok()?;
+        }
+        gpu.stream
+            .memcpy_htod(&plan.words, &mut gpu.x_arena.slice_mut(meta..x_len))
+            .ok()?;
+        let src = if device_input {
+            &gpu.pf_hs
+        } else {
+            &gpu.x_arena
+        };
+        let x = base(gpu, src);
+        let y = base(gpu, &gpu.y_arena);
+        let ids = base(gpu, &gpu.x_arena) + (meta * 4) as u64;
+        let hidden = req.hidden as u32;
+        let rows = plan.rows as u32;
+        let cfg = |n: u32| LaunchConfig {
+            grid_dim: (hidden.div_ceil(256), n.min(65535), 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let f = gpu.func_owned("gather_rows_f32")?;
+        // SAFETY: ExpertPlan checked every source token and destination
+        // extent. The indices are the first rows u32 words at ids.
+        unsafe {
+            gpu.stream
+                .launch_builder_pdl(&f)
+                .arg(&y)
+                .arg(&x)
+                .arg(&ids)
+                .arg(&rows)
+                .arg(&hidden)
+                .launch_pdl(cfg(rows))
+        }
+        .ok()?;
+        let expert = Expert {
+            weights: [req.gate, req.up, req.down],
+            hidden: req.hidden,
+            ffn: req.ffn,
+            count: req.n_expert,
+        };
+        let mut calls = 1;
+        for &[id, first, count] in groups {
+            calls += expert.run(gpu, layout, id as usize, first as usize, count as usize)?;
+        }
+        let mut shared_gate = 0u64;
+        if let Some(sh) = &req.shared {
+            if let Some(mat) = sh.gate_out {
+                let w = weight(gpu, mat, req.hidden, 1, 1, 0)?;
+                calls += projection(gpu, w, m, tok.len() * req.hidden, layout.logits, false)?;
+                shared_gate = y + (layout.logits * 4) as u64;
+            }
+            let shared = Expert {
+                weights: [sh.gate, sh.up, sh.down],
+                hidden: req.hidden,
+                ffn: sh.ffn,
+                count: 1,
+            };
+            calls += shared.run(gpu, layout, 0, tok.len(), m)?;
+        }
+        if fused.is_some() {
+            let offsets = ids + (plan.rows * 4) as u64;
+            let hit_row = ids + (plan.hit_row * 4) as u64;
+            let hit_w = ids + (plan.hit_w * 4) as u64;
+            let routed = tok.len() as u32;
+            let f = gpu.func_owned("moe_combine_csr")?;
+            let mut residual = gpu.pf_x.slice_mut(..len);
+            // SAFETY: the checked CSR covers m rows. All hit indices are
+            // in y[..rows*hidden]. A nonnull gate has m shared logits.
             unsafe {
                 gpu.stream
                     .launch_builder_pdl(&f)
-                    .arg(&mut xs)
-                    .arg(&downs)
-                    .arg(&tok_off)
+                    .arg(&mut residual)
+                    .arg(&y)
+                    .arg(&offsets)
                     .arg(&hit_row)
                     .arg(&hit_w)
-                    .arg(&m_u)
-                    .arg(&hidden_u)
-                    .launch_pdl(cfg)
+                    .arg(&(m as u32))
+                    .arg(&hidden)
+                    .arg(&shared_gate)
+                    .arg(&routed)
+                    .launch_pdl(cfg(m as u32))
             }
             .ok()?;
-            gpu.sync()?;
-            Some(Vec::new())
-        })
-    } else {
-        Some(down_out)
-    }
+            finish(gpu, start, calls + 1, 0)
+        } else {
+            finish(gpu, start, calls, plan.rows * req.hidden)
+        }
+    })
 }

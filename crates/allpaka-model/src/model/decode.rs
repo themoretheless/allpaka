@@ -8,8 +8,14 @@ use super::{
 };
 use crate::config::{Gating, RopeStyle};
 use crate::profile;
-use allpaka_backend::{ops, quantmat::QuantMat};
+use allpaka_backend::{gpu::BatchHead, ops, quantmat::QuantMat};
 use anyhow::{bail, Result};
+
+fn argmax(logits: &[f32]) -> u32 {
+    (0..logits.len())
+        .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
+        .unwrap_or(0) as u32
+}
 
 impl<'a> Model<'a> {
     /// Build the whole-token GPU request and run it; Ok(None) means the GPU
@@ -23,6 +29,66 @@ impl<'a> Model<'a> {
         pos: usize,
         argmax: bool,
     ) -> Result<Option<allpaka_backend::gpu::TokenOut>> {
+        self.with_token_request(token, s, pos, 1, argmax, |request| {
+            #[cfg(target_os = "macos")]
+            if let Some(g) = &self.config.gemma {
+                let local = self.local_rope_rows(pos, 1);
+                return allpaka_backend::gpu::try_decode_token_swa(
+                    request,
+                    &local,
+                    g.swa_window as usize,
+                )
+                .map_err(anyhow::Error::msg);
+            }
+            allpaka_backend::gpu::try_decode_token(request).map_err(anyhow::Error::msg)
+        })
+    }
+
+    pub(super) fn local_cpu_rope(&self) -> Option<super::session::CpuRope> {
+        self.cpu_rope.as_ref()?;
+        Some(super::session::CpuRope {
+            step: *self.rope_inv_freq_swa.get(1)?,
+            scale: 1.,
+            factors: None,
+        })
+    }
+
+    pub(super) fn local_rope_rows(&self, pos: usize, rows: usize) -> Vec<[f32; 2]> {
+        if self.rope_inv_freq_swa.is_empty() {
+            return Vec::new();
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(g) = &self.config.gemma {
+            // The loader constructs local frequencies from swa_rope_base
+            // alone. Factors and linear scaling affect only global layers.
+            let pairs = self.rope_inv_freq_swa.len();
+            if pairs == 128 && allpaka_backend::gpu::is_attached() {
+                let mut table = vec![[0.0; 2]; rows * pairs];
+                if allpaka_backend::gpu::rope_table(g.swa_rope_base, pairs, pos, &mut table)
+                    .is_some()
+                {
+                    return table;
+                }
+            }
+        }
+        (pos..pos + rows)
+            .flat_map(|i| {
+                self.rope_inv_freq_swa
+                    .iter()
+                    .map(move |&freq| (i as f32 * freq).sin_cos().into())
+            })
+            .collect()
+    }
+
+    fn with_token_request<T>(
+        &self,
+        token: u32,
+        s: &mut Session,
+        pos: usize,
+        steps: usize,
+        argmax: bool,
+        run: impl FnOnce(&allpaka_backend::gpu::TokenReq) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
         use allpaka_backend::gpu::TokenReq;
         let c = &self.config;
         let dbg = tokenbuf_debug_enabled();
@@ -32,11 +98,12 @@ impl<'a> Model<'a> {
             }
             return Ok(None);
         }
-        // The token kernels attend over the whole cache: Gemma's local
-        // layers are exact only while the context fits their window.
-        if c.gemma
-            .as_ref()
-            .is_some_and(|g| pos >= g.swa_window as usize)
+        // Metal offsets the KV reads on local layers. Other token kernels
+        // can process these layers only while the full cache fits the window.
+        if !cfg!(target_os = "macos")
+            && c.gemma
+                .as_ref()
+                .is_some_and(|g| pos >= g.swa_window as usize)
         {
             if dbg {
                 eprintln!("tokenbuf declined: past the sliding window");
@@ -48,7 +115,7 @@ impl<'a> Model<'a> {
         let skip_host_rope =
             allpaka_backend::gpu::has_device_rope_freq() && skip_host_rope_enabled();
         if !skip_host_rope {
-            s.ensure_rope_cache(&self.rope_inv_freq, pos + 1);
+            s.ensure_rope_cache(&self.rope_inv_freq, pos + steps);
         }
         let Some(layers) = self.token_layers(s)? else {
             if dbg {
@@ -83,14 +150,18 @@ impl<'a> Model<'a> {
         let rope_table: &[[f32; 2]] = if skip_host_rope {
             &[]
         } else {
-            &s.rope_cache[pos * s.rope_cache_pairs..(pos + 1) * s.rope_cache_pairs]
+            &s.rope_cache[pos * s.rope_cache_pairs..(pos + steps) * s.rope_cache_pairs]
         };
         let embd = self.embedding()?;
         let (embd_ty, embd_bytes) = embd.raw();
-        // A scaled embedding (Gemma) goes up from the host: the GPU gather
-        // has no scale.
-        let use_gpu_embed = self.embed_scale == 1.0
+        // Metal can scale the embedding in the first layer's RMSNorm
+        // when a device-side chain supplies the next token index.
+        let scaled_chain = cfg!(target_os = "macos") && steps > 1 && c.gemma.is_some();
+        let use_gpu_embed = (self.embed_scale == 1.0 || scaled_chain)
             && allpaka_backend::gpu::can_embed_on_gpu(embd_ty, embd_bytes, embd.n_in);
+        if steps > 1 && !use_gpu_embed {
+            return Ok(None);
+        }
         let x_host = if use_gpu_embed {
             None
         } else {
@@ -122,15 +193,7 @@ impl<'a> Model<'a> {
             embd: use_gpu_embed.then_some((embd_ty, embd_bytes, embd.n_in)),
             token_id: Some(token),
         };
-        match allpaka_backend::gpu::decode_token_checked(&request) {
-            Ok(out) => Ok(Some(out)),
-            Err(reason) => {
-                if dbg {
-                    eprintln!("tokenbuf declined: {reason}");
-                }
-                Ok(None)
-            }
-        }
+        run(&request)
     }
 
     /// The whole-token GPU request for a batch of `m` consecutive tokens
@@ -142,21 +205,47 @@ impl<'a> Model<'a> {
         s: &mut Session,
     ) -> Result<Option<(Vec<u32>, Vec<f32>)>> {
         let _gpu_session = self.gpu_session();
-        use allpaka_backend::gpu::{TokenOut, TokenReq};
+        use allpaka_backend::gpu::TokenOut;
+        match self.forward_rows_gpu(tokens, s, BatchHead::Verify)? {
+            Some(TokenOut::Rows { argmax, hidden }) => Ok(Some((argmax, hidden))),
+            Some(_) => bail!("verification returned a single-token result"),
+            None => Ok(None),
+        }
+    }
+
+    /// Build one multi-row request for verification or final-logit prefill.
+    /// The caller holds the GPU session. Only a completed pass advances KV.
+    pub(super) fn forward_rows_gpu(
+        &self,
+        tokens: &[u32],
+        s: &mut Session,
+        head: BatchHead,
+    ) -> Result<Option<allpaka_backend::gpu::TokenOut>> {
+        use allpaka_backend::gpu::{self, TokenReq};
         let dbg = tokenbuf_debug_enabled();
         let c = &self.config;
         let m = tokens.len();
-        if m == 0 || m > 8 || s.decode.no_tokenbuf || c.gemma.is_some() {
-            return Ok(None);
-        }
-        if self.output_norm_raw.is_empty() {
-            return Ok(None);
-        }
         let pos = s.pos();
+        // A one-token dispatch returns Argmax. It would also
+        // advance recurrent state before the caller retries the batch.
+        if !(2..=head.max_rows()).contains(&m)
+            || m > s.capacity().saturating_sub(pos)
+            || !matches!(c.rope_style, RopeStyle::Neox)
+            || (self.embed_scale != 1.0 && c.gemma.is_none())
+            || s.decode.cpu_attn
+            || s.ssm
+                .as_ref()
+                .is_some_and(|st| !st.slots_fit(m) || st.needs_host_slots())
+            || s.decode.no_tokenbuf
+            || (!cfg!(target_os = "macos") && c.gemma.is_some())
+            || self.output_norm_raw.is_empty()
+        {
+            return Ok(None);
+        }
         s.ensure_rope_cache(&self.rope_inv_freq, pos + m);
         let Some(layers) = self.token_layers(s)? else {
             if dbg {
-                eprintln!("tokenbuf declined: verify token_layers");
+                eprintln!("tokenbuf declined: multi-row token_layers");
             }
             return Ok(None);
         };
@@ -165,7 +254,7 @@ impl<'a> Model<'a> {
             Ok(view) => view,
             Err(reason) => {
                 if dbg {
-                    eprintln!("tokenbuf declined: stage=verify-kv-cache reason={reason}");
+                    eprintln!("tokenbuf declined: stage=multi-row-kv-cache reason={reason}");
                 }
                 return Ok(None);
             }
@@ -183,6 +272,9 @@ impl<'a> Model<'a> {
                 bail!("token {t} out of vocabulary {}", c.vocab);
             }
             embd.row_into(t as usize, &mut x[ti * hidden_dim..(ti + 1) * hidden_dim])?;
+        }
+        if self.embed_scale != 1.0 {
+            x.iter_mut().for_each(|v| *v *= self.embed_scale);
         }
         let (out_ty, out_bytes) = self.output_head()?.raw();
         let request = TokenReq {
@@ -205,23 +297,34 @@ impl<'a> Model<'a> {
             eps: c.rms_eps,
             output_norm: self.output_norm_raw,
             output: (out_ty, out_bytes, self.output_head()?.n_out),
-            argmax: true,
+            argmax: head == BatchHead::Verify,
             embd: None,
             token_id: None,
         };
-        match allpaka_backend::gpu::decode_token_checked(&request) {
-            Ok(TokenOut::Rows { argmax, hidden }) => {
-                s.kv.commit(pos + m);
-                Ok(Some((argmax, hidden)))
-            }
-            Ok(_) => Ok(None),
-            Err(reason) => {
-                if dbg {
-                    eprintln!("tokenbuf declined: verify {reason}");
-                }
-                Ok(None)
-            }
+        let run = match head {
+            BatchHead::Verify => gpu::try_decode_token,
+            #[cfg(target_os = "macos")]
+            BatchHead::Last => gpu::try_prompt_tokens,
+            #[cfg(not(target_os = "macos"))]
+            BatchHead::Last => return Ok(None),
+        };
+        #[cfg(target_os = "macos")]
+        let result = match &c.gemma {
+            Some(g) => gpu::try_decode_rows_swa(
+                &request,
+                head,
+                &self.local_rope_rows(pos, m),
+                g.swa_window as usize,
+            ),
+            None => run(&request),
+        };
+        #[cfg(not(target_os = "macos"))]
+        let result = run(&request);
+        let result = result.map_err(anyhow::Error::msg)?;
+        if result.is_some() {
+            s.kv.commit(pos + m);
         }
+        Ok(result)
     }
 
     /// The decode layers of the whole-token GPU paths, shared by
@@ -386,6 +489,17 @@ impl<'a> Model<'a> {
     /// Consume one token, return logits over the vocabulary.
     pub fn forward(&self, token: u32, s: &mut Session) -> Result<Vec<f32>> {
         let _gpu_session = self.gpu_session();
+        if let Some(logits) = self.try_token_logits(token, s)? {
+            return Ok(logits);
+        }
+        let hidden = self.embed_token(token)?;
+        let hidden = self.forward_layers(&hidden, s, 0, self.layers.len())?;
+        self.finish_hidden(&hidden)
+    }
+
+    /// The caller holds the GPU session. A declined dispatch leaves the
+    /// session untouched so the caller can use its normal fallback.
+    pub(super) fn try_token_logits(&self, token: u32, s: &mut Session) -> Result<Option<Vec<f32>>> {
         let c = &self.config;
         if token >= c.vocab {
             bail!("token {token} out of vocabulary {}", c.vocab);
@@ -394,9 +508,8 @@ impl<'a> Model<'a> {
 
         // The whole token as ONE GPU command buffer: every layer's attention
         // and FFN (routing included, on the GPU), through to the vocabulary
-        // logits. Declines - non-NEOX rope, a norm that is not F32, no
-        // device, kill switches - fall through to the per-layer path below,
-        // which remains the reference this path is tested against.
+        // logits. Non-NEOX rope, a non-F32 norm or a disabled GPU can
+        // all cause a decline.
         if matches!(c.rope_style, RopeStyle::Neox)
             && pos < s.kv.capacity()
             && !s.decode.cpu_attn
@@ -408,15 +521,13 @@ impl<'a> Model<'a> {
             {
                 let _span = profile::span(profile::Phase::Attend);
                 s.kv.advance();
-                return Ok(logits);
+                return Ok(Some(logits));
             } else if dbg {
                 eprintln!("tokenbuf declined: forward_token_gpu for token {token} pos {pos}");
             }
         }
 
-        let hidden = self.embed_token(token)?;
-        let hidden = self.forward_layers(&hidden, s, 0, self.layers.len())?;
-        self.finish_hidden(&hidden)
+        Ok(None)
     }
 
     /// Embed a token at the head of a distributed pipeline.
@@ -461,11 +572,7 @@ impl<'a> Model<'a> {
         s.ensure_rope_cache(&self.rope_inv_freq, pos + 1);
         let cpu_attn = s.decode.cpu_attn;
         // Gemma 3's local layers rotate with their own base: one row, here.
-        let rope_swa: Vec<[f32; 2]> = self
-            .rope_inv_freq_swa
-            .iter()
-            .map(|&freq| (pos as f32 * freq).sin_cos().into())
-            .collect();
+        let rope_swa = self.local_rope_rows(pos, 1);
 
         for (li, layer) in self
             .layers
@@ -631,30 +738,98 @@ impl<'a> Model<'a> {
             }
         }
         let logits = self.forward(token, s)?;
-        Ok((0..logits.len())
-            .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
-            .unwrap_or(0) as u32)
+        Ok(argmax(&logits))
     }
 
     /// Greedy decode of `n` tokens starting from `token`. Prefers an on-device
-    /// CUDA chain (one sync) when graphs + embed kernels are available.
+    /// chain when the device supports embedding and greedy reduction.
     pub fn forward_greedy_n(&self, token: u32, s: &mut Session, n: usize) -> Result<Vec<u32>> {
+        self.forward_greedy_n_excluding(token, s, n, &[])
+    }
+
+    /// As in [`Self::forward_greedy_n`], with a fixed list of token IDs
+    /// excluded from every prediction. The input token itself may be in
+    /// the list. IDs must be strictly increasing and leave a valid choice.
+    pub fn forward_greedy_n_excluding(
+        &self,
+        token: u32,
+        s: &mut Session,
+        n: usize,
+        excluded: &[u32],
+    ) -> Result<Vec<u32>> {
+        if excluded.len() >= self.config.vocab as usize
+            || excluded.last().is_some_and(|&id| id >= self.config.vocab)
+            || excluded.windows(2).any(|w| w[0] >= w[1])
+        {
+            bail!("expected sorted unique exclusions and at least one available vocabulary ID");
+        }
         let _gpu_session = self.gpu_session();
         if n == 0 {
             return Ok(Vec::new());
         }
-        if s.decode.greedy_chain && n > 1 {
-            if let Some(out) = self.try_forward_greedy_chain(token, s, n)? {
-                return Ok(out);
+        // Limit the number of Metal dispatches outstanding at once. Long
+        // generations still keep their KV and recurrent state across chunks.
+        let limit = if cfg!(target_os = "macos") { 32 } else { n };
+        let mut out = Vec::new();
+        let mut t = token;
+        if s.decode.greedy_chain {
+            while n - out.len() > 1 {
+                let count = (n - out.len()).min(limit);
+                let Some(ids) = self.try_forward_greedy_chain(t, s, count, excluded)? else {
+                    break;
+                };
+                if count == n {
+                    return Ok(ids);
+                }
+                t = ids[count - 1];
+                out.extend(ids);
             }
         }
-        let mut out = Vec::with_capacity(n);
-        let mut t = token;
-        for _ in 0..n {
-            t = self.forward_greedy(t, s)?;
+        out.reserve(n - out.len());
+        while out.len() < n {
+            t = if excluded.is_empty() {
+                self.forward_greedy(t, s)?
+            } else {
+                // Backends without a masked reduction still consume each
+                // input exactly once, using the same logits as sampling.
+                let mut logits = self.forward(t, s)?;
+                for &id in excluded {
+                    logits[id as usize] = f32::NEG_INFINITY;
+                }
+                argmax(&logits)
+            };
             out.push(t);
         }
         Ok(out)
+    }
+
+    /// Consume the pending token and a short greedy continuation in one
+    /// GPU submission sequence. The returned tokens are in the cache and
+    /// the next prediction is still pending. A caller may truncate at a
+    /// stop token, so models with recurrent state decline this path.
+    pub fn try_greedy_round(
+        &self,
+        token: u32,
+        s: &mut Session,
+        count: usize,
+    ) -> Result<Option<crate::speculate::Round>> {
+        if !s.decode.greedy_chain || s.ssm.is_some() || !(2..=32).contains(&count) {
+            return Ok(None);
+        }
+        let _gpu_session = self.gpu_session();
+        let Some(mut emitted) = self.try_forward_greedy_chain(token, s, count, &[])? else {
+            return Ok(None);
+        };
+        // The chain returns predictions. Shift them by one to describe
+        // the inputs consumed, including the caller's pending token.
+        let next = emitted.pop().expect("non-empty greedy chain");
+        emitted.insert(0, token);
+        Ok(Some(crate::speculate::Round {
+            emitted,
+            next,
+            drafted: 0,
+            accepted: 0,
+        }))
     }
 
     fn try_forward_greedy_chain(
@@ -662,19 +837,56 @@ impl<'a> Model<'a> {
         token: u32,
         s: &mut Session,
         n: usize,
+        excluded: &[u32],
     ) -> Result<Option<Vec<u32>>> {
         let c = &self.config;
         let pos = s.pos();
         if token >= c.vocab
-            || c.gemma.is_some()
+            || (!cfg!(target_os = "macos") && (c.gemma.is_some() || !excluded.is_empty()))
             || !matches!(c.rope_style, RopeStyle::Neox)
-            || pos + n > s.kv.capacity()
+            || n > s.kv.capacity().saturating_sub(pos)
             || s.decode.cpu_attn
             || s.decode.no_tokenbuf
             || s.decode.no_argmax
         {
             return Ok(None);
         }
+        #[cfg(target_os = "macos")]
+        {
+            let result = self.with_token_request(token, s, pos, n, true, |request| {
+                let local = c
+                    .gemma
+                    .as_ref()
+                    .map(|g| (self.local_rope_rows(pos, n), g.swa_window as usize));
+                allpaka_backend::gpu::decode_greedy_chain_excluding(
+                    request,
+                    n,
+                    local
+                        .as_ref()
+                        .map(|(rope, window)| (rope.as_slice(), *window)),
+                    excluded,
+                )
+                .map_err(anyhow::Error::msg)
+            })?;
+            if result.is_some() {
+                for _ in 0..n {
+                    s.kv.advance();
+                }
+            }
+            Ok(result)
+        }
+        #[cfg(not(target_os = "macos"))]
+        self.try_forward_cuda_chain(token, s, n, pos)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn try_forward_cuda_chain(
+        &self,
+        token: u32,
+        s: &mut Session,
+        n: usize,
+        pos: usize,
+    ) -> Result<Option<Vec<u32>>> {
         // First token: normal GPU greedy (captures/replays graph, syncs).
         let Some(allpaka_backend::gpu::TokenOut::Argmax(first)) =
             self.forward_token_gpu(token, s, pos, true)?
@@ -686,49 +898,12 @@ impl<'a> Model<'a> {
             return Ok(Some(vec![first]));
         }
         // Remaining tokens stay on GPU: embed(d_argmax) + d_pos++ + graph.
-        let dbg = tokenbuf_debug_enabled();
-        if self.output_norm_raw.is_empty() {
-            return Ok(None);
-        }
-        s.ensure_rope_cache(&self.rope_inv_freq, pos + n);
-        let Some(layers) = self.token_layers(s)? else {
-            return Ok(None);
-        };
-        let cache_capacity = s.kv.capacity();
-        let (cache, _, _) = match s.kv.gpu_view_checked(0) {
-            Ok(view) => view,
-            Err(_) => return Ok(None),
-        };
-        let rope_table =
-            &s.rope_cache[(pos + 1) * s.rope_cache_pairs..(pos + n) * s.rope_cache_pairs];
-        let (embd_ty, embd_bytes) = self.embedding()?.raw();
-        let (out_ty, out_bytes) = self.output_head()?.raw();
-        let empty_x: &[f32] = &[];
-        let request = allpaka_backend::gpu::TokenReq {
-            rope_norm: false,
-            x: empty_x,
-            m: 1,
-            layers: &layers,
-            cache,
-            cache_capacity,
-            ssm: None,
-            ssm_slots: None,
-            kv_dim: c.kv_dim(),
-            head_dim: c.head_dim as usize,
-            n_heads: c.n_heads as usize,
-            n_kv_heads: c.n_kv_heads as usize,
-            pos: pos + 1,
-            scale: 1.0 / (c.head_dim as f32).sqrt(),
-            rope: rope_table,
-            rot_dim: c.rope_dim as usize,
-            eps: c.rms_eps,
-            output_norm: self.output_norm_raw,
-            output: (out_ty, out_bytes, self.output_head()?.n_out),
-            argmax: true,
-            embd: Some((embd_ty, embd_bytes, self.embedding()?.n_in)),
-            token_id: Some(first),
-        };
-        match allpaka_backend::gpu::decode_greedy_continue(&request, n - 1) {
+        // Preparation may also decline. The first token has already been
+        // consumed, so all declines here must resume from 'first'.
+        let rest = self.with_token_request(first, s, pos + 1, n - 1, true, |request| {
+            Ok(allpaka_backend::gpu::decode_greedy_continue(request, n - 1))
+        })?;
+        match rest {
             Some(rest) => {
                 for _ in 0..(n - 1) {
                     s.kv.advance();
@@ -739,7 +914,7 @@ impl<'a> Model<'a> {
                 Ok(Some(out))
             }
             None => {
-                if dbg {
+                if tokenbuf_debug_enabled() {
                     eprintln!("tokenbuf: greedy chain continue declined; falling back");
                 }
                 // First token already committed; finish the rest one-by-one.

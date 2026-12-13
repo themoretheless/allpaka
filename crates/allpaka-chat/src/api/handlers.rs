@@ -67,6 +67,7 @@ pub(crate) fn validate_settings(s: &Settings, app: &App) -> Result<()> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for member in &s.swarm.members {
             if !member.worker.is_empty() {
+                app.ext.connections.check_member(member)?;
                 continue;
             }
             let member_provider = providers
@@ -86,15 +87,17 @@ pub(crate) fn validate_settings(s: &Settings, app: &App) -> Result<()> {
         } else {
             s.swarm.synthesis_provider.clone()
         };
-        let synthesis_provider = providers
-            .iter()
-            .find(|p| p.id == synthesis)
-            .with_context(|| format!("Синтез: неизвестный провайдер {synthesis}"))?;
-        if !synthesis_provider.public().configured {
-            bail!(
-                "Синтез: задайте {} или введите ключ в «Подключениях»",
-                synthesis_provider.env
-            );
+        if s.swarm.synthesizer().is_none() {
+            let synthesis_provider = providers
+                .iter()
+                .find(|p| p.id == synthesis)
+                .with_context(|| format!("Синтез: неизвестный провайдер {synthesis}"))?;
+            if !synthesis_provider.public().configured {
+                bail!(
+                    "Синтез: задайте {} или введите ключ в «Подключениях»",
+                    synthesis_provider.env
+                );
+            }
         }
     }
     let providers = app
@@ -105,7 +108,9 @@ pub(crate) fn validate_settings(s: &Settings, app: &App) -> Result<()> {
         .iter()
         .find(|p| p.id == s.provider)
         .context("Unknown provider")?;
-    if !p.public().configured {
+    let separate_synthesis = s.mode == Mode::Swarm
+        && (s.swarm.synthesizer().is_some() || !s.swarm.synthesis_provider.trim().is_empty());
+    if !p.public().configured && !separate_synthesis {
         bail!("Set {} or enter the API key in Connections", p.env);
     }
     if s.fallbacks.len() > 4 {
@@ -279,6 +284,7 @@ pub(crate) async fn branch_session(
         let mut branch = Session::new(new_id.clone(), source.settings);
         branch.title = format!("Ветка · {}", source.title);
         branch.messages = source.messages[..n].to_vec();
+        branch.imported_messages = source.imported_messages.min(n);
         branch.bookmarks = source
             .bookmarks
             .into_iter()

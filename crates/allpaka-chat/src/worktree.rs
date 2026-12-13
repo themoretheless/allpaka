@@ -243,7 +243,10 @@ pub(crate) fn execute(
                     instructions: project.instructions.clone(),
                 };
                 wt_proj.validate(&app.data)?;
-                let mut projects = app.projects.lock().unwrap();
+                let mut projects = app
+                    .projects
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let mut updated = projects.clone();
                 if let Some(existing) = updated.iter_mut().find(|p| p.id == wt_proj.id) {
                     *existing = wt_proj.clone();
@@ -254,7 +257,9 @@ pub(crate) fn execute(
                 *projects = updated;
                 drop(projects);
                 {
-                    let mut state = shared.lock().unwrap();
+                    let mut state = shared
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     state.settings.project_id = wt_proj.id.clone();
                     state.working_dir = None;
                     crate::save(app, &state)?;
@@ -297,7 +302,9 @@ pub(crate) fn execute(
                 bail!("Worktree entry requires a write-enabled Auto/Goal session");
             }
             let (prev_project, prev_wd, already_in) = {
-                let st = shared.lock().unwrap();
+                let st = shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 (
                     st.settings.project_id.clone(),
                     st.working_dir.clone(),
@@ -320,7 +327,9 @@ pub(crate) fn execute(
                 .to_owned();
             let wt_project_id = created["project_id"].as_str().map(str::to_owned);
             {
-                let mut st = shared.lock().unwrap();
+                let mut st = shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 st.worktree_return = Some(crate::types::WorktreeReturn {
                     previous_project_id: prev_project.clone(),
                     previous_working_dir: prev_wd,
@@ -341,7 +350,9 @@ pub(crate) fn execute(
         }
         "exit" => {
             let ret = {
-                let st = shared.lock().unwrap();
+                let st = shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 st.worktree_return
                     .clone()
                     .context("Session is not currently inside an entered worktree")?
@@ -365,7 +376,9 @@ pub(crate) fn execute(
                 }
             }
             {
-                let mut st = shared.lock().unwrap();
+                let mut st = shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 st.settings.project_id = ret.previous_project_id.clone();
                 st.working_dir = ret.previous_working_dir.clone();
                 st.worktree_return = None;

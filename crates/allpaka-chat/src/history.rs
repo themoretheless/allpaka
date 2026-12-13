@@ -44,7 +44,7 @@ pub async fn list(State(app): State<App>, Query(search): Query<Search>) -> ApiRe
             .collect();
         let mut rows = Vec::new();
         for session in sessions {
-            let s = session.lock().unwrap();
+            let s = session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if (search.bookmarked && s.bookmarks.is_empty())
                 || s.folder != search.folder
                 || search
@@ -193,6 +193,9 @@ pub async fn import(State(app): State<App>, Json(input): Json<Import>) -> ApiRes
         settings.guardrails = None;
         settings.prepared_guardrails = None;
         settings.mode = Mode::Chat;
+        // Only local, explicitly selected teams may supply worker destinations.
+        // Never offer an imported origin to the cluster authentication client.
+        settings.swarm = Default::default();
         settings.sandbox_mode = crate::sandbox::SandboxMode::ReadOnly;
         settings.approval_policy = crate::sandbox::ApprovalPolicy::Commands;
         settings.permission_preset = None;
@@ -222,6 +225,19 @@ pub async fn import(State(app): State<App>, Json(input): Json<Import>) -> ApiRes
         let mut session = Session::new(id.clone(), settings);
         session.title = input.session.title;
         session.messages = input.session.messages;
+        session.imported_messages = session.messages.len();
+        for message in &mut session.messages {
+            if !message.swarm.is_empty() {
+                for report in &mut message.swarm {
+                    if !report.worker.is_empty() {
+                        message.imported_reports = true;
+                        report.worker_name = "Удалённый узел · импорт".into();
+                        report.worker.clear();
+                        report.worker_project.clear();
+                    }
+                }
+            }
+        }
         session.bookmarks = input.session.bookmarks;
         session.folder = HistoryFolder::Active;
         // Restore original history; imported summaries are not authoritative replacements.
@@ -234,4 +250,81 @@ pub async fn import(State(app): State<App>, Json(input): Json<Import>) -> ApiRes
         Ok(Json(json!({"id":id})))
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(role: &str) -> Message {
+        Message {
+            role: role.into(),
+            ..Default::default()
+        }
+    }
+
+    fn call(id: &str) -> Value {
+        json!({
+            "id": id,
+            "type": "function",
+            "function": {"name": "lookup", "arguments": "{\"q\":\"x\"}"},
+        })
+    }
+
+    #[test]
+    fn an_imported_tool_exchange_must_be_complete_and_paired() {
+        let mut assistant = message("assistant");
+        assistant.tool_calls = vec![call("a")];
+        let mut result = message("tool");
+        result.tool_call_id = Some("a".into());
+        assert!(validate_messages(&[message("user"), assistant.clone(), result]).is_ok());
+
+        // A call without its result.
+        assert!(validate_messages(&[message("user"), assistant.clone()]).is_err());
+
+        // A result for a call that was never made.
+        let mut orphan = message("tool");
+        orphan.tool_call_id = Some("missing".into());
+        assert!(validate_messages(&[orphan]).is_err());
+
+        // Two calls with the same ID.
+        let mut duplicate = assistant.clone();
+        duplicate.tool_calls = vec![call("a"), call("a")];
+        assert!(validate_messages(&[duplicate]).is_err());
+
+        // A tool result naming an unknown message role.
+        let mut wrong_role = message("tool");
+        wrong_role.tool_call_id = Some("a".into());
+        assert!(validate_messages(&[wrong_role]).is_err());
+    }
+
+    #[test]
+    fn imported_roles_and_tool_arguments_are_validated() {
+        assert!(validate_messages(&[message("system")]).is_err());
+        assert!(validate_messages(&[message("user"), message("assistant")]).is_ok());
+
+        let mut result_id_on_assistant = message("assistant");
+        result_id_on_assistant.tool_call_id = Some("a".into());
+        assert!(validate_messages(&[result_id_on_assistant]).is_err());
+
+        let mut malformed = message("assistant");
+        malformed.tool_calls = vec![json!({
+            "id": "a",
+            "type": "function",
+            "function": {"name": "lookup", "arguments": "not json"},
+        })];
+        assert!(validate_messages(&[malformed]).is_err());
+
+        let mut unnamed = message("assistant");
+        unnamed.tool_calls = vec![json!({
+            "id": "a",
+            "type": "function",
+            "function": {"name": "", "arguments": "{}"},
+        })];
+        assert!(validate_messages(&[unnamed]).is_err());
+
+        let mut call_on_user = message("user");
+        call_on_user.tool_calls = vec![call("a")];
+        assert!(validate_messages(&[call_on_user]).is_err());
+    }
 }

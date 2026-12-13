@@ -79,7 +79,10 @@ impl Store {
         Ok(true)
     }
     pub(super) fn change_visibility(&self, id: &str, removed: bool) -> Result<Value> {
-        let _lock = self.lifecycle.lock().unwrap();
+        let _lock = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let record = self.read_record(id)?;
         if record.status == "running" || record.spans.iter().any(|span| span.status == "running") {
             bail!("Active traces cannot be removed or restored");

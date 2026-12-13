@@ -66,6 +66,14 @@ impl<M, P, V> ServingRuntime<M, P, V> {
         self.models.model_names().map(ToOwned::to_owned).collect()
     }
 
+    pub fn set_file_key(&mut self, name: &str, key: String) {
+        self.models.set_file_key(name, key);
+    }
+
+    pub fn file_key(&self, name: &str) -> Option<&str> {
+        self.models.file_key(name)
+    }
+
     pub fn enqueue(
         &mut self,
         model: String,

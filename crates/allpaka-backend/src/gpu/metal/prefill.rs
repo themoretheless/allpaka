@@ -7,6 +7,7 @@ use super::*;
 pub fn prefill_begin(xs: &[f32]) -> Option<()> {
     let mut gpu = lock_gpu()?;
     gpu.prefill_drain();
+    gpu.pf_failed = false;
     gpu.cstamps_begin();
     // One-buffer segments arm lazily: the first eligible layer of the
     // chunk opens the shared command buffer (see prefill_attn_block), an
@@ -17,20 +18,32 @@ pub fn prefill_begin(xs: &[f32]) -> Option<()> {
     unsafe {
         std::ptr::copy_nonoverlapping(xs.as_ptr(), gpu.pf_x.contents() as *mut f32, xs.len());
     }
+    gpu.pf_first = 0;
     gpu.pf_active_len = Some(xs.len());
     Some(())
 }
 
-/// Download the residual stream after the last fused layer.
+/// Limit the final dense layer to the suffix starting at `first` after it
+/// updates the whole cache. Output for preceding rows will be discarded.
+pub fn prefill_final_rows(first: usize) -> Option<()> {
+    let mut gpu = lock_gpu()?;
+    gpu.pf_active_len?;
+    gpu.pf_first = first;
+    Some(())
+}
+
 /// Drain GPU writers before exposing CPU slices of the residual stream.
-/// False when the one-buffer chunk failed on the GPU: the residual is stale.
+/// Failure in any segment invalidates the entire residual stream.
 pub(super) fn prefill_complete(gpu: &mut Gpu) -> bool {
+    gpu.pf_first = 0;
     let mut cal = None;
     let mut ok = true;
     if let Some(cmd) = gpu.pf_obuf_cmd.take() {
-        // The one-buffer chunk commits here: the only wait of the prefill.
+        // Submit before draining so earlier segments overlap the last
+        // one. Reap producers first in case an event signal was lost.
         let t_wait = std::time::Instant::now();
         cmd.commit();
+        gpu.prefill_drain();
         cmd.wait_until_completed();
         use objc::{msg_send, sel, sel_impl};
         let (gs, ge): (f64, f64) =
@@ -40,8 +53,12 @@ pub(super) fn prefill_complete(gpu: &mut Gpu) -> bool {
         ok = !crate::command::command_failed(&cmd);
         WAIT_NS.fetch_add(t_wait.elapsed().as_nanos() as u64, Ordering::Relaxed);
         CALLS.fetch_add(1, Ordering::Relaxed);
+    } else {
+        gpu.prefill_drain();
     }
-    gpu.prefill_drain();
+    if !ok || gpu.pf_failed {
+        return false;
+    }
     if let (Some((tab, n_ex)), true) = (gpu.dbg_route.get(), crate::runtime::get().rows_debug) {
         let rb = gpu.route_buf.contents() as *const u32;
         let mut rows: Vec<u32> = (0..n_ex)
@@ -63,7 +80,7 @@ pub(super) fn prefill_complete(gpu: &mut Gpu) -> bool {
         );
     }
     gpu.cstamps_report(cal);
-    ok
+    true
 }
 
 pub fn prefill_end(xs: &mut [f32]) -> Option<()> {
@@ -129,6 +146,83 @@ impl Drop for SharedVector {
     }
 }
 
+/// Project the last normalized row while the final prefill command
+/// buffer is still open. A decline before encoding leaves the residual
+/// available to `prefill_end_output`. A failed submission invalidates it.
+pub fn prefill_project_last(
+    rows: usize,
+    hidden: usize,
+    ty: GgmlType,
+    weights: &[u8],
+    vocab: usize,
+) -> Option<Vec<f32>> {
+    let len = rows.checked_mul(hidden)?;
+    let bytes = len.checked_mul(size_of::<f32>())?;
+    let result_bytes = vocab.checked_mul(size_of::<f32>())?;
+    if len == 0
+        || vocab == 0
+        || hidden > u32::MAX as usize
+        || vocab > u32::MAX as usize
+        || hidden % ty.block_elements()? as usize != 0
+        || weights.len() != ty.expected_bytes(hidden.checked_mul(vocab)?).ok()?
+    {
+        return None;
+    }
+    let mut gpu = lock_gpu()?;
+    if gpu.pf_active_len != Some(len)
+        || bytes > gpu.pf_hs_cap
+        || gpu.pf_first >= rows
+        || !gpu.pf_hs_normed.get()
+        || gpu.pf_obuf_cmd.is_none()
+    {
+        return None;
+    }
+    let head = resolve(&gpu, ty, weights)?;
+    let lpr = lanes_per_row(ty, hidden);
+    let state = gpu.pipeline(head.vector_kernel(hidden), 1, lpr)?.to_owned();
+    let offset = (len - hidden) * size_of::<f32>();
+    // Do not replace an arena that earlier encoders still reference.
+    // A narrow FFN may use less scratch than a single vocabulary row.
+    let extra = (result_bytes > gpu.y_cap).then(|| {
+        gpu.device
+            .new_buffer(result_bytes as u64, MTLResourceOptions::StorageModeShared)
+    });
+    objc::rc::autoreleasepool(|| {
+        let start = std::time::Instant::now();
+        let y = extra.as_ref().unwrap_or(&gpu.y_arena);
+        let cmd = gpu.pf_obuf_cmd.as_ref()?;
+        let enc =
+            cmd.compute_command_encoder_with_dispatch_type(metal::MTLDispatchType::Concurrent);
+        enc.memory_barrier_with_resources(&[&gpu.pf_hs, y]);
+        let count = encode_matvec(
+            enc,
+            &gpu,
+            &head,
+            &[state],
+            hidden,
+            vocab,
+            &gpu.pf_hs,
+            offset,
+            y,
+            0,
+            1,
+        );
+        enc.end_encoding();
+        DISPATCHES.fetch_add(count, Ordering::Relaxed);
+        ENCODE_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let ok = prefill_complete(&mut gpu);
+        gpu.pf_active_len = None;
+        if !ok {
+            return None;
+        }
+        let y = extra.as_ref().unwrap_or(&gpu.y_arena);
+        // SAFETY: the completed projection wrote one full vocabulary
+        // row into shared storage of at least result_bytes. Both possible
+        // buffers stay alive and exclusively held until the copy ends.
+        Some(unsafe { std::slice::from_raw_parts(y.contents().cast::<f32>(), vocab) }.to_vec())
+    })
+}
+
 /// Hand the completed residual allocation to its next consumer without memcpy.
 /// The old copying path remains available for controlled A/B measurements.
 pub fn prefill_end_output(len: usize) -> Option<crate::activation::Activation> {
@@ -184,33 +278,83 @@ pub fn prefill_abort() {
             gpu.pf_obuf_cmd = None;
             gpu.pf_hs_normed.set(false);
             gpu.prefill_drain();
+            gpu.pf_first = 0;
             gpu.pf_active_len = None;
         }
     }
 }
 
-pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
-    if req
-        .fusion
-        .as_ref()
-        .is_some_and(|f| !f.post_attn_norm.is_empty())
-    {
-        return None;
+/// MMA reads eight K/V positions even when the last tile is masked.
+/// Use bounded rows for an exact-fit tail and decline a truncated cache.
+pub(super) fn kv_tiles_fit(
+    positions: usize,
+    stride: usize,
+    cache_bytes: usize,
+    k_off: usize,
+    v_off: usize,
+) -> Option<bool> {
+    let capacity = (cache_bytes / 2)
+        .checked_sub(k_off.max(v_off))?
+        .checked_div(stride)?;
+    (positions <= capacity).then_some(positions <= capacity / 8 * 8)
+}
+
+/// Keep the two most recent tables immutable. Earlier encoders can still
+/// read their bindings while the CPU prepares the next layer, even within
+/// one command buffer. A reused host pointer need not mean the same angles.
+pub(super) fn rope_buffer(
+    device: &metal::DeviceRef,
+    tables: &mut [Option<Buffer>; 2],
+    angles: &[[f32; 2]],
+) -> Buffer {
+    let bytes = std::mem::size_of_val(angles);
+    let same = |table: &Buffer| {
+        if table.length() as usize != bytes {
+            return false;
+        }
+        // SAFETY: these shared buffers contain complete, immutable copies
+        // of f32 pairs. Compare their bit patterns, including signed zero.
+        unsafe {
+            std::slice::from_raw_parts(table.contents().cast::<u8>(), bytes)
+                == std::slice::from_raw_parts(angles.as_ptr().cast::<u8>(), bytes)
+        }
+    };
+    if !tables[0].as_ref().is_some_and(same) {
+        tables.swap(0, 1);
+        if !tables[0].as_ref().is_some_and(same) {
+            tables[0] = Some(device.new_buffer_with_data(
+                angles.as_ptr().cast(),
+                bytes as u64,
+                MTLResourceOptions::StorageModeShared,
+            ));
+        }
     }
+    tables[0].as_ref().unwrap().clone()
+}
+
+pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
+    let window = super::device::take_attn_window();
     let hidden = req.hs.len() / req.m.max(1);
     let hd = req.head_dim;
-    // 128 everywhere; 256 on qwen35moe's full-attention layers. Below the
-    // tile-matmul threshold the projections would need per-row matvec tiling
+    // Below the tile-matmul threshold the projections would need per-row matvec tiling
     // this encoder does not carry; short tail chunks decline to the
     // step-by-step path instead. (Caught by decode_paths_agree: a TILE=1
     // pipeline silently computes only the first row.)
-    let rot_ok = (hd == ATTN_HEAD_DIM && (req.rot_dim == hd || req.rot_dim * 2 == hd))
-        || (hd == 256 && req.rot_dim == 64);
-    if !(hd == ATTN_HEAD_DIM || hd == 256)
-        || !rot_ok
+    if !matches!(
+        (hd, req.rot_dim),
+        (64, 64) | (128, 64 | 128) | (256, 64 | 256)
+    ) || (hd != 256 && window.is_some())
+        || (hd == 256 && (req.attn_bias.is_some() || (req.rot_dim == 256 && req.rope_norm)))
+        || (hd != 256 && req.gate_in_q)
+        || req.q_norm.is_some_and(|w| w.len() < hd)
+        || req.k_norm.is_some_and(|w| w.len() < hd)
         || req.ropes.len() != req.m * req.rot_dim / 2
         || req.hs.len() != req.m * hidden
         || req.m < MM_MIN_M
+        || req.n_heads == 0
+        || req.n_kv_heads == 0
+        || req.n_heads % req.n_kv_heads != 0
+        || req.multi.is_some()
     {
         return None;
     }
@@ -220,12 +364,28 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
     if req.wq.2 != wq_out || req.wk.2 != kv || req.wv.2 != kv || req.wo.2 != hidden {
         return None;
     }
-    let span = (req.base + req.m) * req.kv_dim;
-    let mut gpu = lock_gpu()?;
-    if (req.k_off + span) * 2 > req.cache.len || (req.v_off + span) * 2 > req.cache.len {
+    if req.kv_dim < kv {
         return None;
     }
+    let padded = kv_tiles_fit(
+        req.base.checked_add(req.m)?,
+        req.kv_dim,
+        req.cache.len,
+        req.k_off,
+        req.v_off,
+    )?;
+    let mma = attend_mm() && padded;
+    let mut gpu = lock_gpu()?;
 
+    let first = if req.fusion.is_some() {
+        gpu.pf_first
+    } else {
+        0
+    };
+    let rows = req.m.checked_sub(first)?;
+    if rows < MM_MIN_M || (first != 0 && (hd == 256 || req.fusion.as_ref()?.n_expert != 0)) {
+        return None;
+    }
     let mats = [
         resolve(&gpu, req.wq.0, req.wq.1)?,
         resolve(&gpu, req.wk.0, req.wk.1)?,
@@ -234,9 +394,12 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
     ];
     #[allow(unused_variables)]
     let mut states = Vec::with_capacity(4);
-    for mat in &mats {
+    for (i, mat) in mats.iter().enumerate() {
+        // Q, K and V populate the full cache. The last layer can project
+        // only the retained attention rows, changing the Q8_0 tile height.
+        let nr = if i == 3 { rows } else { req.m };
         states.push(
-            gpu.pipeline(mm_kernel_for(mat.ty, req.m)?.0, 1, 1)?
+            gpu.pipeline(mm_kernel_for(mat.ty, nr, hidden)?.0, 1, 1)?
                 .to_owned(),
         );
     }
@@ -246,8 +409,8 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
             && (mats[0].ty == GgmlType::Q8_0 || hidden % 256 == 0)
         {
             (
-                mm_qkv_kernel_for(mats[0].ty)
-                    .and_then(|name| gpu.pipeline(name, 1, 1).map(|p| p.to_owned())),
+                mm_qkv_kernel_for(mats[0].ty, req.m, hidden)
+                    .and_then(|(name, bn)| gpu.pipeline(name, 1, 1).map(|p| (p.to_owned(), bn))),
                 0u32,
             )
         } else if mm_ll() && !mm_k64() && mm_pipe() && !crate::runtime::get().no_fused_qkv {
@@ -270,7 +433,8 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
                     }
                     let pad = fq | (fk << 8) | (fv << 16);
                     (
-                        gpu.pipeline("mmllp_qkv_mixed", 1, 1).map(|p| p.to_owned()),
+                        gpu.pipeline("mmllp_qkv_mixed", 1, 1)
+                            .map(|p| (p.to_owned(), 32)),
                         pad,
                     )
                 }
@@ -291,6 +455,7 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
     struct FusionRefs {
         attn_norm: NormRef,
         ffn_norm: NormRef,
+        post: Option<NormRef>,
         router: Option<(MatRef, ComputePipelineState)>,
         n_expert: usize,
     }
@@ -304,7 +469,7 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
             let router = if f.n_expert > 0 {
                 let router = resolve_f32(&gpu, f.router, hidden)?;
                 let router_state = gpu
-                    .pipeline(mm_kernel_for(GgmlType::F32, req.m)?.0, 1, 1)?
+                    .pipeline(mm_kernel_for(GgmlType::F32, req.m, hidden)?.0, 1, 1)?
                     .to_owned();
                 Some((router, router_state))
             } else {
@@ -313,6 +478,11 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
             Some(FusionRefs {
                 attn_norm,
                 ffn_norm,
+                post: if f.post_attn_norm.is_empty() {
+                    None
+                } else {
+                    Some(resolve_norm(&gpu, f.post_attn_norm, hidden)?)
+                },
                 router,
                 n_expert: f.n_expert,
             })
@@ -324,10 +494,25 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
     // already returned None (the chunk aborts and the fallback recomputes
     // it); a merely non-onebuf layer (CPU routing, PF_SPLIT) seals the
     // open segment at the encode site below and runs on its own buffer.
+    let sandwich = if let Some(post) = fusion.as_ref().and_then(|f| f.post) {
+        Some((post, gpu.pipeline("sandwich_norm", 1, 1)?.to_owned()))
+    } else {
+        None
+    };
     let norm_state = gpu.pipelines[&("norm_rows", 1, 1)].to_owned();
     let prep256_state = gpu.pipelines[&("qk_prep_batch256", 1, 1)].to_owned();
-    let attend256_state = gpu.pipelines[&("attend_rows256", 1, 1)].to_owned();
-    let attend_mm256_state = gpu.pipelines[&(attend_mm256_kernel(), 1, 1)].to_owned();
+    let aligned = sandwich.is_some() && hd == 256 && req.wq.0 == GgmlType::Q5_0;
+    let attend256_state = if aligned && req.m < 20 {
+        gpu.pipeline("attend_rows256_aligned", 1, 1)?.to_owned()
+    } else {
+        gpu.pipelines[&("attend_rows256", 1, 1)].to_owned()
+    };
+    let mm256_kernel = if window.is_some() {
+        "attend_mm256_window"
+    } else {
+        attend_mm256_kernel()
+    };
+    let attend_mm256_state = gpu.pipelines[&(mm256_kernel, 1, 1)].to_owned();
     let gate_mul_state = gpu.pipelines[&("attn_gate_mul", 1, 1)].to_owned();
     // GLM's q/k/v biases resolved outside the encoder closure (`?` needs
     // the function's Option, not the closure's Vec).
@@ -340,13 +525,16 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
         None => None,
     };
 
-    // Arenas: x holds hs then the rope tables; y holds q (raw, possibly
+    // Arenas: x holds non-fused hs. y holds q (raw, possibly
     // double-wide with the gate), k, v, the deinterleaved q and gate rows,
     // attention output and the projection.
     let align = |n: usize| (n + 63) & !63;
     let hs_at = 0usize;
-    let ropes_at = hs_at + align(req.m * hidden);
-    let x_total = ropes_at + align(req.ropes.len() * 2);
+    let x_total = if fusion.is_none() {
+        align(req.m * hidden)
+    } else {
+        0
+    };
     let q_at = 0usize;
     let k_at = q_at + align(req.m * wq_out);
     let v_at = k_at + align(req.m * kv);
@@ -354,21 +542,26 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
     let qgate_at = qn_at + align(req.m * q_dim);
     let attn_at = qgate_at + align(req.m * q_dim);
     let out_at = attn_at + align(req.m * q_dim);
-    let router_at = out_at + align(req.m * hidden);
     let n_expert = fusion.as_ref().map_or(0, |f| f.n_expert);
+    let split_out = if fusion.is_some() && n_expert == 0 && first == 0 {
+        SplitK::new(&mut gpu, mats[3].ty, rows, q_dim, hidden)
+    } else {
+        None
+    };
+    let partials = split_out.as_ref().map_or(0, SplitK::extra_elements);
+    let router_at = out_at + align(req.m * hidden + partials);
     let y_total = router_at + align(req.m * n_expert);
     gpu.ensure_arenas(x_total * 4, y_total * 4);
-    unsafe {
-        let xp = gpu.x_arena.contents() as *mut f32;
-        if fusion.is_none() {
+    if fusion.is_none() {
+        unsafe {
+            let xp = gpu.x_arena.contents() as *mut f32;
             std::ptr::copy_nonoverlapping(req.hs.as_ptr(), xp.add(hs_at), req.hs.len());
         }
-        std::ptr::copy_nonoverlapping(
-            req.ropes.as_ptr() as *const f32,
-            xp.add(ropes_at),
-            req.ropes.len() * 2,
-        );
     }
+    let ropes = {
+        let gpu = &mut *gpu;
+        rope_buffer(&gpu.device, &mut gpu.pf_ropes, req.ropes)
+    };
 
     let gpu_failed = std::cell::Cell::new(false);
     let out = objc::rc::autoreleasepool(|| {
@@ -447,7 +640,9 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
                       n_out: usize,
                       x_buf: &Buffer,
                       x_off: usize,
-                      y_off: usize| {
+                      y_off: usize,
+                      nr: usize,
+                      split: Option<&SplitK>| {
             enc.set_compute_pipeline_state(state);
             enc.set_buffer(0, Some(&gpu.chunks[mat.chunk].buf), 0);
             enc.set_buffer(1, Some(x_buf), e(x_off));
@@ -457,13 +652,18 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
             enc.set_bytes(3, 4, &a as *const u32 as *const _);
             enc.set_bytes(4, 4, &b as *const u32 as *const _);
             enc.set_bytes(5, 8, &mat.w_off as *const u64 as *const _);
-            let m32 = req.m as u32;
+            let m32 = nr as u32;
             enc.set_bytes(6, 4, &m32 as *const u32 as *const _);
-            let (bm, bn) = mm_kernel_for(mat.ty, req.m).map_or((32, 32), |(_, bm, bn)| (bm, bn));
+            if let Some(split) = split {
+                split.dispatch(enc, y, e(y_off));
+                return;
+            }
+            let (bm, bn) =
+                mm_kernel_for(mat.ty, nr, hidden).map_or((32, 32), |(_, bm, bn)| (bm, bn));
             enc.dispatch_thread_groups(
                 MTLSize::new(
                     (n_out as u64).div_ceil(bm as u64),
-                    (req.m as u64).div_ceil(bn as u64),
+                    (nr as u64).div_ceil(bn as u64),
                     1,
                 ),
                 MTLSize::new(128, 1, 1),
@@ -474,16 +674,20 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
                          norm: &NormRef,
                          use_delta: u32,
                          delta_off: usize| {
+            let skip = if use_delta == 0 { 0 } else { first };
             enc.set_compute_pipeline_state(&norm_state);
-            enc.set_buffer(0, Some(&gpu.pf_x), 0);
+            enc.set_buffer(0, Some(&gpu.pf_x), e(skip * hidden));
             enc.set_buffer(1, Some(y), e(delta_off));
-            enc.set_buffer(2, Some(&gpu.pf_hs), 0);
+            enc.set_buffer(2, Some(&gpu.pf_hs), e(skip * hidden));
             enc.set_buffer(3, Some(&gpu.chunks[norm.chunk].buf), norm.off);
             let n = hidden as u32;
             enc.set_bytes(4, 4, &n as *const u32 as *const _);
             enc.set_bytes(5, 4, &req.eps as *const f32 as *const _);
             enc.set_bytes(6, 4, &use_delta as *const u32 as *const _);
-            enc.dispatch_thread_groups(MTLSize::new(req.m as u64, 1, 1), MTLSize::new(256, 1, 1));
+            enc.dispatch_thread_groups(
+                MTLSize::new((req.m - skip) as u64, 1, 1),
+                MTLSize::new(256, 1, 1),
+            );
         };
         let (hs_buf, hs_off): (&Buffer, usize) = if let Some(f) = &fusion {
             if onebuf {
@@ -509,7 +713,7 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
         };
         if pf_skip("qkv") {
             // Priced by absence: buffer structure unchanged, stage gone.
-        } else if let Some(qkv_pipe) = &qkv_state {
+        } else if let Some((qkv_pipe, bn)) = &qkv_state {
             enc.set_compute_pipeline_state(qkv_pipe);
             enc.set_buffer(0, Some(&gpu.chunks[mats[0].chunk].buf), 0);
             enc.set_buffer(1, Some(&gpu.chunks[mats[1].chunk].buf), 0);
@@ -538,7 +742,7 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
             enc.dispatch_thread_groups(
                 MTLSize::new(
                     ((wq_out + 2 * kv) as u64).div_ceil(64),
-                    (req.m as u64).div_ceil(32),
+                    (req.m as u64).div_ceil(*bn),
                     1,
                 ),
                 MTLSize::new(128, 1, 1),
@@ -546,12 +750,16 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
             cstamp!(gpu, enc, "qkv");
         } else {
             matmul(
-                enc, &states[0], &mats[0], hidden, wq_out, hs_buf, hs_off, q_at,
+                enc, &states[0], &mats[0], hidden, wq_out, hs_buf, hs_off, q_at, req.m, None,
             );
             cstamp!(gpu, enc, "wq");
-            matmul(enc, &states[1], &mats[1], hidden, kv, hs_buf, hs_off, k_at);
+            matmul(
+                enc, &states[1], &mats[1], hidden, kv, hs_buf, hs_off, k_at, req.m, None,
+            );
             cstamp!(gpu, enc, "wk");
-            matmul(enc, &states[2], &mats[2], hidden, kv, hs_buf, hs_off, v_at);
+            matmul(
+                enc, &states[2], &mats[2], hidden, kv, hs_buf, hs_off, v_at, req.m, None,
+            );
             cstamp!(gpu, enc, "wv");
         }
         split_here!("qkv");
@@ -592,7 +800,7 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
             let kw = req.k_norm.unwrap_or(&ones);
             enc.set_bytes(5, (256 * 4) as u64, qw.as_ptr() as *const _);
             enc.set_bytes(6, (256 * 4) as u64, kw.as_ptr() as *const _);
-            enc.set_buffer(7, Some(&gpu.x_arena), e(ropes_at));
+            enc.set_buffer(7, Some(&ropes), 0);
             enc.set_buffer(8, Some(y), e(qn_at));
             enc.set_buffer(9, Some(y), e(qgate_at));
             enc.dispatch_thread_groups(
@@ -624,16 +832,21 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
             }
             let heads32 = req.n_heads as u32;
             enc.set_bytes(11, 4, &heads32 as *const u32 as *const _);
-            if attend_mm() {
+            if mma && (!aligned || req.m >= 20) {
                 // MMA tiles: same bindings, 8 rows per threadgroup.
                 enc.set_compute_pipeline_state(&attend_mm256_state);
                 let rows32 = req.m as u32;
                 enc.set_bytes(12, 4, &rows32 as *const u32 as *const _);
+                if let Some(n) = window {
+                    enc.set_bytes(13, 4, (&n as *const u32).cast());
+                }
                 enc.dispatch_thread_groups(
                     MTLSize::new(req.n_heads as u64, (req.m as u64).div_ceil(8), 1),
                     MTLSize::new(128, 1, 1),
                 );
             } else {
+                let n = window.unwrap_or(0);
+                enc.set_bytes(12, 4, (&n as *const u32).cast());
                 enc.dispatch_thread_groups(
                     MTLSize::new(req.n_heads as u64, req.m as u64, 1),
                     MTLSize::new(512, 1, 1),
@@ -673,7 +886,9 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
             let fqk_allowed = crate::runtime::get().pf_fused_qk
                 && ((!gpu.is_paravirt && std::env::var_os("GITHUB_ACTIONS").is_none())
                     || std::env::var("ALLPAKA_PF_FQK").as_deref() == Ok("1"));
-            let fused_qk = attend_mm()
+            let fused_qk = hd == 128
+                && first == 0
+                && mma
                 && fqk_allowed
                 && !req.gate_in_q
                 && req.n_heads >= 2 * req.n_kv_heads
@@ -732,7 +947,7 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
                 let kw = req.k_norm.unwrap_or(&ones);
                 enc.set_bytes(16, (hd * 4) as u64, qw.as_ptr() as *const _);
                 enc.set_bytes(17, (hd * 4) as u64, kw.as_ptr() as *const _);
-                enc.set_buffer(18, Some(&gpu.x_arena), e(ropes_at));
+                enc.set_buffer(18, Some(&ropes), 0);
                 match &bias_refs {
                     Some((qb, kb, vb)) => {
                         enc.set_buffer(19, Some(&gpu.chunks[qb.chunk].buf), qb.w_off);
@@ -786,7 +1001,7 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
                 let kw = req.k_norm.unwrap_or(&ones);
                 enc.set_bytes(5, (hd * 4) as u64, qw.as_ptr() as *const _);
                 enc.set_bytes(6, (hd * 4) as u64, kw.as_ptr() as *const _);
-                enc.set_buffer(7, Some(&gpu.x_arena), e(ropes_at));
+                enc.set_buffer(7, Some(&ropes), 0);
                 // Bias buffers: resolved F32 regions for GLM, any valid buffer
                 // otherwise (the kernel skips them on has_bias == 0).
                 match &bias_refs {
@@ -816,12 +1031,12 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
                 enc.set_compute_pipeline_state(&attend_state);
                 enc.set_buffer(0, Some(&req.cache.buf), 0);
                 enc.set_buffer(1, Some(&req.cache.buf), 0);
-                enc.set_buffer(2, Some(y), e(q_at));
+                enc.set_buffer(2, Some(y), e(q_at + first * q_dim));
                 enc.set_buffer(3, Some(y), e(attn_at));
                 for (index, value) in [
                     (4u64, req.kv_dim as u32),
                     (5, hd as u32),
-                    (6, req.base as u32),
+                    (6, (req.base + first) as u32),
                     (7, (req.n_heads / req.n_kv_heads.max(1)) as u32),
                 ] {
                     enc.set_bytes(index, 4, &value as *const u32 as *const _);
@@ -832,15 +1047,27 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
                 }
                 let heads32 = req.n_heads as u32;
                 enc.set_bytes(11, 4, &heads32 as *const u32 as *const _);
-                if attend_mm() {
-                    // MMA tiles: same bindings as attend_rows, 8 rows per
-                    // threadgroup.
-                    enc.set_compute_pipeline_state(&gpu.pipelines[&(attend_mm_kernel(), 1, 1)]);
-                    let rows32 = req.m as u32;
+                if mma {
+                    let (kernel, tile) = if hd == 64 {
+                        ("attend_mm64", 8)
+                    } else {
+                        attend_mm_kernel(rows)
+                    };
+                    enc.set_compute_pipeline_state(&gpu.pipelines[&(kernel, 1, 1)]);
+                    let rows32 = rows as u32;
                     enc.set_bytes(12, 4, &rows32 as *const u32 as *const _);
                     enc.dispatch_thread_groups(
-                        MTLSize::new(req.n_heads as u64, (req.m as u64).div_ceil(8), 1),
+                        MTLSize::new(req.n_heads as u64, (rows as u64).div_ceil(tile), 1),
                         MTLSize::new(128, 1, 1),
+                    );
+                } else if hd == 64 {
+                    // The row kernel accepts a count through the first query.
+                    let pos = (req.base + first + 1) as u32;
+                    enc.set_compute_pipeline_state(&gpu.pipelines[&("attend_mv64", 1, 1)]);
+                    enc.set_bytes(6, 4, (&pos as *const u32).cast());
+                    enc.dispatch_thread_groups(
+                        MTLSize::new(req.n_heads as u64, rows as u64, 1),
+                        MTLSize::new(attend_tg(hd), 1, 1),
                     );
                 } else {
                     let tile = match attend_rows_kernel() {
@@ -849,15 +1076,15 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
                         _ => 1,
                     };
                     if tile > 1 {
-                        let rows32 = req.m as u32;
+                        let rows32 = rows as u32;
                         enc.set_bytes(12, 4, &rows32 as *const u32 as *const _);
                         enc.dispatch_thread_groups(
-                            MTLSize::new(req.n_heads as u64, (req.m as u64).div_ceil(tile), 1),
+                            MTLSize::new(req.n_heads as u64, (rows as u64).div_ceil(tile), 1),
                             MTLSize::new(128, 1, 1),
                         );
                     } else {
                         enc.dispatch_thread_groups(
-                            MTLSize::new(req.n_heads as u64, req.m as u64, 1),
+                            MTLSize::new(req.n_heads as u64, rows as u64, 1),
                             MTLSize::new(128, 1, 1),
                         );
                     }
@@ -880,6 +1107,8 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
                 &gpu.y_arena,
                 attn_at,
                 out_at,
+                rows,
+                split_out.as_ref(),
             );
         }
         cstamp!(gpu, enc, "wo");
@@ -891,7 +1120,19 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
             // xs += wo output, then the FFN norm - one fused pass - and the
             // router matmul, all before the single wait.
             if !pf_skip("fnorm") {
-                norm_rows(enc, &f.ffn_norm, 1, out_at);
+                if let Some((post, pipeline)) = &sandwich {
+                    Sandwich {
+                        gpu: &gpu,
+                        pipeline,
+                        post: *post,
+                        next: f.ffn_norm,
+                        eps: req.eps,
+                        hidden,
+                    }
+                    .dispatch(enc, e(out_at), e(first * hidden), rows);
+                } else {
+                    norm_rows(enc, &f.ffn_norm, 1, out_at);
+                }
             }
             cstamp!(gpu, enc, "fnorm");
             if !no_barrier() {
@@ -907,6 +1148,8 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
                     &gpu.pf_hs,
                     0,
                     router_at,
+                    req.m,
+                    None,
                 );
                 cstamp!(gpu, enc, "rmm");
             }
@@ -955,7 +1198,7 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
         if !onebuf {
             CALLS.fetch_add(1, Ordering::Relaxed);
         }
-        DISPATCHES.fetch_add(6, Ordering::Relaxed);
+        DISPATCHES.fetch_add(6 + u64::from(split_out.is_some()), Ordering::Relaxed);
 
         // Fused: the caller needs only the router logits; the projected
         // rows already live in pf_x. Plain: the projected rows come back.
@@ -990,10 +1233,11 @@ pub fn prefill_gdn_block(req: &PrefillGdnReq) -> Option<Vec<f32>> {
     let key_dim = req.heads_k * req.d;
     let value_dim = req.heads_v * req.d;
     let channels = key_dim * 2 + value_dim;
-    // The recurrence kernel keeps one state row per simdgroup: 32 lanes x 4
-    // columns, so d must be 128. Short chunks take the CPU path (the mm
-    // pipeline refuses them anyway).
+    // Each state row spans 32 lanes x 4 columns. Short chunks take the
+    // CPU path (the mm pipeline refuses them anyway).
     if req.d != 128
+        || req.heads_k == 0
+        || req.heads_v == 0
         || req.wqkv.2 != channels
         || req.zgate.2 != value_dim
         || req.ssm_out.2 != hidden
@@ -1007,9 +1251,14 @@ pub fn prefill_gdn_block(req: &PrefillGdnReq) -> Option<Vec<f32>> {
     {
         return None;
     }
-    let conv_span = req.conv_off + (req.d_conv - 1) * channels;
-    let state_span = req.state_off + req.heads_v * req.d * req.d;
-    if conv_span * 4 > req.ssm.len || state_span * 4 > req.ssm.len {
+    let conv_span = req
+        .conv_off
+        .checked_add(req.d_conv.checked_sub(1)?.checked_mul(channels)?)?;
+    let state_span = req.state_off.checked_add(value_dim.checked_mul(req.d)?)?;
+    if !req
+        .ssm
+        .fits_gdn_rows(conv_span.max(state_span), req.m, req.ssm_slots)
+    {
         return None;
     }
     let mut gpu = lock_gpu()?;
@@ -1023,15 +1272,15 @@ pub fn prefill_gdn_block(req: &PrefillGdnReq) -> Option<Vec<f32>> {
     let mut states = Vec::with_capacity(5);
     for mat in &mats {
         states.push(
-            gpu.pipeline(mm_kernel_for(mat.ty, req.m)?.0, 1, 1)?
+            gpu.pipeline(mm_kernel_for(mat.ty, req.m, hidden)?.0, 1, 1)?
                 .to_owned(),
         );
     }
     let (qkvz_state, qkvz_pad) = if channels % 64 == 0 && value_dim % 64 == 0 {
         if mats[0].ty == mats[1].ty && (mats[0].ty == GgmlType::Q8_0 || hidden % 256 == 0) {
             (
-                mm_qkv_kernel_for(mats[0].ty)
-                    .and_then(|name| gpu.pipeline(name, 1, 1).map(|p| p.to_owned())),
+                mm_qkv_kernel_for(mats[0].ty, req.m, hidden)
+                    .and_then(|(name, bn)| gpu.pipeline(name, 1, 1).map(|p| (p.to_owned(), bn))),
                 0u32,
             )
         } else if mm_ll() && !mm_k64() && mm_pipe() && !crate::runtime::get().no_fused_qkv {
@@ -1043,7 +1292,8 @@ pub fn prefill_gdn_block(req: &PrefillGdnReq) -> Option<Vec<f32>> {
                     if fq <= 5 && fk <= 5 && ((fq == 3 && fk == 3) || hidden % 256 == 0) =>
                 {
                     (
-                        gpu.pipeline("mmllp_qkv_mixed", 1, 1).map(|p| p.to_owned()),
+                        gpu.pipeline("mmllp_qkv_mixed", 1, 1)
+                            .map(|p| (p.to_owned(), 32)),
                         fq | (fk << 8),
                     )
                 }
@@ -1083,7 +1333,7 @@ pub fn prefill_gdn_block(req: &PrefillGdnReq) -> Option<Vec<f32>> {
             let router = if f.n_expert > 0 {
                 let router = resolve_f32(&gpu, f.router, hidden)?;
                 let router_state = gpu
-                    .pipeline(mm_kernel_for(GgmlType::F32, req.m)?.0, 1, 1)?
+                    .pipeline(mm_kernel_for(GgmlType::F32, req.m, hidden)?.0, 1, 1)?
                     .to_owned();
                 Some((router, router_state))
             } else {
@@ -1184,7 +1434,8 @@ pub fn prefill_gdn_block(req: &PrefillGdnReq) -> Option<Vec<f32>> {
             enc.set_bytes(5, 8, &mat.w_off as *const u64 as *const _);
             let m32 = req.m as u32;
             enc.set_bytes(6, 4, &m32 as *const u32 as *const _);
-            let (bm, bn) = mm_kernel_for(mat.ty, req.m).map_or((32, 32), |(_, bm, bn)| (bm, bn));
+            let (bm, bn) =
+                mm_kernel_for(mat.ty, req.m, hidden).map_or((32, 32), |(_, bm, bn)| (bm, bn));
             enc.dispatch_thread_groups(
                 MTLSize::new(
                     (n_out as u64).div_ceil(bm as u64),
@@ -1233,7 +1484,7 @@ pub fn prefill_gdn_block(req: &PrefillGdnReq) -> Option<Vec<f32>> {
                 enc.memory_barrier_with_resources(&[&gpu.pf_hs]);
             }
         }
-        if let Some(qkvz_pipe) = &qkvz_state {
+        if let Some((qkvz_pipe, bn)) = &qkvz_state {
             enc.set_compute_pipeline_state(qkvz_pipe);
             enc.set_buffer(0, Some(&gpu.chunks[mats[0].chunk].buf), 0);
             enc.set_buffer(1, Some(&gpu.chunks[mats[1].chunk].buf), 0);
@@ -1262,7 +1513,7 @@ pub fn prefill_gdn_block(req: &PrefillGdnReq) -> Option<Vec<f32>> {
             enc.dispatch_thread_groups(
                 MTLSize::new(
                     ((channels + value_dim) as u64).div_ceil(64),
-                    (req.m as u64).div_ceil(32),
+                    (req.m as u64).div_ceil(*bn),
                     1,
                 ),
                 MTLSize::new(128, 1, 1),
@@ -1404,7 +1655,7 @@ pub fn prefill_gdn_block(req: &PrefillGdnReq) -> Option<Vec<f32>> {
         enc.set_buffer(8, Some(&slots_buf.buf), 0);
         enc.set_bytes(9, 4, &slot_total as *const u32 as *const _);
         enc.dispatch_thread_groups(
-            MTLSize::new((req.d / 4) as u64, req.heads_v as u64, 1),
+            MTLSize::new((sargs.d / GDN_ROWS_PER_GROUP) as u64, req.heads_v as u64, 1),
             MTLSize::new(32, 4, 1),
         );
         cstamp!(gpu, enc, "step");
@@ -1429,7 +1680,7 @@ pub fn prefill_gdn_block(req: &PrefillGdnReq) -> Option<Vec<f32>> {
         enc.set_bytes(5, 4, &req.eps as *const f32 as *const _);
         enc.dispatch_thread_groups(
             MTLSize::new(req.heads_v as u64, req.m as u64, 1),
-            MTLSize::new(req.d as u64, 1, 1),
+            MTLSize::new(32, 1, 1),
         );
         cstamp!(gpu, enc, "onorm");
         if !no_barrier() {

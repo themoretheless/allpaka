@@ -6,12 +6,22 @@
 //! RAM than the model itself and would not exercise the layout the real
 //! kernels use.
 
+mod batched;
 pub(crate) mod dot_f32;
 #[cfg(target_arch = "aarch64")]
 pub(crate) mod dot_neon;
 #[cfg(test)]
 mod kernel_tests;
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "macos", target_feature = "dotprod")
+))]
+mod projection_tiles;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod q5_batch;
 pub(crate) mod q8_acts;
+#[cfg(allpaka_sme2)]
+mod sme2;
 
 use crate::ops::dot;
 use allpaka_dtype::dequant;
@@ -25,6 +35,15 @@ use q8_acts::{
     Q8Acts, Q8ActsSlice,
 };
 
+// A projection can share a quantization only with other matrices that
+// interpret its scales and group sums the same way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActScale {
+    Block32,
+    Half32,
+    Super256,
+}
+
 /// A `[n_out, n_in]` weight matrix over quantised bytes, borrowed straight
 /// from the GGUF mmap.
 pub struct QuantMat<'a> {
@@ -33,6 +52,7 @@ pub struct QuantMat<'a> {
     pub n_out: usize,
     pub n_in: usize,
     row_bytes: usize,
+    scale: ActScale,
 }
 
 impl<'a> QuantMat<'a> {
@@ -61,7 +81,25 @@ impl<'a> QuantMat<'a> {
             n_out,
             n_in,
             row_bytes,
+            scale: ActScale::Block32,
         })
+    }
+
+    /// Select the activation format for a CPU-only GGUF model.
+    /// The general matrix constructor keeps its 32-value FP32 scales.
+    #[must_use]
+    pub fn for_cpu_inference(mut self) -> Self {
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            self.scale = match self.ty {
+                GgmlType::Q8_0 | GgmlType::Iq4Nl => ActScale::Half32,
+                GgmlType::Q5_0 if self.n_in % 128 == 0 => ActScale::Half32,
+                GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K if self.n_out % 8 == 0 => {
+                    ActScale::Super256
+                }
+                _ => ActScale::Block32,
+            };
+        }
+        self
     }
 
     /// One weight row dequantised to f32.
@@ -103,6 +141,7 @@ impl<'a> QuantMat<'a> {
             n_out: count,
             n_in: self.n_in,
             row_bytes: self.row_bytes,
+            scale: self.scale,
         })
     }
 
@@ -135,9 +174,30 @@ impl<'a> QuantMat<'a> {
         self.matmul(values, m)
     }
 
+    /// Project a batch after attention or a dense FFN. Reuse the
+    /// activation format selected for QKV and gate/up projections.
+    /// The general matmul entry point keeps its FP32 batch contract.
+    pub fn project_rows(&self, x: &[f32], m: usize) -> Result<Vec<f32>> {
+        #[cfg(all(
+            target_arch = "aarch64",
+            any(target_os = "macos", target_feature = "dotprod")
+        ))]
+        if m > 1
+            && (self.scale != ActScale::Block32 || self.ty == GgmlType::Q8_0)
+            && self.n_in != 0
+            && m.checked_mul(self.n_in) == Some(x.len())
+        {
+            return Self::matmul_many(&[(self, x)]).map(|mut rows| rows.remove(0));
+        }
+        self.matmul(x, m)
+    }
+
     pub fn matmul(&self, x: &[f32], m: usize) -> Result<Vec<f32>> {
-        if x.len() != m * self.n_in {
+        if m.checked_mul(self.n_in) != Some(x.len()) {
             bail!("x has {} values, expected {m} x {}", x.len(), self.n_in);
+        }
+        if m == 0 || self.n_in == 0 || self.n_out == 0 {
+            return Ok(Vec::new());
         }
         if m == 1 {
             return Ok(self.matvec(x));
@@ -152,6 +212,22 @@ impl<'a> QuantMat<'a> {
             m,
         }]) {
             return Ok(y.into_iter().next().unwrap());
+        }
+        #[cfg(target_arch = "aarch64")]
+        if self.ty == GgmlType::Q8_0 && m >= 4 {
+            return Ok(batched::product(self, x, m));
+        }
+        // Vectorize across tokens, preserving the scalar order of each dot.
+        // Q6_K benefits even from a single pair. The other packed
+        // formats need at least half of the eight lanes occupied.
+        if self.ty == GgmlType::Q6K
+            || (m >= 4
+                && matches!(
+                    self.ty,
+                    GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K
+                ))
+        {
+            return Ok(batched::product(self, x, m));
         }
         // CPU fallback: evaluate rows in parallel using fused f32 row_dot
         // without allocating a Vec<f32> per weight row.
@@ -169,44 +245,22 @@ impl<'a> QuantMat<'a> {
         }
 
         let threads = crate::thread_pool::cpu_threads();
-        let y_addr = y.as_mut_ptr() as usize;
+        let n_out = self.n_out;
+        let n_in = self.n_in;
         if m >= threads {
-            let n_out = self.n_out;
-            let n_in = self.n_in;
-            crate::thread_pool::par_for_chunks(m, threads, |_worker, start_i, end_i| {
-                // SAFETY: `y` has `m * n_out` floats and outlives the dispatch;
-                // par_for_chunks gives each worker a disjoint row range `[start_i, end_i)` with
-                // `end_i <= m`, so this is a unique, in-bounds sub-slice of `y`.
-                let y_slice = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        (y_addr as *mut f32).add(start_i * n_out),
-                        (end_i - start_i) * n_out,
-                    )
-                };
-                for (local_i, y_row) in y_slice.chunks_mut(n_out).enumerate() {
-                    let i = start_i + local_i;
-                    let xi = &x[i * n_in..(i + 1) * n_in];
-                    for (j, out) in y_row.iter_mut().enumerate() {
-                        *out = self.row_dot(j, xi);
-                    }
+            crate::thread_pool::par_chunks_mut(&mut y, n_out, |i, _, row| {
+                let xi = &x[i * n_in..(i + 1) * n_in];
+                for (j, out) in row.iter_mut().enumerate() {
+                    *out = self.row_dot(j, xi);
                 }
             });
         } else {
-            let total_outputs = m * self.n_out;
-            let n_out = self.n_out;
-            let n_in = self.n_in;
-            crate::thread_pool::par_for_chunks(total_outputs, threads, |_worker, start, end| {
-                // SAFETY: disjoint element ranges `[start, end)` with
-                // `end <= total_outputs = y.len()`; `y` outlives the dispatch.
-                let y_slice = unsafe {
-                    std::slice::from_raw_parts_mut((y_addr as *mut f32).add(start), end - start)
-                };
-                for (offset, out) in y_slice.iter_mut().enumerate() {
+            crate::thread_pool::par_tiles_mut(&mut y, 1, threads, |start, part| {
+                for (offset, out) in part.iter_mut().enumerate() {
                     let flat = start + offset;
                     let i = flat / n_out;
                     let j = flat % n_out;
-                    let xi = &x[i * n_in..(i + 1) * n_in];
-                    *out = self.row_dot(j, xi);
+                    *out = self.row_dot(j, &x[i * n_in..(i + 1) * n_in]);
                 }
             });
         }
@@ -242,53 +296,126 @@ impl<'a> QuantMat<'a> {
         let threads = crate::thread_pool::cpu_threads();
         if self.n_out * self.n_in < PARALLEL_THRESHOLD_ELEMENTS || threads <= 1 {
             let mut y = vec![0f32; self.n_out];
-            for (j, out) in y.iter_mut().enumerate() {
-                *out = self.row_dot_dispatch(j, x, acts.as_ref());
-            }
+            self.cpu_rows(0, x, acts.as_ref(), &mut y);
             return y;
         }
 
         let mut y = vec![0f32; self.n_out];
-        let y_addr = y.as_mut_ptr() as usize;
-        crate::thread_pool::par_for_chunks(self.n_out, threads, |_worker, start_row, end_row| {
-            // SAFETY: `y` has `n_out` floats and outlives the dispatch; the row ranges
-            // `[start_row, end_row)` are disjoint and end at `n_out`.
-            let y_chunk = unsafe {
-                std::slice::from_raw_parts_mut(
-                    (y_addr as *mut f32).add(start_row),
-                    end_row - start_row,
-                )
-            };
-            for (i, out) in y_chunk.iter_mut().enumerate() {
-                *out = self.row_dot_dispatch(start_row + i, x, acts.as_ref());
-            }
+        crate::thread_pool::par_tiles_mut(&mut y, 1, threads, |start_row, y_chunk| {
+            self.cpu_rows(start_row, x, acts.as_ref(), y_chunk);
         });
         y
     }
 
-    /// Q8 activations for this matrix's integer kernels, when the format has
-    /// one and the row length is whole blocks of 32.
-    fn quantized_acts(&self, x: &[f32]) -> Option<Q8Acts> {
-        match self.ty {
-            GgmlType::Q8_0
-            | GgmlType::Q5_0
-            | GgmlType::Q2K
-            | GgmlType::Q3K
-            | GgmlType::Q4K
-            | GgmlType::Q5K
-            | GgmlType::Q6K
-                if self.n_in % 32 == 0 =>
-            {
-                Some(Q8Acts::from_f32(x))
+    fn cpu_rows(&self, start: usize, x: &[f32], acts: Option<&Q8ActsSlice<'_>>, out: &mut [f32]) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let size = {
+            // Four concurrent read streams help the small projections
+            // and long down rows. A large Q8_0 head already saturates
+            // memory bandwidth with several workers.
+            let grouped = match self.ty {
+                GgmlType::Iq4Nl => self.scale == ActScale::Half32,
+                GgmlType::Q4K | GgmlType::Q5K => self.scale == ActScale::Super256,
+                GgmlType::Q8_0 => {
+                    self.scale == ActScale::Half32
+                        && (self.n_in >= 8192
+                            || self.data.len() <= 16 << 20
+                            || (self.n_in <= 2048 && crate::thread_pool::cpu_threads() == 1))
+                }
+                _ => false,
+            };
+            if let Some(a) = acts.filter(|_| grouped) {
+                let size = out.len() / 4 * 4;
+                let w = &self.data[start * self.row_bytes..(start + size) * self.row_bytes];
+                for (rows, y) in w
+                    .chunks_exact(4 * self.row_bytes)
+                    .zip(out[..size].chunks_exact_mut(4))
+                {
+                    // SAFETY: the constructor checks each row length.
+                    // We pass exactly four full rows and four disjoint
+                    // outputs. Apple Silicon provides SDOT.
+                    unsafe {
+                        match self.ty {
+                            GgmlType::Q4K => dot_neon::gemv_k4_rows::<false>(rows, a, y),
+                            GgmlType::Q5K => dot_neon::gemv_k4_rows::<true>(rows, a, y),
+                            GgmlType::Q8_0 => dot_neon::gemv_q8_rows::<false>(rows, a, y),
+                            GgmlType::Iq4Nl => dot_neon::gemv_q8_rows::<true>(rows, a, y),
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+                size
+            } else {
+                0
             }
-            _ => None,
+        };
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let size = 0;
+        for (i, v) in out[size..].iter_mut().enumerate() {
+            *v = self.row_dot_dispatch(start + size + i, x, acts);
         }
+    }
+
+    /// Floating-point projections must bypass the activation cache even
+    /// when they share their input with a quantized projection.
+    fn supports_q8_acts(&self) -> bool {
+        // Only the CPU model opts into IQ4_NL × Q8_0. Keep ordinary
+        // QuantMat::new projections on their floating-point reference.
+        if self.ty == GgmlType::Iq4Nl {
+            return self.scale == ActScale::Half32;
+        }
+        self.n_in % 32 == 0
+            && matches!(
+                self.ty,
+                GgmlType::Q8_0
+                    | GgmlType::Q5_0
+                    | GgmlType::Q2K
+                    | GgmlType::Q3K
+                    | GgmlType::Q4K
+                    | GgmlType::Q5K
+                    | GgmlType::Q6K
+            )
+    }
+
+    fn quantized_acts(&self, x: &[f32]) -> Option<Q8Acts> {
+        self.supports_q8_acts().then(|| match self.scale {
+            ActScale::Block32 => Q8Acts::from_f32(x),
+            ActScale::Half32 => Q8Acts::for_q8_0(x),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            ActScale::Super256 => Q8Acts::for_k(x),
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            ActScale::Super256 => unreachable!("Q8_K requires Apple Silicon"),
+        })
     }
 
     fn row_dot_dispatch(&self, j: usize, x: &[f32], acts: Option<&Q8ActsSlice<'_>>) -> f32 {
         match acts {
             Some(a) => {
                 let bytes = &self.data[j * self.row_bytes..(j + 1) * self.row_bytes];
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                if self.scale != ActScale::Block32 {
+                    // SAFETY: Apple Silicon has SDOT. These formats are
+                    // selected only for whole input groups, and `bytes`
+                    // holds exactly one complete row of this weight type.
+                    unsafe {
+                        match self.ty {
+                            GgmlType::Q4K => {
+                                return dot_neon::dot_q4_q5_k_i8::<false, true>(bytes, a)
+                            }
+                            GgmlType::Q5K => {
+                                return dot_neon::dot_q4_q5_k_i8::<true, true>(bytes, a)
+                            }
+                            GgmlType::Q6K => {
+                                return dot_neon::dot_q3_q6_k_i8::<false, true>(bytes, a)
+                            }
+                            GgmlType::Iq4Nl => return dot_neon::dot_iq4_nl_i8(bytes, a),
+                            GgmlType::Q5_0 => {
+                                return dot_neon::dot_q5_q8_quads::<true, true>(bytes, a)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 match self.ty {
                     GgmlType::Q8_0 => dot_q8_0_i8(bytes, a),
                     GgmlType::Q5_0 => dot_q5_0_i8(bytes, a),
@@ -312,8 +439,11 @@ impl<'a> QuantMat<'a> {
     /// drowning in dispatch latency. Without a GPU the items run on parallel
     /// CPU threads instead.
     pub fn matmul_many(items: &[(&QuantMat<'_>, &[f32])]) -> Result<Vec<Vec<f32>>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
         for (m, x) in items {
-            if x.is_empty() || x.len() % m.n_in != 0 {
+            if x.is_empty() || m.n_in == 0 || x.len() % m.n_in != 0 {
                 bail!(
                     "x has {} values, expected a multiple of {}",
                     x.len(),
@@ -365,54 +495,160 @@ impl<'a> QuantMat<'a> {
                 }
             }
         }
-        // CPU fallback: persistent worker pool across items, rows expanded once per batch.
+        Self::matmul_many_cpu(items)
+    }
+
+    fn matmul_many_cpu(items: &[(&QuantMat<'_>, &[f32])]) -> Result<Vec<Vec<f32>>> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            // For long Q5_0 prompts, unpack once per strip and multiply
+            // the original FP32 input. Other projections keep sharing
+            // cached inputs even in a mixed Q5_0 / Q8_0 layer.
+            let wide = |(w, x): &(&QuantMat<'_>, &[f32])| {
+                w.scale == ActScale::Half32
+                    && w.ty == GgmlType::Q5_0
+                    && x.len() / w.n_in >= 32
+                    && w.n_out >= 32
+            };
+            if items.iter().any(wide) {
+                let mut output = Vec::with_capacity(items.len());
+                for part in items.chunk_by(|l, r| wide(l) == wide(r)) {
+                    if wide(&part[0]) {
+                        for &(w, x) in part {
+                            let size = (x.len() / w.n_in)
+                                .checked_mul(w.n_out)
+                                .ok_or_else(|| anyhow::anyhow!("matrix output length overflow"))?;
+                            let mut y = vec![0.; size];
+                            q5_batch::product(w, x, &mut y);
+                            output.push(y);
+                        }
+                    } else {
+                        output.extend(Self::matmul_many_cpu(part)?);
+                    }
+                }
+                return Ok(output);
+            }
+        }
         // FFN gate/up projections commonly share the same activation slice,
         // so retain one quantised copy for those items instead of repeating
         // the activation quantisation for every projection.
-        let mut cached_acts: Vec<(usize, usize, usize, Q8Acts)> = Vec::with_capacity(items.len());
+        // A mixed Q8_0/K-quant projection needs separate scales.
+        let mut cached_acts: Vec<(_, Q8Acts)> = Vec::with_capacity(items.len());
         let mut act_indices: Vec<Option<usize>> = Vec::with_capacity(items.len());
         for (mat, x) in items {
-            let key = (x.as_ptr() as usize, x.len(), mat.n_in);
+            if !mat.supports_q8_acts() {
+                act_indices.push(None);
+                continue;
+            }
+            let key = (x.as_ptr() as usize, x.len(), mat.n_in, mat.scale);
             if let Some(idx) = cached_acts
                 .iter()
-                .position(|(ptr, len, n_in, _)| (*ptr, *len, *n_in) == key)
+                .position(|(existing, _)| *existing == key)
             {
                 act_indices.push(Some(idx));
-            } else if let Some(quantized) = mat.quantized_acts(x) {
-                let idx = cached_acts.len();
-                cached_acts.push((key.0, key.1, key.2, quantized));
-                act_indices.push(Some(idx));
             } else {
-                act_indices.push(None);
+                let quantized = mat.quantized_acts(x).unwrap();
+                let idx = cached_acts.len();
+                cached_acts.push((key, quantized));
+                act_indices.push(Some(idx));
             }
         }
-        let cached_ref = &cached_acts;
-        let act_indices_ref = &act_indices;
-        let mut out: Vec<Vec<f32>> = vec![Vec::new(); items.len()];
-        let out_addr = out.as_mut_ptr() as usize;
-        let threads = crate::thread_pool::cpu_threads().min(items.len().max(1));
-        crate::thread_pool::par_for_chunks(items.len(), threads, |_worker, start, end| {
-            // SAFETY: `out` has `items.len()` initialised (empty) Vecs and outlives the
-            // dispatch; item ranges `[start, end)` are disjoint and end at `items.len()`,
-            // so each worker overwrites only its own slots (the old empty Vec is dropped by
-            // the assignment, which is fine since it is initialised).
-            let slots = unsafe {
-                std::slice::from_raw_parts_mut((out_addr as *mut Vec<f32>).add(start), end - start)
-            };
-            for (local_idx, slot) in slots.iter_mut().enumerate() {
-                let idx = start + local_idx;
-                let (mat, x) = items[idx];
-                let acts_ref = act_indices_ref[idx].map(|a_idx| &cached_ref[a_idx].3);
-                let rows = x.len() / mat.n_in;
-                let mut y = vec![0f32; rows * mat.n_out];
-                for i in 0..rows {
-                    let xi = &x[i * mat.n_in..(i + 1) * mat.n_in];
-                    let row_acts = acts_ref.map(|acts| acts.row(i, mat.n_in));
-                    for j in 0..mat.n_out {
-                        y[i * mat.n_out + j] = mat.row_dot_dispatch(j, xi, row_acts.as_ref());
-                    }
+        let mut out = Vec::with_capacity(items.len());
+        let mut total = 0usize;
+        let mut cost = 0usize;
+        for (mat, x) in items {
+            let size = (x.len() / mat.n_in)
+                .checked_mul(mat.n_out)
+                .ok_or_else(|| anyhow::anyhow!("matrix output length overflow"))?;
+            out.push(vec![0f32; size]);
+            total += size;
+            cost = cost.saturating_add(size.saturating_mul(mat.n_in));
+        }
+        if total == 0 {
+            return Ok(out);
+        }
+        // A gate/up pair or QKV triple can use more workers than there are
+        // matrices. Small products keep one task per item. Above the matvec
+        // threshold, allow one worker per 512K multiply-adds, up to the pool
+        // size. Extra tiles absorb the partial last row of each projection.
+        let parallelism = if cost < 2 << 20 {
+            items.len()
+        } else {
+            items.len().max(cost.div_ceil(512 * 1024))
+        };
+        let threads = crate::thread_pool::cpu_threads().min(parallelism);
+        // Pack a common input once for adjacent compatible projections.
+        // A mixed Q8_0/K-quant QKV can still tile each scale format.
+        #[cfg(all(
+            target_arch = "aarch64",
+            any(target_os = "macos", target_feature = "dotprod")
+        ))]
+        if act_indices.iter().all(Option::is_some)
+            && items.iter().all(|(w, x)| {
+                w.n_out > 0
+                    && w.n_out % 4 == 0
+                    && !(w.ty == GgmlType::Q5_0 && w.scale == ActScale::Half32)
+                    && x.len() / w.n_in >= if w.scale == ActScale::Super256 { 4 } else { 6 }
+            })
+        {
+            let mut first = 0;
+            for group in act_indices.chunk_by(|a, b| a == b) {
+                let index = group[0].expect("all projections accepted Q8 activations");
+                let end = first + group.len();
+                #[cfg(allpaka_sme2)]
+                if sme2::product(
+                    &items[first..end],
+                    &cached_acts[index].1,
+                    &mut out[first..end],
+                    threads,
+                ) {
+                    first = end;
+                    continue;
                 }
-                *slot = y;
+                projection_tiles::product(
+                    &items[first..end],
+                    &cached_acts[index].1,
+                    &mut out[first..end],
+                    threads,
+                );
+                first = end;
+            }
+            return Ok(out);
+        }
+        let tile = if items.len() >= threads {
+            total
+        } else {
+            total.div_ceil(threads * 4)
+        };
+        // Split before dispatch so each worker owns disjoint output slices,
+        // including tiles that straddle multiple activation rows.
+        let mut work = Vec::with_capacity(if tile == total {
+            items.len()
+        } else {
+            items.len() + 4 * threads
+        });
+        for (idx, y) in out.iter_mut().enumerate() {
+            for (block, part) in y.chunks_mut(tile).enumerate() {
+                work.push((idx, block * tile, part));
+            }
+        }
+        crate::thread_pool::par_tiles_mut(&mut work, 1, threads, |_, tasks| {
+            for (idx, offset, dst) in tasks {
+                let (mat, x) = items[*idx];
+                let acts = act_indices[*idx].map(|i| &cached_acts[i].1);
+                let mut pos = *offset;
+                let mut rest = &mut dst[..];
+                while !rest.is_empty() {
+                    let row = pos / mat.n_out;
+                    let col = pos % mat.n_out;
+                    let len = (mat.n_out - col).min(rest.len());
+                    let (part, tail) = rest.split_at_mut(len);
+                    let xi = &x[row * mat.n_in..(row + 1) * mat.n_in];
+                    let row_acts = acts.map(|a| a.row(row, mat.n_in));
+                    mat.cpu_rows(col, xi, row_acts.as_ref(), part);
+                    rest = tail;
+                    pos += len;
+                }
             }
         });
         Ok(out)
@@ -707,6 +943,7 @@ impl<'a> QuantMat<'a> {
         let bytes = &self.data[j * self.row_bytes..(j + 1) * self.row_bytes];
         match self.ty {
             GgmlType::Q8_0 => dot_q8_0(bytes, x),
+            GgmlType::Iq4Nl => dot_f32::dot_iq4_nl(bytes, x),
             GgmlType::Q5_0 => dot_q5_0(bytes, x),
             GgmlType::Q2K => dot_q2_k(bytes, x),
             GgmlType::Q3K => dot_q3_k(bytes, x),

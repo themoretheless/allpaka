@@ -205,7 +205,9 @@ pub(super) fn update_job(
     f: impl FnOnce(&mut JobRecord),
 ) -> Result<JobRecord> {
     static LOCK: Mutex<()> = Mutex::new(());
-    let _guard = LOCK.lock().unwrap();
+    let _guard = LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut job = load_job(data, id)?;
     f(&mut job);
     if job.events.len() > 200 {

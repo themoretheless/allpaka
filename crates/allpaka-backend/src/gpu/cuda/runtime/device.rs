@@ -51,6 +51,7 @@ pub(super) const KERNEL_NAMES: &[&str] = &[
     "matvec_bf16",
     "matvec_q8_0",
     "matvec_q5_0",
+    "matvec_iq4_nl",
     "matvec_q4_k",
     "matvec_q4_k_q8",
     "matvec_q6_k_q8",
@@ -151,8 +152,8 @@ pub struct CudaGpu {
     pub pf_hs_cap: usize,
     pub pf_active: bool,
     pub pf_len: usize,
-    /// When set, dense FFN was already applied on-device in prefill_attn; skip ffn_grouped.
-    pub pf_ffn_done: bool,
+    /// Rows, hidden width and experts of the unconsumed router at y_arena[0].
+    pub pf_router: Option<(usize, usize, usize)>,
     /// Decode token position for graph-replayable store/attend kernels.
     pub d_pos: CudaSlice<u32>,
     /// NeoX RoPE inv_freq[rot_dim/2] on device (set once; kernels use d_pos).
@@ -500,7 +501,7 @@ pub(super) fn init_device() -> Option<CudaGpu> {
         pf_hs_cap: 1 << 10,
         pf_active: false,
         pf_len: 0,
-        pf_ffn_done: false,
+        pf_router: None,
         d_pos,
         d_rope_freq: None,
         d_rope_freq_n: 0,
@@ -975,7 +976,7 @@ pub fn with_gpu<R>(f: impl FnOnce(&mut CudaGpu) -> Option<R>) -> Option<R> {
             }
             guard.pf_active = false;
             guard.pf_capturing = false;
-            guard.pf_ffn_done = false;
+            guard.pf_router = None;
             guard.pf_pending_add = None;
             guard
         }

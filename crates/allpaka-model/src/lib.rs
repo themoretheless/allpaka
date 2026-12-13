@@ -13,6 +13,7 @@
 pub mod arch;
 pub mod config;
 pub mod error;
+mod id_hash;
 pub mod kv;
 pub mod model;
 pub mod pipeline;

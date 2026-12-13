@@ -5,7 +5,7 @@ set -euo pipefail
 export ALLPAKA_BENCH_SKIP_MTP=1 ALLPAKA_BENCH_PP=480 ALLPAKA_BENCH_TG=32
 export ALLPAKA_PROFILE=max-performance
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-MODEL=${MODEL:-/Users/themoretheless/Documents/Sources/allpaka/models/GLM-4.5-Air-Q4_K_M-00001-of-00002.gguf}
+MODEL=${MODEL:-$ROOT/models/GLM-4.5-Air-Q4_K_M-00001-of-00002.gguf}
 BIN=${BIN:-$ROOT/target/release/allpaka}
 OUT=${OUT:-$ROOT/.airbug-bench/glm-mvid-$(date +%Y%m%d-%H%M%S)}
 mkdir -p "$OUT"
@@ -40,9 +40,8 @@ run_allpaka() {
   sleep 2
   run_allpaka stagger-on ALLPAKA_MV_ID=0 ALLPAKA_SHARED_STAGGER=1
   sleep 2
-  echo "=== llama ==="
-  llama-bench -m "$MODEL" -p 480 -n 32 -r 1 -b 2048 -ub 512 | tee "$OUT/llama.log"
+  echo "=== paired default vs llama.cpp (prefill >= 1.01x, decode >= 1.15x) ==="
+  ALLPAKA_MV_ID=1 ALLPAKA_SHARED_STAGGER=0 ALLPAKA_BIN="$BIN" BENCH_OUTPUT_DIR="$OUT/default" \
+    bash "$ROOT/scripts/bench-compare.sh" "$MODEL" 480 32 "${REPEATS:-5}"
   echo "DONE -> $OUT"
-  echo "Cool matrix baseline (2026-09-12): allpaka decode 39.0 / llama 45.5 = 0.86×"
-  echo "Ship if mvid-on decode >= llama; else ALLPAKA_MV_ID=0 and capture Q8/Q4 BW."
 } 2>&1 | tee "$OUT/full.log"

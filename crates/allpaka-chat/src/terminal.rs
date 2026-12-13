@@ -102,7 +102,10 @@ struct TerminalInstance {
 
 impl TerminalInstance {
     fn summary(&self) -> Value {
-        let r = self.ring.lock().unwrap();
+        let r = self
+            .ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tail_start = r.total_written.saturating_sub(2048);
         let tail_preview = r.read_from(tail_start, 2048)["output"]
             .as_str()
@@ -114,8 +117,8 @@ impl TerminalInstance {
             "owner": self.owner,
             "title": self.title,
             "cwd": self.cwd,
-            "cols": *self.cols.lock().unwrap(),
-            "rows": *self.rows.lock().unwrap(),
+            "cols": *self.cols.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            "rows": *self.rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
             "created_at_ms": self.created_at_ms,
             "alive": r.alive,
             "exit_code": r.exit_code,
@@ -125,12 +128,20 @@ impl TerminalInstance {
     }
 
     fn write_bytes(&self, data: &[u8]) -> Result<()> {
-        if !self.ring.lock().unwrap().alive {
+        if !self
+            .ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .alive
+        {
             bail!("Terminal `{}` has already exited", self.id);
         }
         #[cfg(unix)]
         {
-            let mut file = self.write_file.lock().unwrap();
+            let mut file = self
+                .write_file
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             file.write_all(data)?;
             file.flush()?;
             Ok(())
@@ -143,12 +154,21 @@ impl TerminalInstance {
     }
 
     fn resize(&self, cols: u16, rows: u16) -> Result<()> {
-        *self.cols.lock().unwrap() = cols;
-        *self.rows.lock().unwrap() = rows;
+        *self
+            .cols
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = cols;
+        *self
+            .rows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = rows;
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
-            let file = self.write_file.lock().unwrap();
+            let file = self
+                .write_file
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let ws = libc::winsize {
                 ws_row: rows,
                 ws_col: cols,
@@ -170,7 +190,12 @@ impl TerminalInstance {
     fn send_signal(&self, sig: i32) -> Result<()> {
         #[cfg(unix)]
         {
-            if !self.ring.lock().unwrap().alive {
+            if !self
+                .ring
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .alive
+            {
                 return Ok(());
             }
             let rc = unsafe { libc::kill(-self.child_pid, sig) };
@@ -222,7 +247,10 @@ struct Reservation {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        let mut map = self.reserved.lock().unwrap();
+        let mut map = self
+            .reserved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(n) = map.get_mut(&self.session_id) {
             *n -= 1;
             if *n == 0 {
@@ -363,8 +391,14 @@ impl TerminalManager {
         data_dir: &std::path::Path,
     ) -> Result<Value> {
         let _reservation = {
-            let map = self.terminals.lock().unwrap();
-            let mut reserved = self.reserved.lock().unwrap();
+            let map = self
+                .terminals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut reserved = self
+                .reserved
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let pending = reserved.get(session_id).copied().unwrap_or(0);
             let count = map.values().filter(|t| t.session_id == session_id).count() + pending;
             if count >= MAX_TERMINALS_PER_SESSION {
@@ -479,7 +513,10 @@ impl TerminalManager {
                     match read_file.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            ring_reader.lock().unwrap().push(&buf[..n]);
+                            ring_reader
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push(&buf[..n]);
                             notify_reader.notify_waiters();
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -492,7 +529,9 @@ impl TerminalManager {
             let notify_reaper = notify.clone();
             std::thread::spawn(move || {
                 let code = child.wait().ok().and_then(|s| s.code());
-                let mut r = ring_reaper.lock().unwrap();
+                let mut r = ring_reaper
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 r.alive = false;
                 r.exit_code = code;
                 notify_reaper.notify_waiters();
@@ -522,7 +561,10 @@ impl TerminalManager {
                 child_pid,
             });
             let summary = inst.summary();
-            self.terminals.lock().unwrap().insert(id, inst);
+            self.terminals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id, inst);
             Ok(summary)
         }
         #[cfg(not(unix))]
@@ -585,7 +627,10 @@ impl TerminalManager {
                 tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms.min(10_000));
             loop {
                 {
-                    let r = inst.ring.lock().unwrap();
+                    let r = inst
+                        .ring
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if r.total_written > offset || !r.alive {
                         return Ok(r.read_from(offset, cap));
                     }
@@ -596,7 +641,11 @@ impl TerminalManager {
                 }
             }
         }
-        let out = inst.ring.lock().unwrap().read_from(offset, cap);
+        let out = inst
+            .ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .read_from(offset, cap);
         Ok(out)
     }
 
@@ -653,7 +702,10 @@ impl TerminalManager {
     ) -> Result<Value> {
         let inst = self.get_owned(session_id, tid, required_owner)?;
         inst.kill();
-        self.terminals.lock().unwrap().remove(tid);
+        self.terminals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(tid);
         Ok(json!({ "closed": tid }))
     }
 
@@ -672,7 +724,10 @@ impl TerminalManager {
 
     pub(crate) fn purge_session(&self, session_id: &str) {
         let removed: Vec<_> = {
-            let mut map = self.terminals.lock().unwrap();
+            let mut map = self
+                .terminals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let ids: Vec<String> = map
                 .values()
                 .filter(|t| t.session_id == session_id)

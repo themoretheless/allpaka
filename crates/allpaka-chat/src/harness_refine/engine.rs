@@ -279,7 +279,10 @@ pub(super) async fn roll(
     label: &str,
     tree: &Tree,
 ) -> Result<RunView> {
-    *ledger.rollouts.lock().unwrap() += 1;
+    *ledger
+        .rollouts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
     let path = plan.dir.join("rollouts").join(format!("{label}.json"));
     let fingerprint = harness::fingerprint(tree);
     let cache_key = rollout_cache_key(plan, label, &fingerprint);
@@ -349,7 +352,10 @@ pub(super) async fn stage(
     current: &Tree,
     pool: &[Candidate<'_>],
 ) -> Result<Stage> {
-    *ledger.stages.lock().unwrap() += 1;
+    *ledger
+        .stages
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
     let path = plan.dir.join("stages").join(format!("{label}.json"));
     let key = harness::fingerprint(&Tree::from([
         ("cache_namespace".to_string(), plan.cache_namespace.clone()),
@@ -368,7 +374,11 @@ pub(super) async fn stage(
     let user = evidence.text.as_str();
     if let Some(done) = read_json::<Stage>(&path).filter(|d| d.key == key) {
         if done.fell_back {
-            ledger.fallbacks.lock().unwrap().push(label.into());
+            ledger
+                .fallbacks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(label.into());
         }
         return Ok(done);
     }
@@ -412,7 +422,11 @@ pub(super) async fn stage(
             }
         }
     }
-    ledger.fallbacks.lock().unwrap().push(label.into());
+    ledger
+        .fallbacks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(label.into());
     let done = Stage {
         label: label.into(),
         dimension: dimension.into(),
@@ -621,8 +635,14 @@ pub async fn run(plan: Plan<'_>) -> Result<Outcome> {
             checkpoints
         }
     };
-    let rollouts = *ledger.rollouts.lock().unwrap();
-    let stages = *ledger.stages.lock().unwrap();
+    let rollouts = *ledger
+        .rollouts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let stages = *ledger
+        .stages
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if rollouts != 4 * k || stages != 3 * k {
         bail!("Budget identity broken: {rollouts} rollouts and {stages} stages for k={k}");
     }
@@ -642,7 +662,11 @@ pub async fn run(plan: Plan<'_>) -> Result<Outcome> {
     let reflection = reflect(&plan, &bases, &all_stages, &all_runs, &chosen, &why).await;
     let mut runs: Vec<RunSummary> = bases.iter().chain(&all_runs).map(summarize).collect();
     runs.dedup_by(|a, b| a.label == b.label);
-    let fallbacks = ledger.fallbacks.lock().unwrap().clone();
+    let fallbacks = ledger
+        .fallbacks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     let mut scored: Vec<&RunView> = bases.iter().collect();
     scored.extend(
         finals

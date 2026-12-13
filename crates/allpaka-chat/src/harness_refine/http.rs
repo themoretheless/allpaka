@@ -33,7 +33,7 @@ pub(crate) async fn start_api(
         {
             return Err(bad("Rubric must be 1–16000 bytes"));
         }
-        if app.harness_jobs.running.lock().unwrap().len() >= 2 {
+        if app.harness_jobs.running.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len() >= 2 {
             return Err(error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "Two harness jobs are already running",
@@ -47,7 +47,7 @@ pub(crate) async fn start_api(
             .map(|(s, _)| s.clone())
             .ok_or_else(|| error(StatusCode::NOT_FOUND, "Conversation not found"))?;
         let (mut executor, task) = {
-            let s = session.lock().unwrap();
+            let s = session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let task = s
                 .goal
                 .as_ref()
@@ -352,7 +352,12 @@ pub(crate) async fn get_api(State(app): State<App>, Path(id): Path<String>) -> A
 }
 pub(crate) async fn cancel_api(State(app): State<App>, Path(id): Path<String>) -> ApiResult<Value> {
     crate::blocking(move || {
-        let handle = app.harness_jobs.running.lock().unwrap().remove(&id);
+        let handle = app
+            .harness_jobs
+            .running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
         if let Some(handle) = handle {
             handle.abort();
         }
@@ -371,7 +376,14 @@ pub(crate) async fn cancel_api(State(app): State<App>, Path(id): Path<String>) -
 pub(crate) async fn resume_api(State(app): State<App>, Path(id): Path<String>) -> ApiResult<Value> {
     crate::blocking(move || {
         let job = load_job(&app.data, &id).map_err(crate::not_found)?;
-        if app.harness_jobs.running.lock().unwrap().contains_key(&id) || job.status == "completed" {
+        if app
+            .harness_jobs
+            .running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&id)
+            || job.status == "completed"
+        {
             return Err(bad("Job is running or already completed"));
         }
         spawn(app.clone(), id);

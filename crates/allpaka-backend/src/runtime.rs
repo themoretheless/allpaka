@@ -64,6 +64,9 @@ macro_rules! flags {
             pub attn_s8: usize,
             /// `ALLPAKA_MV_TG` ∈ {64,128,256}, default 128.
             pub mv_tg: u64,
+            /// Threadgroup size for dense single-token decode. The same
+            /// `ALLPAKA_MV_TG` override applies to both geometries.
+            pub dense_mv_tg: u64,
             /// `ALLPAKA_Q2_NR0` ∈ {1,2,4}, default 4.
             pub q2_nr0: usize,
             /// `ALLPAKA_Q4_NR0` ∈ {1,2,4}, default 2.
@@ -93,6 +96,7 @@ macro_rules! flags {
                     attn_t4: 8,
                     attn_s8: 32,
                     mv_tg: 128,
+                    dense_mv_tg: 64,
                     q2_nr0: 4,
                     q4_nr0: 2,
                     q5_nr0: 2,
@@ -113,6 +117,10 @@ macro_rules! flags {
 
         impl RuntimePolicy {
             pub fn from_env() -> Self {
+                let mv_tg = std::env::var("ALLPAKA_MV_TG")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|n| matches!(n, 64 | 128 | 256));
                 Self {
                     $($field: ($parse)($def, $env),)*
                     attention_split: std::env::var("ALLPAKA_ATTN_SPLIT")
@@ -126,11 +134,8 @@ macro_rules! flags {
                         .ok()
                         .and_then(|v| v.parse().ok())
                         .unwrap_or(32),
-                    mv_tg: std::env::var("ALLPAKA_MV_TG")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .filter(|n: &u64| matches!(n, 64 | 128 | 256))
-                        .unwrap_or(128),
+                    mv_tg: mv_tg.unwrap_or(128),
+                    dense_mv_tg: mv_tg.unwrap_or(64),
                     q2_nr0: std::env::var("ALLPAKA_Q2_NR0")
                         .ok()
                         .and_then(|v| v.parse().ok())
@@ -292,9 +297,14 @@ pub const ENV_VALUES: &[(&str, &str, &str)] = &[
         "split attention at n rows; unset = no split",
     ),
     (
+        "ALLPAKA_CPU_THREADS",
+        "cpu_threads()",
+        "positive CPU worker limit including the caller, capped at the available parallelism",
+    ),
+    (
         "ALLPAKA_MV_TG",
         "mv_tg",
-        "matvec threadgroup size, one of 64/128/256; default 128",
+        "matvec threadgroup size, one of 64/128/256. Dense single-token decode defaults to 64, other paths to 128",
     ),
     (
         "ALLPAKA_Q8_NR0",
@@ -353,15 +363,40 @@ pub fn env_reference_markdown() -> String {
     for (env, field, meaning) in ENV_VALUES {
         out.push_str(&format!("| `{env}` | `{field}` | {meaning} |\n"));
     }
+    out.push_str(
+        r#"
+## Decode switches read by `allpaka-model`
+
+These are read once when a `Session` takes its `DecodeOptions`, so a change
+applies to sessions created afterwards. `0`/`false` turns a switch off.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ALLPAKA_CPU_ATTN` | off | Decline the whole-token GPU path; the layer path computes attention on the CPU. |
+| `ALLPAKA_NO_TOKENBUF` | off | Decline the whole-token buffer; every layer runs `attn_block` separately. |
+| `ALLPAKA_NO_ARGMAX` | off | Do not fold argmax on the device; logits are read on the host. |
+| `ALLPAKA_GREEDY_CHAIN` | on | `0`/`false` disables the on-device greedy chain. |
+| `ALLPAKA_ROPE_NORM` | off | `1` keeps the GGUF NORM RoPE order (no Q/K permutation); CPU reference. |
+| `ALLPAKA_PHASES` | off | `allpaka verify` prints per-phase model timings. |
+"#,
+    );
     out
 }
 
 static POLICY: OnceLock<RuntimePolicy> = OnceLock::new();
 
+/// Maximum CPU workers, including the calling thread. A smaller explicit
+/// limit lets both engines use the same number of threads in a CPU run.
 #[inline]
 pub fn cpu_threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
-    *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, |t| t.get()))
+    *THREADS.get_or_init(|| {
+        let available = std::thread::available_parallelism().map_or(1, |t| t.get());
+        std::env::var("ALLPAKA_CPU_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<std::num::NonZeroUsize>().ok())
+            .map_or(available, |limit| limit.get().min(available))
+    })
 }
 
 #[inline]
@@ -434,6 +469,7 @@ mod tests {
         assert_eq!(p.attn_t4, 8);
         assert_eq!(p.attn_s8, 32);
         assert_eq!(p.mv_tg, 128);
+        assert_eq!(p.dense_mv_tg, 64);
         assert_eq!(p.q2_nr0, 4);
         assert_eq!(p.q4_nr0, 2);
         assert_eq!(p.q5_nr0, 2);

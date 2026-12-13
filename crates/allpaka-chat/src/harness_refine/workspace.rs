@@ -514,7 +514,10 @@ impl Engine for StudioEngine {
                 }
                 Err(_) => ("timeout".into(), Some("timeout".into())),
             };
-            let state = shared.lock().unwrap().clone();
+            let state = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
             let answer = state
                 .messages
                 .iter()

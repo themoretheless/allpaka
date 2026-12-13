@@ -1,0 +1,9 @@
+#[use('./Palette.ui')]
+component Mark {
+    width: 32;
+    height: 32;
+    Rectangle {
+        background: #00000000;
+        Image { source: 'assets/mark.svg'; color: (state.light ? tokens.light.accent : tokens.dark.accent); width: 32; height: 32; }
+    }
+}

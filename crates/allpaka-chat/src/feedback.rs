@@ -220,7 +220,10 @@ impl Store {
     }
     fn save(&self, id: &str, request: Save) -> Result<Revision> {
         validate(&request.annotation)?;
-        let _write = self.writes.lock().unwrap();
+        let _write = self
+            .writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut revision = self.load(id, None)?;
         if revision.version != request.base_version {
             return Err(Conflict.into());

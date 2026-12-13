@@ -30,48 +30,58 @@ pub(crate) async fn retrieve_rag_context(app: &App, rag_id: &str, query: &str) -
         )
         .await
     {
-        if let Some(hits) = value.as_array() {
-            let lines: Vec<String> = hits
-                .iter()
-                .filter_map(|hit| {
-                    let title = hit["document_title"].as_str().unwrap_or("");
-                    let uri = hit["document_uri"].as_str().unwrap_or("");
-                    let content = hit["content"].as_str().unwrap_or("");
-                    if content.is_empty() {
-                        return None;
-                    }
-                    let snippet: String = content.chars().take(600).collect();
-                    Some(format!("- {title} ({uri})\n  {snippet}"))
-                })
-                .collect();
-            if !lines.is_empty() {
-                return Some(lines.join("\n"));
-            }
+        if let Some(text) = format_search_hits(&value) {
+            return Some(text);
         }
     }
     if let Ok(value) = client
         .call("query_with_index", &json!({"query": query, "top_k": 6}))
         .await
     {
-        if let Some(matches) = value["matches"].as_array() {
-            let lines: Vec<String> = matches
-                .iter()
-                .filter_map(|m| {
-                    let title = m["entry"]["title"].as_str().unwrap_or("");
-                    let slug = m["entry"]["slug"].as_str().unwrap_or("");
-                    let summary = m["entry"]["summary"].as_str().unwrap_or("");
-                    if summary.is_empty() {
-                        return None;
-                    }
-                    Some(format!("- {title} (wiki://{slug}): {summary}"))
-                })
-                .collect();
-            if !lines.is_empty() {
-                return Some(lines.join("\n"));
-            }
+        if let Some(text) = format_index_matches(&value) {
+            return Some(text);
         }
     }
     None
+}
+
+/// `search_wiki` hits as prompt lines: one per hit, empty bodies skipped and
+/// each snippet capped so a long document cannot crowd out the other hits.
+fn format_search_hits(value: &Value) -> Option<String> {
+    let hits = value.as_array()?;
+    let lines: Vec<String> = hits
+        .iter()
+        .filter_map(|hit| {
+            let title = hit["document_title"].as_str().unwrap_or("");
+            let uri = hit["document_uri"].as_str().unwrap_or("");
+            let content = hit["content"].as_str().unwrap_or("");
+            if content.is_empty() {
+                return None;
+            }
+            let snippet: String = content.chars().take(600).collect();
+            Some(format!("- {title} ({uri})\n  {snippet}"))
+        })
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// `query_with_index` matches as prompt lines; entries without a summary are
+/// not evidence and are skipped.
+fn format_index_matches(value: &Value) -> Option<String> {
+    let matches = value["matches"].as_array()?;
+    let lines: Vec<String> = matches
+        .iter()
+        .filter_map(|m| {
+            let title = m["entry"]["title"].as_str().unwrap_or("");
+            let slug = m["entry"]["slug"].as_str().unwrap_or("");
+            let summary = m["entry"]["summary"].as_str().unwrap_or("");
+            if summary.is_empty() {
+                return None;
+            }
+            Some(format!("- {title} (wiki://{slug}): {summary}"))
+        })
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 pub(crate) async fn auto_file_answer(app: &App, rag_id: &str, title: &str, body: &str) {
     let Some(client) = rag_client(app, rag_id) else {
@@ -163,5 +173,43 @@ async fn run_rag_maintenance(app: &App) {
         eprintln!(
             "rag maintenance: dry-run only; set ALLPAKA_RAG_AUTO_MAINTENANCE_APPLY=true to apply"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn search_hits_keep_titles_skip_empty_bodies_and_cap_snippets() {
+        let long = "y".repeat(900);
+        let value = json!([
+            {"document_title": "Cache", "document_uri": "wiki://cache", "content": "KV reuse"},
+            {"document_title": "Empty", "document_uri": "wiki://empty", "content": ""},
+            {"document_title": "Long", "document_uri": "wiki://long", "content": long},
+        ]);
+        let text = format_search_hits(&value).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "- Cache (wiki://cache)");
+        assert_eq!(lines[1], "  KV reuse");
+        assert_eq!(lines[2], "- Long (wiki://long)");
+        assert_eq!(lines[3].trim().len(), 600);
+        assert!(!text.contains("Empty"));
+    }
+
+    #[test]
+    fn index_matches_require_a_summary_and_shape_the_citation() {
+        let value = json!({"matches": [
+            {"entry": {"title": "RoPE", "slug": "rope", "summary": "rotation"}},
+            {"entry": {"title": "Blank", "slug": "blank", "summary": ""}},
+        ]});
+        assert_eq!(
+            format_index_matches(&value).unwrap(),
+            "- RoPE (wiki://rope): rotation"
+        );
+        assert!(format_index_matches(&json!({"matches": []})).is_none());
+        assert!(format_index_matches(&json!({})).is_none());
+        assert!(format_search_hits(&json!([])).is_none());
     }
 }

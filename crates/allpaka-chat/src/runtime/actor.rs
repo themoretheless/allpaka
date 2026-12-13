@@ -45,7 +45,7 @@ pub(crate) fn save(app: &App, s: &Session) -> Result<()> {
     Ok(())
 }
 pub(crate) fn persist(app: &App, s: &SharedSession) {
-    let mut s = s.lock().unwrap();
+    let mut s = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Err(e) = save(app, &s) {
         s.error = Some(format!("History could not be saved: {e}"));
     }
@@ -115,9 +115,13 @@ pub(crate) async fn cancel(
         t.abort();
         let _ = t.await;
     }
-    let id = s.lock().unwrap().id.clone();
+    let id = s
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .id
+        .clone();
     app.interactions.cancel_waiters(&id);
-    let mut s = s.lock().unwrap();
+    let mut s = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     interaction::clear_pending_fields(&mut s);
     s.active_ptc_subcall = None;
     s.background_continuation_epoch = s.background_continuation_epoch.wrapping_add(1);
@@ -128,6 +132,7 @@ pub(crate) async fn cancel(
         if message.swarm.is_empty() {
             continue;
         }
+        message.stop_dialogue("Отменено пользователем");
         for report in &mut message.swarm {
             if report.status.unfinished() {
                 report.status = MemberStatus::Cancelled;
@@ -149,7 +154,7 @@ pub(crate) async fn actor(app: App, s: SharedSession, mut rx: mpsc::Receiver<Act
     loop {
         if !paused && task.is_none() {
             let pending = {
-                let mut s = s.lock().unwrap();
+                let mut s = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if s.folder != HistoryFolder::Active {
                     paused = true;
                     None
@@ -161,7 +166,7 @@ pub(crate) async fn actor(app: App, s: SharedSession, mut rx: mpsc::Receiver<Act
             };
             if let Some(p) = pending {
                 {
-                    let mut s = s.lock().unwrap();
+                    let mut s = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     s.settings = p.settings.clone();
                     s.status = SessionStatus::Running;
                     s.error = None;
@@ -184,7 +189,11 @@ pub(crate) async fn actor(app: App, s: SharedSession, mut rx: mpsc::Receiver<Act
                     }
                 }
                 persist(&app, &s);
-                if s.lock().unwrap().status == SessionStatus::Error {
+                if s.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .status
+                    == SessionStatus::Error
+                {
                     paused = true;
                     continue;
                 }
@@ -201,7 +210,7 @@ pub(crate) async fn actor(app: App, s: SharedSession, mut rx: mpsc::Receiver<Act
                     ActionKind::Compact => {
                         if task.is_some() { rejection=Some("Stop generation before manual compaction".into()); }
                         else {
-                            {let mut state=s.lock().unwrap();if let Some(settings)=a.settings {state.settings=settings;}state.status=SessionStatus::Running;state.error=None;state.notice=Some("Сжатие контекста…".into());}
+                            {let mut state=s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);if let Some(settings)=a.settings {state.settings=settings;}state.status=SessionStatus::Running;state.error=None;state.notice=Some("Сжатие контекста…".into());}
                             paused=true;
                             let app=app.clone();let s=s.clone();
                             task=Some(tokio::spawn(async move {compact::run(&app,&s,true,None).await?;Ok(TurnOutcome::Compacted)}));
@@ -210,13 +219,13 @@ pub(crate) async fn actor(app: App, s: SharedSession, mut rx: mpsc::Receiver<Act
                     ActionKind::RetryMember => {
                         if task.is_some() { rejection=Some("Дождитесь окончания хода или нажмите «Стоп»".into()); }
                         else {
-                            let mut state=s.lock().unwrap();
+                            let mut state=s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                             if state.settings.mode!=Mode::Swarm { rejection=Some("Повтор участника доступен, пока режим разговора — Swarm".into()); }
                             else { state.status=SessionStatus::Running;state.error=None;retry_member=Some(a.text.trim().to_string()); }
                         }
                     },
                     ActionKind::BackgroundDone => {
-                        let mut state=s.lock().unwrap();
+                        let mut state=s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         if a.wake_epoch==Some(state.background_continuation_epoch) && !paused && state.folder==HistoryFolder::Active && matches!(state.settings.mode,Mode::Auto|Mode::Goal) && state.queue.len()<32 {
                             let settings=state.settings.clone();state.queue.push(Pending{citations:vec![],context_budget:None,continuation:true,images:vec![],text:a.text,settings});
                         }
@@ -224,7 +233,7 @@ pub(crate) async fn actor(app: App, s: SharedSession, mut rx: mpsc::Receiver<Act
                     ActionKind::Stop => { cancel(&app,&mut task,&s).await;paused=true; },
                     ActionKind::Resume => {
                         paused=false;
-                        let mut s=s.lock().unwrap();
+                        let mut s=s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         if task.is_none() {
                             let truncated=s.messages.last().is_some_and(|m|m.truncated);
                             if truncated || s.queue.is_empty() {
@@ -234,11 +243,11 @@ pub(crate) async fn actor(app: App, s: SharedSession, mut rx: mpsc::Receiver<Act
                             }
                         }
                     },
-                    ActionKind::ClearQueue => { let mut s=s.lock().unwrap();s.queue.clear();s.steering.clear(); },
-                    ActionKind::Steer if task.is_some() => { let mut s=s.lock().unwrap();if s.steering.len()<32 {s.steering.push(a.text);}else{rejection=Some("Steering queue is full".to_string());s.error=rejection.clone();} },
+                    ActionKind::ClearQueue => { let mut s=s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);s.queue.clear();s.steering.clear(); },
+                    ActionKind::Steer if task.is_some() => { let mut s=s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);if s.steering.len()<32 {s.steering.push(a.text);}else{rejection=Some("Steering queue is full".to_string());s.error=rejection.clone();} },
                     ActionKind::Send | ActionKind::SendNow | ActionKind::Steer => {
                         if a.kind==ActionKind::SendNow {cancel(&app,&mut task,&s).await;}
-                        let mut s=s.lock().unwrap();
+                        let mut s=s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         let settings=a.settings.unwrap_or_else(||s.settings.clone());
                         let p=Pending{citations:a.citations,context_budget:a.context_budget,continuation:a.kind==ActionKind::Steer,images:a.images,text:a.text,settings};
                         if s.queue.len()>=32 && a.kind!=ActionKind::SendNow {rejection=Some("Message queue is full".to_string());s.error=rejection.clone();} else {
@@ -255,7 +264,7 @@ pub(crate) async fn actor(app: App, s: SharedSession, mut rx: mpsc::Receiver<Act
             },
             result=async { task.as_mut().unwrap().await },if task.is_some()=>{
                 task=None;
-                { let mut s=s.lock().unwrap(); match result {
+                { let mut s=s.lock().unwrap_or_else(std::sync::PoisonError::into_inner); match result {
                     Ok(Ok(TurnOutcome::Compacted))=>{s.status=if s.queue.is_empty(){SessionStatus::Idle}else{SessionStatus::Paused};paused=true;},
                     Ok(Ok(TurnOutcome::TokenLimit))=>{
                         s.status=SessionStatus::Paused;paused=true;s.unread=true;

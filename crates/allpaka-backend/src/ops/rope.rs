@@ -1,5 +1,17 @@
 //! Rotary Position Embedding (RoPE) kernels (NORM and NEOX variants).
 
+#[inline]
+fn rotate_pair(a: f32, b: f32, sin: f32, cos: f32) -> (f32, f32) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        (a.mul_add(cos, -(b * sin)), a.mul_add(sin, b * cos))
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        (a * cos - b * sin, a * sin + b * cos)
+    }
+}
+
 /// The position-independent half of RoPE: `inv_freq[i] = base^(-2i/d)`.
 ///
 /// Only `head_dim / 2` values exist per model, yet the naive path recomputes
@@ -28,8 +40,7 @@ pub fn rope_norm_cached(x: &mut [f32], table: &[(f32, f32)]) {
     for (i, &(sin, cos)) in table.iter().enumerate() {
         let a = x[2 * i];
         let b = x[2 * i + 1];
-        x[2 * i] = a * cos - b * sin;
-        x[2 * i + 1] = a * sin + b * cos;
+        (x[2 * i], x[2 * i + 1]) = rotate_pair(a, b, sin, cos);
     }
 }
 
@@ -40,8 +51,7 @@ pub fn rope_neox_cached(x: &mut [f32], table: &[(f32, f32)]) {
     for (i, &(sin, cos)) in table.iter().enumerate() {
         let a = x[i];
         let b = x[i + half];
-        x[i] = a * cos - b * sin;
-        x[i + half] = a * sin + b * cos;
+        (x[i], x[i + half]) = rotate_pair(a, b, sin, cos);
     }
 }
 
@@ -58,8 +68,7 @@ pub fn rope_norm_cached_from_array(x: &mut [f32], table: &[[f32; 2]]) {
     for (i, &[sin, cos]) in table.iter().enumerate() {
         let a = x[2 * i];
         let b = x[2 * i + 1];
-        x[2 * i] = a * cos - b * sin;
-        x[2 * i + 1] = a * sin + b * cos;
+        (x[2 * i], x[2 * i + 1]) = rotate_pair(a, b, sin, cos);
     }
 }
 
@@ -75,8 +84,7 @@ pub fn rope_neox_cached_from_array(x: &mut [f32], table: &[[f32; 2]]) {
     for (i, &[sin, cos]) in table.iter().enumerate() {
         let a = x[i];
         let b = x[i + half];
-        x[i] = a * cos - b * sin;
-        x[i + half] = a * sin + b * cos;
+        (x[i], x[i + half]) = rotate_pair(a, b, sin, cos);
     }
 }
 
@@ -95,8 +103,7 @@ pub fn rope_norm(x: &mut [f32], pos: u32, freq_base: f32) {
         let (sin, cos) = theta.sin_cos();
         let a = x[2 * i];
         let b = x[2 * i + 1];
-        x[2 * i] = a * cos - b * sin;
-        x[2 * i + 1] = a * sin + b * cos;
+        (x[2 * i], x[2 * i + 1]) = rotate_pair(a, b, sin, cos);
     }
 }
 
@@ -111,7 +118,6 @@ pub fn rope_neox(x: &mut [f32], pos: u32, freq_base: f32) {
         let (sin, cos) = theta.sin_cos();
         let a = x[i];
         let b = x[i + half];
-        x[i] = a * cos - b * sin;
-        x[i + half] = a * sin + b * cos;
+        (x[i], x[i + half]) = rotate_pair(a, b, sin, cos);
     }
 }

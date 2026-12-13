@@ -224,7 +224,10 @@ impl Store {
         Ok(Self {
             root: Arc::new(root),
             writes: Default::default(),
-            verified: Default::default(),
+            // The listing reads every entry in this store on each request, so the
+            // shared verified cache needs room for the catalog to be worth anything.
+            // Byte comparison is kept: this is an integrity cache, not a metadata one.
+            verified: Arc::new(crate::storage::VerifiedStore::with_capacity(128)),
         })
     }
     fn directory(&self, id: &str) -> Result<PathBuf> {
@@ -372,7 +375,10 @@ impl Store {
         }
     }
     fn change_lifecycle(&self, id: &str, input: LifecycleInput) -> Result<Value> {
-        let _writer = self.writes.lock().unwrap();
+        let _writer = self
+            .writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let snapshot = self.load(id, None)?;
         if snapshot.project_id != input.project_id {
             bail!("Dataset belongs to another project");
@@ -423,7 +429,10 @@ impl Store {
         })
     }
     fn save(&self, input: SaveDataset) -> Result<Snapshot> {
-        let _writer = self.writes.lock().unwrap();
+        let _writer = self
+            .writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let id = input.id.unwrap_or_else(new_id);
         let latest = self.latest(&id)?;
         if self.lifecycle(&id)?.archived {
@@ -579,7 +588,13 @@ pub(crate) struct ListQuery {
     project_id: String,
 }
 pub(crate) fn project_exists(app: &crate::App, id: &str) -> Result<()> {
-    if !app.projects.lock().unwrap().iter().any(|p| p.id == id) {
+    if !app
+        .projects
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|p| p.id == id)
+    {
         bail!("Project not found");
     }
     Ok(())

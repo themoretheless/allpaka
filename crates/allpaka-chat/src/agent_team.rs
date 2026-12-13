@@ -248,7 +248,7 @@ pub(crate) fn execute_tool(
                 created_at_ms: now,
                 updated_at_ms: now,
             };
-            let mut state = s.lock().unwrap();
+            let mut state = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut candidate = state.team_tasks.clone();
             candidate.push(task.clone());
             validate_dag(&candidate)?;
@@ -263,7 +263,7 @@ pub(crate) fn execute_tool(
                 .map(|v| serde_json::from_value::<TeamTaskStatus>(json!(v)))
                 .transpose()?;
             let assignee_filter = args.get("assignee").and_then(Value::as_str);
-            let state = s.lock().unwrap();
+            let state = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let filtered: Vec<&TeamTask> = state
                 .team_tasks
                 .iter()
@@ -277,7 +277,7 @@ pub(crate) fn execute_tool(
         }
         "team_task_get" => {
             let task_id = args["task_id"].as_str().context("task_id is required")?;
-            let state = s.lock().unwrap();
+            let state = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let task = state
                 .team_tasks
                 .iter()
@@ -287,7 +287,7 @@ pub(crate) fn execute_tool(
         }
         "team_task_update" => {
             let task_id = args["task_id"].as_str().context("task_id is required")?;
-            let mut state = s.lock().unwrap();
+            let mut state = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut candidate = state.team_tasks.clone();
             let pos = candidate
                 .iter()
@@ -341,7 +341,9 @@ pub(crate) async fn get_api(
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Value> {
     let shared = get_session(&app, &id)?;
-    let state = shared.lock().unwrap();
+    let state = shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     Ok(Json(json!({
         "session_id": id,
         "team_mode": state.settings.team_mode,
@@ -377,7 +379,9 @@ pub(crate) async fn post_api(
             let task_id = body["task_id"]
                 .as_str()
                 .ok_or_else(|| bad_request("task_id is required"))?;
-            let mut state = shared.lock().unwrap();
+            let mut state = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut candidate = state.team_tasks.clone();
             let before_len = candidate.len();
             candidate.retain(|t| t.id != task_id);

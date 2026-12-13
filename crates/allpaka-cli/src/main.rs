@@ -11,9 +11,11 @@ mod benchmark_report;
 mod client;
 mod config;
 mod explain;
+mod model_manager;
 mod model_registry;
 mod scheduler;
 mod serving_runtime;
+mod studio_window;
 use allpaka_gguf as gguf;
 mod airbug_llama;
 mod pipeline;
@@ -119,10 +121,46 @@ enum Command {
         #[arg(long, default_value_t = 16)]
         generate: usize,
     },
+    /// Open the native Forma Studio GGUF download manager.
+    Models(allpaka_model_hub::Options),
     /// Open the multi-provider chat workspace without loading a local model.
     Studio {
-        #[arg(long, default_value = "127.0.0.1:8100")]
+        /// Launch the Allpaka Studio desktop window on this computer.
+        #[arg(long, conflicts_with_all = ["worker_only", "join", "headless", "prompt", "dump_config", "acp", "profile"])]
+        open: bool,
+        /// Start with the local agents and coordinator invitations visible.
+        #[arg(long, requires = "open", conflicts_with_all = ["team", "coordinator"])]
+        client: bool,
+        /// Show the team builder.
+        #[arg(long, requires = "open")]
+        coordinator: bool,
+        /// Select a saved team in the builder.
+        #[arg(long, requires = "open", value_name = "TEAM_ID")]
+        team: Option<String>,
+        /// Local model API port for the desktop client.
+        #[arg(long, requires = "open", value_parser = clap::value_parser!(u16).range(1..))]
+        model_port: Option<u16>,
+        #[arg(
+            long,
+            default_value = "127.0.0.1:8100",
+            default_value_if("lan", "true", "0.0.0.0:8100")
+        )]
         bind: std::net::SocketAddr,
+        /// Serve only authenticated Swarm tasks (requires ALLPAKA_CLUSTER_KEY).
+        #[arg(long, conflicts_with_all = ["headless", "prompt", "dump_config", "acp"])]
+        worker_only: bool,
+        /// Discoverable LAN worker with automatic TLS. Uses UDP 45871 and the worker TCP port.
+        #[arg(long, requires = "worker_only", conflicts_with_all = ["worker_cert", "worker_key"])]
+        lan: bool,
+        /// Connect only the local model API to a coordinator invitation. No inbound listener or files.
+        #[arg(long, value_name = "INVITATION", conflicts_with_all = ["worker_only", "lan", "prompt", "headless", "dump_config", "acp", "worker_cert", "worker_key"])]
+        join: Option<String>,
+        /// TLS certificate chain in PEM for a manually configured HTTPS worker.
+        #[arg(long, requires_all = ["worker_only", "worker_key"])]
+        worker_cert: Option<PathBuf>,
+        /// TLS private key file in PEM. Keep it on the worker.
+        #[arg(long, requires_all = ["worker_only", "worker_cert"])]
+        worker_key: Option<PathBuf>,
         #[arg(long, default_value = ".")]
         workspace: PathBuf,
         /// Conversation storage directory (defaults to OS user data directory).
@@ -412,7 +450,7 @@ struct AirbugArgs {
     /// Sleep between engines within a pair, milliseconds.
     #[arg(long, default_value_t = 1500)]
     cooldown_ms: u64,
-    /// Relative regression threshold percent for airbug compare.
+    /// Statistical margin for airbug decisions, independent of the throughput targets.
     #[arg(long, default_value_t = 5.0)]
     threshold: f64,
     /// allpaka binary (default: this executable / ALLPAKA_BIN).
@@ -421,7 +459,7 @@ struct AirbugArgs {
     /// llama-bench binary (default: llama-bench / LLAMA_BENCH).
     #[arg(long)]
     llama_bench: Option<PathBuf>,
-    /// Fail with exit 1 if airbug reports a regression vs llama.
+    /// Require at least 1.01x llama median tok/s for prefill and 1.15x for decode.
     #[arg(long)]
     check: bool,
     /// Output directory for run.json / comparison.json / raw logs.
@@ -477,8 +515,38 @@ fn main() -> Result<()> {
 /// One function per subcommand; the arms only unpack clap's fields.
 fn dispatch(command: Command) -> Result<()> {
     match command {
+        Command::Models(options) => model_manager::run(options),
         Command::Studio {
+            open: true,
             bind,
+            workspace,
+            data_dir,
+            client,
+            coordinator,
+            team,
+            model_port,
+            ..
+        } => studio_window::run(studio_window::Window {
+            bind,
+            workspace,
+            data_dir,
+            client,
+            coordinator,
+            team,
+            model_port,
+        }),
+        Command::Studio {
+            open: false,
+            client: _,
+            coordinator: _,
+            team: _,
+            model_port: _,
+            bind,
+            worker_only,
+            lan,
+            join,
+            worker_cert,
+            worker_key,
             workspace,
             data_dir,
             profile,
@@ -488,6 +556,11 @@ fn dispatch(command: Command) -> Result<()> {
             acp,
         } => allpaka_chat::run_with_options(allpaka_chat::StudioOptions {
             bind,
+            worker_only,
+            lan,
+            join,
+            worker_cert,
+            worker_key,
             workspace,
             data_dir,
             profile,
@@ -962,6 +1035,58 @@ fn run_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn models_cli_accepts_an_explicit_directory_and_headless_check() {
+        let cli =
+            Cli::try_parse_from(["allpaka", "models", "--directory", "model files", "--check"])
+                .unwrap();
+        assert!(
+            matches!(cli.command, Command::Models(o) if o.check && o.directory.as_deref()==Some(std::path::Path::new("model files")))
+        );
+        let cli = Cli::try_parse_from(["allpaka", "models"]).unwrap();
+        assert!(matches!(cli.command, Command::Models(o) if !o.check && o.directory.is_none()));
+        for flag in ["--mcp", "--code-mode"] {
+            Cli::try_parse_from(["allpaka", "models", flag]).unwrap();
+            assert!(Cli::try_parse_from(["allpaka", "models", flag, "--check"]).is_err());
+        }
+        assert!(Cli::try_parse_from(["allpaka", "models", "--server", "192.0.2.10:80"]).is_err());
+        Cli::try_parse_from([
+            "allpaka",
+            "models",
+            "--call",
+            "models_list",
+            "--json",
+            "{}",
+            "--repository",
+            "my=https://example.org/index.json",
+        ])
+        .unwrap();
+    }
+
+    #[test]
+    fn studio_desktop_and_headless_are_separate_modes() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(
+                ["allpaka", "studio"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        assert!(parse(&["--open", "--client", "--model-port", "18099"]).is_ok());
+        assert!(parse(&["--open", "--team", "saved"]).is_ok());
+        assert!(parse(&["--open", "--coordinator"]).is_ok());
+        for invalid in [
+            &["--client"][..],
+            &["--open", "--client", "--coordinator"],
+            &["--open", "--worker-only"],
+            &["--open", "--headless"],
+            &["--open", "--join", "x"],
+            &["--open", "--model-port", "0"],
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid:?}");
+        }
+    }
 
     #[test]
     fn studio_cli_parses_headless_acp_profile_and_prompt_flags() {

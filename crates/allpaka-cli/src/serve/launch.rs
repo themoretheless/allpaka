@@ -15,17 +15,18 @@ pub fn remember_bind(bind: &str) {
 }
 
 pub fn list_models() -> Vec<Value> {
-    let mut found = Vec::new();
-    for root in catalog_roots() {
-        walk(&root, &mut found, 0);
-    }
-    found.sort_by(|a, b| {
-        a["path"]
-            .as_str()
-            .unwrap_or("")
-            .cmp(b["path"].as_str().unwrap_or(""))
-    });
-    found.dedup_by(|a, b| a["path"] == b["path"]);
+    let inventory = allpaka_model_hub::discovery::scan(&catalog_roots(), None);
+    let mut found: Vec<_> = inventory
+        .models
+        .into_values()
+        .filter(|file| file.path.extension().is_some_and(|ext| ext == "gguf"))
+        .map(|file| {
+            json!({
+                "name":file.name, "path":file.path.display().to_string(),
+                "bytes":file.bytes, "parts":file.parts,
+            })
+        })
+        .collect();
     found.sort_by(|a, b| {
         a["name"]
             .as_str()
@@ -169,6 +170,9 @@ fn check_model_path(path: &str) -> Result<PathBuf> {
 
 fn catalog_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
+    if let Some(root) = allpaka_model_hub::default_directory() {
+        roots.push(root);
+    }
     if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
         roots.push(
             PathBuf::from(home)
@@ -179,40 +183,6 @@ fn catalog_roots() -> Vec<PathBuf> {
     }
     roots.push(PathBuf::from("models"));
     roots
-}
-
-fn walk(dir: &Path, out: &mut Vec<Value>, depth: usize) {
-    if depth > 6 {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name == "blobs" || name.starts_with('.') {
-            continue;
-        }
-        if path.is_dir() {
-            walk(&path, out, depth + 1);
-            continue;
-        }
-        if !name.ends_with(".gguf") {
-            continue;
-        }
-        let bytes = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
-        let stem = path
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_else(|| name.into_owned());
-        out.push(json!({
-            "name": stem,
-            "path": path.display().to_string(),
-            "bytes": bytes,
-        }));
-    }
 }
 
 fn spawn_detached(script_path: &Path) -> Result<()> {

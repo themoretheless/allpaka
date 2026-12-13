@@ -20,6 +20,55 @@ fn argmax_token(logits: &[f32]) -> u32 {
         .unwrap_or(0)
 }
 
+/// Plain arrays keep the original raw greedy replay. A fixed-length
+/// comparison may also suppress the reference engine's end tokens.
+#[derive(serde::Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Replay {
+    Prompt(Vec<u32>),
+    Masked {
+        tokens: Vec<u32>,
+        excluded_tokens: Vec<u32>,
+    },
+}
+
+fn read_replay(data: &[u8], vocab: u32) -> Result<(Vec<u32>, Vec<u32>)> {
+    let (prompt, mut excluded) = match serde_json::from_slice::<Replay>(data)? {
+        Replay::Prompt(tokens) => (tokens, Vec::new()),
+        Replay::Masked {
+            tokens,
+            excluded_tokens,
+        } => (tokens, excluded_tokens),
+    };
+    anyhow::ensure!(
+        (1..=32768).contains(&prompt.len()) && prompt.iter().all(|&id| id < vocab),
+        "expected 1..=32768 prompt token IDs below vocabulary size {vocab}"
+    );
+    excluded.sort_unstable();
+    excluded.dedup();
+    anyhow::ensure!(
+        excluded.len() < vocab as usize && excluded.iter().all(|&id| id < vocab),
+        "excluded IDs must be in range and leave a valid token"
+    );
+    Ok((prompt, excluded))
+}
+
+/// Reuse the same KV allocation for graph capture, but start the measured
+/// pass at exactly the same state. Truncation alone cannot undo a GDN step.
+fn warm_up(
+    session: &mut allpaka_model::Session,
+    pass: impl FnOnce(&mut allpaka_model::Session) -> Result<()>,
+) -> Result<()> {
+    let pos = session.pos();
+    let recurrent = session.ssm.as_ref().map(|ssm| ssm.snapshot());
+    let result = pass(session);
+    session.truncate(pos);
+    if let (Some(ssm), Some(snapshot)) = (&mut session.ssm, recurrent) {
+        ssm.restore(&snapshot);
+    }
+    result
+}
+
 const SPEC_PROMPT_TEXT: &str =
     "The history of computing began long before electronics. Mechanical \
      calculators appeared in the seventeenth century, and by the nineteenth \
@@ -79,24 +128,17 @@ pub fn measure_engine(
         (1..=32768).contains(&decode_tokens),
         "TG must be in 1..=32768"
     );
-    // ALLPAKA_BENCH_TOKENS names a JSON array of token ids: the exact stream
-    // to prefill, so another engine can be fed the same one. Decode then
-    // continues greedily from the end of that prompt instead of from an
-    // empty cache, as a server would. Its length replaces ALLPAKA_BENCH_PP.
-    let replay: Option<Vec<u32>> = match std::env::var("ALLPAKA_BENCH_TOKENS") {
-        Ok(path) => {
-            let ids: Vec<u32> = serde_json::from_slice(
-                &std::fs::read(&path).with_context(|| format!("reading {path}"))?,
-            )
-            .with_context(|| format!("{path} must be a JSON array of token ids"))?;
-            anyhow::ensure!(
-                !ids.is_empty() && ids.len() <= 32768 && ids.iter().all(|&t| t < c.vocab),
-                "{path}: 1..=32768 token ids below the vocabulary size {}",
-                c.vocab
-            );
-            Some(ids)
+    // Replay the exact prompt IDs and continue from its last position.
+    let (replay, excluded) = match std::env::var_os("ALLPAKA_BENCH_TOKENS") {
+        Some(path) => {
+            let path = std::path::Path::new(&path);
+            let data =
+                std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+            let (ids, excluded) = read_replay(&data, c.vocab)
+                .with_context(|| format!("invalid replay in {}", path.display()))?;
+            (Some(ids), excluded)
         }
-        Err(_) => None,
+        None => (None, Vec::new()),
     };
     let measured_pp = replay.as_ref().map_or(measured_pp, |ids| ids.len() as u32);
     let pp = measured_pp + 32;
@@ -112,24 +154,19 @@ pub fn measure_engine(
     let warm = model.forward_batch(&prompt[..32], &mut session)?;
     drop(warm);
     session = model.new_session(prompt.len() + decode_tokens + 1);
-    let warm = model.forward_batch(&prompt[32..], &mut session)?;
-    drop(warm);
-    // Same KV allocation: second pass captures the prefill graph, timed pass replays it.
-    session.truncate(0);
-    let warm = model.forward_batch(&prompt[32..], &mut session)?;
-    drop(warm);
-    session.truncate(0);
+    // The second pass captures the graph for replay in the timed pass.
+    for _ in 0..2 {
+        warm_up(&mut session, |s| {
+            model.forward_prompt(&prompt[32..], s).map(drop)
+        })?;
+    }
 
     let gpu_pre = allpaka_backend::gpu::stats();
     let clock_pre = allpaka_backend::gpu::gpu_time_stats();
     allpaka_model::profile::reset();
     let t0 = std::time::Instant::now();
-    let logits = crate::airbug::span("prefill", || -> Result<Vec<f32>> {
-        let mut logits = Vec::new();
-        for chunk in prompt[32..].chunks(allpaka_model::Model::prefill_chunk()) {
-            logits = model.forward_batch(chunk, &mut session)?;
-        }
-        Ok(logits)
+    let mut logits = crate::airbug::span("prefill", || {
+        model.forward_prompt(&prompt[32..], &mut session)
     })?;
     let prefill_secs = t0.elapsed().as_secs_f64();
     let gpu_prefill = allpaka_backend::gpu::stats();
@@ -170,6 +207,11 @@ pub fn measure_engine(
 
     // Decode from near-empty KV, matching llama-bench tg (n_prompt=0, n_depth=0);
     // under replay, from the end of the replayed prompt.
+    // Keep the diagnostic checksum over raw logits. Apply the same
+    // sampling policy to the first prediction and all following steps.
+    for &id in &excluded {
+        logits[id as usize] = f32::NEG_INFINITY;
+    }
     let replay_start = argmax_token(&logits);
     let prompt_len = prompt.len() - 32;
     if let Ok(ms) = std::env::var("ALLPAKA_BENCH_BETWEEN_MS") {
@@ -181,17 +223,20 @@ pub fn measure_engine(
     let next = if replay.is_some() {
         // The session still holds the prompt. Warm the decode path on it,
         // then roll back to the prompt's end for the measured pass.
-        let warm = model.forward_greedy_n(replay_start, &mut session, decode_tokens)?;
-        drop(warm);
-        session.truncate(prompt_len);
+        warm_up(&mut session, |s| {
+            model
+                .forward_greedy_n_excluding(replay_start, s, decode_tokens, &excluded)
+                .map(drop)
+        })?;
         replay_start
     } else {
         session = model.new_session(decode_tokens + 4);
-        let warm_seed_logits = model.forward_batch(&[1u32], &mut session)?;
-        let warm_next = argmax_token(&warm_seed_logits);
-        let warm = model.forward_greedy_n(warm_next, &mut session, decode_tokens)?;
-        drop(warm);
-        session.truncate(0);
+        warm_up(&mut session, |s| {
+            let seed = model.forward_batch(&[1u32], s)?;
+            model
+                .forward_greedy_n(argmax_token(&seed), s, decode_tokens)
+                .map(drop)
+        })?;
         let seed = [1u32];
         argmax_token(&model.forward_batch(&seed, &mut session)?)
     };
@@ -203,7 +248,7 @@ pub fn measure_engine(
     let mut decode_inputs = Vec::with_capacity(decode_tokens);
     let t1 = std::time::Instant::now();
     let outs = crate::airbug::span("decode", || {
-        model.forward_greedy_n(next, &mut session, decode_tokens)
+        model.forward_greedy_n_excluding(next, &mut session, decode_tokens, &excluded)
     })?;
     anyhow::ensure!(
         outs.len() == decode_tokens,
@@ -274,6 +319,7 @@ pub fn measure_engine(
     decode_measurement.phases = decode_phases;
     decode_measurement.context_tokens = Some(if replay.is_some() { prompt_len } else { 1 });
     decode_measurement.input_tokens = decode_inputs;
+    decode_measurement.excluded_tokens = excluded;
     decode_measurement.fast_path = FastPathStats {
         attempts: gpu_attempts,
         successes: gpu_successes,
@@ -309,13 +355,7 @@ fn bench_draft_speculation(
     let tok = allpaka_model::Tokenizer::from_gguf(file)?;
     let spec_prompt = tok.encode(SPEC_PROMPT_TEXT)?;
     let mut ts = model.new_session(spec_prompt.len() + 64 + k + 1);
-    let plain_logits = {
-        let mut logits = Vec::new();
-        for chunk in spec_prompt.chunks(allpaka_model::Model::prefill_chunk()) {
-            logits = model.forward_batch(chunk, &mut ts)?;
-        }
-        logits
-    };
+    let plain_logits = model.forward_prompt(&spec_prompt, &mut ts)?;
     let prefill_end = ts.pos();
     let mut plain = Vec::new();
     let mut logits = plain_logits.clone();
@@ -468,4 +508,56 @@ fn bench_mtp_speculation(
         anyhow::bail!("mtp stream DIVERGED from plain greedy at {at:?}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_validates_prompt_and_exclusions_independently() {
+        assert_eq!(read_replay(b"[3,2,1]", 4).unwrap(), (vec![3, 2, 1], vec![]));
+        let data = br#"{"tokens":[1,2,1],"excluded_tokens":[3,1,3]}"#;
+        assert_eq!(read_replay(data, 4).unwrap(), (vec![1, 2, 1], vec![1, 3]));
+        for invalid in [
+            "[]",
+            "[4]",
+            "[-1]",
+            r#"{"tokens":[1],"excluded_tokens":[4]}"#,
+            r#"{"tokens":[1],"excluded_tokens":[0,2,1,3]}"#,
+            r#"{"tokens":[1],"excluded_token":[0]}"#,
+            r#"{"tokens":[1],"excluded_tokens":[0],"other":true}"#,
+        ] {
+            assert!(read_replay(invalid.as_bytes(), 4).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires ALLPAKA_TEST_HYBRID_MODEL with GDN layers and a GPU"]
+    fn hybrid_warmup_preserves_prompt_and_greedy_stream() -> Result<()> {
+        let path = std::env::var("ALLPAKA_TEST_HYBRID_MODEL")?;
+        let file = allpaka_gguf::GgufFile::open(std::path::Path::new(&path))?;
+        let model = allpaka_model::Model::load(&file)?;
+        assert!(allpaka_backend::gpu::is_attached());
+        let prompt = (1..=32).collect::<Vec<u32>>();
+        let mut clean = model.new_session(48);
+        let expected = model.forward_prompt(&prompt, &mut clean)?;
+        let seed = argmax_token(&expected);
+        let tokens = model.forward_greedy_n(seed, &mut clean, 8)?;
+
+        let mut session = model.new_session(48);
+        assert!(session.ssm.is_some());
+        warm_up(&mut session, |s| model.forward_prompt(&prompt, s).map(drop))?;
+        assert_eq!(session.pos(), 0);
+        let logits = model.forward_prompt(&prompt, &mut session)?;
+        assert_eq!(argmax_token(&logits), seed);
+        let state = session.ssm.as_ref().unwrap().snapshot();
+        warm_up(&mut session, |s| {
+            model.forward_greedy_n(seed, s, 8).map(drop)
+        })?;
+        assert_eq!(session.pos(), prompt.len());
+        assert!(session.ssm.as_ref().unwrap().snapshot() == state);
+        assert_eq!(model.forward_greedy_n(seed, &mut session, 8)?, tokens);
+        Ok(())
+    }
 }

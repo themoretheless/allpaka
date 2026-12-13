@@ -101,10 +101,15 @@ impl Manager {
         let terminal = if directory.join("terminal.json").exists() {
             read(&directory.join("terminal.json"))?
         } else {
-            json!({"status":if self.active.lock().unwrap().contains_key(id){"running"}else{"interrupted"},"mean_score":null})
+            json!({"status":if self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(id){"running"}else{"interrupted"},"mean_score":null})
         };
         let mut terminal = terminal;
-        if self.active.lock().unwrap().contains_key(id) {
+        if self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(id)
+        {
             terminal["status"] = json!("running");
             terminal["mean_score"] = Value::Null;
         }
@@ -282,7 +287,7 @@ pub(crate) async fn start(
                 },
                 &Value::Null,
             );
-            if let Some(token) = app.judge_runs.active.lock().unwrap().remove(&prepared.0) {
+            if let Some(token) = app.judge_runs.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&prepared.0) {
                 token.close();
             }
         });
@@ -384,7 +389,13 @@ pub(crate) async fn cancel(
 ) -> crate::ApiResult<Value> {
     crate::blocking(move || {
         app.judge_runs.load(&id).map_err(crate::bad_request)?;
-        if let Some(token) = app.judge_runs.active.lock().unwrap().get(&id) {
+        if let Some(token) = app
+            .judge_runs
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&id)
+        {
             token.cancel();
         }
         Ok(Json(json!({"id":id,"cancel_requested":true})))
@@ -465,4 +476,80 @@ pub(crate) async fn compare(
         result.map(Json).map_err(crate::bad_request)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "allpaka-judge-{tag}-{}-{}",
+            std::process::id(),
+            crate::evaluation::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::canonicalize(dir).unwrap()
+    }
+
+    #[test]
+    fn run_ids_cannot_leave_the_receipt_root() {
+        let data = temp_dir("ids");
+        let manager = Manager::new(&data).unwrap();
+        for id in ["", "..", "a/b", "a.b", "a b", &"x".repeat(81)] {
+            assert!(manager.directory(id).is_err(), "accepted {id:?}");
+        }
+        assert!(manager.directory("run-1").is_ok());
+        assert!(data.join("evaluation/judge_runs").is_dir());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn recovery_finalizes_a_run_that_never_wrote_a_terminal_receipt() {
+        let data = temp_dir("recover");
+        let manager = Manager::new(&data).unwrap();
+        let run = data.join("evaluation/judge_runs/run-a");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(
+            run.join("initial.json"),
+            json!({"sample_count": 2, "project_id": "p"}).to_string(),
+        )
+        .unwrap();
+
+        manager.recover().unwrap();
+        let terminal: Value =
+            serde_json::from_slice(&std::fs::read(run.join("terminal.json")).unwrap()).unwrap();
+        assert_eq!(terminal["status"], "interrupted");
+        assert_eq!(terminal["reason"], "server_restarted");
+        let loaded = manager.load("run-a").unwrap();
+        assert_eq!(loaded["status"], "interrupted");
+        assert_eq!(loaded["items"], json!([]));
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn load_reads_only_the_items_the_initial_receipt_declares() {
+        let data = temp_dir("items");
+        let manager = Manager::new(&data).unwrap();
+        let run = data.join("evaluation/judge_runs/run-b");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(
+            run.join("initial.json"),
+            json!({"sample_count": 2}).to_string(),
+        )
+        .unwrap();
+        for index in 0..3 {
+            std::fs::write(
+                run.join(format!("item-{index:04}.json")),
+                json!({"index": index}).to_string(),
+            )
+            .unwrap();
+        }
+
+        let loaded = manager.load("run-b").unwrap();
+        assert_eq!(loaded["items"].as_array().unwrap().len(), 2);
+        assert_eq!(loaded["items"][1]["index"], 1);
+        assert_eq!(loaded["status"], "interrupted");
+        std::fs::remove_dir_all(data).unwrap();
+    }
 }

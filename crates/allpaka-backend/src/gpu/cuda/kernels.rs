@@ -3,28 +3,13 @@
 //! Intentionally free of host C library / CUDA toolkit headers so NVRTC can
 //! compile without MSVC `stdint.h` on the include path.
 
-pub const KERNELS: &str = r#"
-// Minimal device-side typedefs (no stdint.h / cuda_fp16.h / math.h).
-typedef unsigned char uint8_t;
-typedef unsigned short uint16_t;
-typedef unsigned int uint32_t;
-typedef unsigned long long uint64_t;
-typedef signed char int8_t;
-typedef int int32_t;
-typedef signed short int16_t;
-
+pub const KERNELS: &str = concat!(
+    include_str!("quant.cuh"),
+    r#"
 // ---- helpers ----------------------------------------------------------------
 
 __device__ __forceinline__ float silu_f(float x) {
     return x / (1.0f + expf(-x));
-}
-
-// IEEE754 binary16 <-> binary32 via hardware CVT (software poly was a
-// major tax on every dequant / attend load).
-__device__ __forceinline__ float half_bits_to_f32(uint16_t h) {
-    float f;
-    asm volatile("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
-    return f;
 }
 
 __device__ __forceinline__ uint16_t f32_to_half_bits(float f) {
@@ -63,19 +48,6 @@ __device__ __forceinline__ void store_q8_scale(block_q8_1* b, unsigned lane, flo
     if (lane == 0) {
         b->d = d;
     }
-}
-
-__device__ __forceinline__ float scale_min_k4(int j, const uint8_t* packed, float* mn_out) {
-    float sc, mn;
-    if (j < 4) {
-        sc = (float)(packed[j] & 63);
-        mn = (float)(packed[j + 4] & 63);
-    } else {
-        sc = (float)((packed[j + 4] & 0xf) | ((packed[j - 4] >> 6) << 4));
-        mn = (float)((packed[j + 4] >> 4) | ((packed[j] >> 6) << 4));
-    }
-    *mn_out = mn;
-    return sc;
 }
 
 // Keep griddepcontrol on sm_90+ — nopdl-dev A/B regressed ~57 vs ~63 tok/s.
@@ -1560,18 +1532,26 @@ extern "C" __global__ void moe_combine_csr(
     const unsigned* __restrict__ hit_row,
     const float* __restrict__ hit_w,
     unsigned m,
-    unsigned hidden)
+    unsigned hidden,
+    const float* __restrict__ shared_logits, // optional [m] before sigmoid
+    unsigned routed_rows)
 {
-    unsigned row = blockIdx.y;
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (row >= m || i >= hidden) return;
-    unsigned a = tok_off[row];
-    unsigned b = tok_off[row + 1];
-    float acc = 0.f;
-    for (unsigned h = a; h < b; h++) {
-        acc += hit_w[h] * downs[(size_t)hit_row[h] * hidden + i];
+    if (i >= hidden) return;
+    for (size_t row = blockIdx.y; row < m; row += gridDim.y) {
+        unsigned a = tok_off[row];
+        unsigned b = tok_off[row + 1];
+        float acc = 0.f;
+        for (unsigned h = a; h < b; h++) {
+            unsigned r = hit_row[h];
+            float value = downs[(size_t)r * hidden + i];
+            if (shared_logits && r >= routed_rows) {
+                value *= 1.0f / (1.0f + expf(-shared_logits[r - routed_rows]));
+            }
+            acc += hit_w[h] * value;
+        }
+        xs[row * hidden + i] += acc;
     }
-    xs[(size_t)row * hidden + i] += acc;
 }
 
 // ---- fused matvecs: one thread per (batch_row, out_row) ---------------------
@@ -1671,6 +1651,23 @@ extern "C" __global__ void matvec_q5_0(
         }
     }
     yr[out] = acc;
+}
+
+extern "C" __global__ void matvec_iq4_nl(
+    const uint8_t* __restrict__ w,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    unsigned n_in, unsigned n_out, unsigned long long w_off, unsigned m)
+{
+    MV_IDX();
+    const uint8_t* wrow = wb + (size_t)out * (n_in / 32u) * 18u;
+    float sum = 0.f;
+    for (unsigned b = 0; b < n_in / 32u; ++b) {
+        const uint8_t* block = wrow + b * 18u;
+        for (unsigned i = 0; i < 32u; ++i)
+            sum += iq4_nl_at(block, i) * xr[b * 32u + i];
+    }
+    yr[out] = sum;
 }
 
 // Metal-style Q4_K mmvq: one warp owns 4 output rows; X stays in registers.
@@ -2784,14 +2781,15 @@ __device__ void dq_row_f32(const uint8_t* wrow, unsigned n_in, uint16_t* out) {
     for (unsigned i = 0; i < n_in; i++) out[i] = f32_to_half_bits(src[i]);
 }
 
-// fmt: 0=q4_k 1=q5_k 2=q6_k 3=q8_0 4=q2_k 5=q3_k 6=q5_0 7=f16 8=f32 9=bf16
+// fmt: 0=q4_k 1=q5_k 2=q6_k 3=q8_0 4=q2_k 5=q3_k 6=q5_0 7=f16 8=f32 9=bf16 10=iq4_nl
 //
 // K-quants (fmt 0..2): grid (ceil(n_out/ROWS), n_in/256), block (32, ROWS).
 // One warp owns one 256-wide superblock and consecutive lanes write consecutive
 // f16s (coalesced). Older layout assigned a whole superblock to one lane, so
 // stores were hundreds of bytes apart and Q6_K fell back to 1 thread/row.
 //
-// Other fmts: grid (ceil(n_out/ROWS), 1), block (32, ROWS); lane 0 does the row.
+// Other fmts: grid (ceil(n_out/ROWS), 1), block (32, ROWS). IQ4_NL uses
+// the whole warp per row. The remaining formats use lane 0.
 extern "C" __global__ void dequant_rows_f16(
     const uint8_t* __restrict__ w,
     uint16_t* __restrict__ out,          // [n_out, n_in]
@@ -2880,6 +2878,13 @@ extern "C" __global__ void dequant_rows_f16(
         return;
     }
 
+    // IQ4_NL has exactly one code per lane in each block.
+    if (fmt == 10u) {
+        for (unsigned b = 0; b < n_in / 32u; ++b) {
+            o[b * 32u + lane] = f32_to_half_bits(iq4_nl_at(row + b * 18u, lane));
+        }
+        return;
+    }
     if (lane != 0) return;
     switch (fmt) {
         case 3: dq_row_q8_0_f16(row, n_in, o); break;
@@ -2931,10 +2936,11 @@ extern "C" __global__ void gather_rows_f32(
     unsigned total_rows,
     unsigned cols)
 {
-    unsigned r = blockIdx.y;
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (r >= total_rows || i >= cols) return;
-    dst[(size_t)r * cols + i] = src[(size_t)tok[r] * cols + i];
+    if (i >= cols) return;
+    for (size_t r = blockIdx.y; r < total_rows; r += gridDim.y) {
+        dst[r * cols + i] = src[(size_t)tok[r] * cols + i];
+    }
 }
 
 // C[m, n] = A[m, k] @ B[n, k]^T  (A,B f16; C f32). One thread per C element.
@@ -3920,35 +3926,13 @@ extern "C" __global__ void ssm_load_f32(
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = ssm[elem_off + i];
 }
-"#;
+"#
+);
 
 /// Separate NVRTC unit so growing embed support does not reshuffle main-kernel PTX.
-pub const EMBED_KERNELS: &str = r#"
-typedef unsigned char uint8_t;
-typedef unsigned short uint16_t;
-typedef unsigned int uint32_t;
-typedef unsigned long long uint64_t;
-typedef signed char int8_t;
-
-__device__ __forceinline__ float half_bits_to_f32(uint16_t h) {
-    float f;
-    asm volatile("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
-    return f;
-}
-
-__device__ __forceinline__ float scale_min_k4(int j, const uint8_t* packed, float* mn_out) {
-    float sc, mn;
-    if (j < 4) {
-        sc = (float)(packed[j] & 63);
-        mn = (float)(packed[j + 4] & 63);
-    } else {
-        sc = (float)((packed[j + 4] & 0xf) | ((packed[j - 4] >> 6) << 4));
-        mn = (float)((packed[j + 4] >> 4) | ((packed[j] >> 6) << 4));
-    }
-    *mn_out = mn;
-    return sc;
-}
-
+pub const EMBED_KERNELS: &str = concat!(
+    include_str!("quant.cuh"),
+    r#"
 __device__ void embed_row_f32_impl(
     const uint8_t* __restrict__ row,
     float* __restrict__ out,
@@ -4082,6 +4066,11 @@ __device__ void embed_row_f32_impl(
         }
         return;
     }
+    if (fmt == 10u) {
+        if (b * 32u >= n_in) return;
+        out[b * 32u + lane] = iq4_nl_at(row + b * 18u, lane);
+        return;
+    }
     if (fmt == 6u) {
         if (b * 32u >= n_in) return;
         const uint8_t* blk = row + b * 22u;
@@ -4160,4 +4149,5 @@ extern "C" __global__ void store_u32_at(
     if (threadIdx.x == 0 && blockIdx.x == 0) dst[idx] = src[0];
 }
 
-"#;
+"#
+);

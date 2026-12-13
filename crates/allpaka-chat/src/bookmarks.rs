@@ -77,13 +77,18 @@ pub(crate) async fn remove(
 }
 fn mutate(app: &App, id: &str, update: impl FnOnce(&mut Session)) -> crate::ApiResult<Value> {
     let shared = {
-        let registry = app.sessions.lock().unwrap();
+        let registry = app
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         registry
             .get(id)
             .map(|(s, _)| s.clone())
             .ok_or_else(|| crate::error(StatusCode::NOT_FOUND, "Conversation not found"))?
     };
-    let mut session = shared.lock().unwrap();
+    let mut session = shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut candidate = session.clone();
     update(&mut candidate);
     validate(&candidate).map_err(crate::bad_request)?;

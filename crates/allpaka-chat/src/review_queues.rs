@@ -180,7 +180,10 @@ impl Store {
         if bytes.len() > MAX_BYTES {
             bail!("Review queue artifact exceeds limit");
         }
-        let _writer = self.writes.lock().unwrap();
+        let _writer = self
+            .writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut count = 0usize;
         let mut total = bytes.len() as u64;
         for entry in std::fs::read_dir(self.root.as_ref())? {
@@ -396,7 +399,10 @@ impl Store {
         {
             bail!("Invalid reviewer name");
         }
-        let _writer = self.writes.lock().unwrap();
+        let _writer = self
+            .writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut queue = self.read(id)?;
         if queue.archived {
             bail!("Restore archived review queue before modifying targets");
@@ -435,7 +441,10 @@ pub(crate) struct Lifecycle {
 }
 impl Store {
     fn lifecycle(&self, id: &str, input: Lifecycle) -> Result<Queue> {
-        let _writer = self.writes.lock().unwrap();
+        let _writer = self
+            .writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut queue = self.read(id)?;
         if queue.version != input.base_version {
             return Err(Conflict.into());
@@ -499,7 +508,10 @@ impl Store {
         input: Completion,
         feedback: &crate::feedback::Store,
     ) -> Result<Queue> {
-        let _writer = self.writes.lock().unwrap();
+        let _writer = self
+            .writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut queue = self.read(id)?;
         if queue.archived {
             bail!("Restore archived review queue before modifying targets");

@@ -1,7 +1,46 @@
 //! Byte-budgeted longest-prefix cache with ref-counted leases and a prefix-trie index.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Weak};
+
+#[derive(Debug, Default)]
+enum Children {
+    #[default]
+    Empty,
+    One(u32, usize),
+    Many(crate::id_hash::IdMap<u32, usize>),
+}
+
+impl Children {
+    #[inline]
+    fn get(&self, token: u32) -> Option<usize> {
+        match self {
+            Self::Empty => None,
+            Self::One(known, node) => (*known == token).then_some(*node),
+            Self::Many(map) => map.get(&token).copied(),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, token: u32, node: usize) -> Option<usize> {
+        match self {
+            Self::Empty => {
+                *self = Self::One(token, node);
+                None
+            }
+            Self::One(known, held) => {
+                if *known == token {
+                    return Some(*held);
+                }
+                let mut map = crate::id_hash::id_map(2);
+                map.insert(*known, *held);
+                map.insert(token, node);
+                *self = Self::Many(map);
+                None
+            }
+            Self::Many(map) => map.insert(token, node),
+        }
+    }
+}
 
 #[derive(Debug)]
 struct Entry<V> {
@@ -13,7 +52,7 @@ struct Entry<V> {
 
 #[derive(Debug, Default)]
 struct TrieNode {
-    children: HashMap<u32, usize>,
+    children: Children,
     entry_index: Option<usize>,
 }
 
@@ -105,7 +144,7 @@ impl<V> PrefixCache<V> {
     fn trie_insert(&mut self, tokens: &[u32], entry_index: usize) {
         let mut node_idx = 0usize;
         for &tok in tokens {
-            if let Some(&next) = self.trie[node_idx].children.get(&tok) {
+            if let Some(next) = self.trie[node_idx].children.get(tok) {
                 node_idx = next;
             } else {
                 let next = self.trie.len();
@@ -120,7 +159,7 @@ impl<V> PrefixCache<V> {
     fn trie_set(&mut self, tokens: &[u32], entry_index: Option<usize>) {
         let mut node_idx = 0usize;
         for &tok in tokens {
-            let Some(&next) = self.trie[node_idx].children.get(&tok) else {
+            let Some(next) = self.trie[node_idx].children.get(tok) else {
                 return;
             };
             node_idx = next;
@@ -131,7 +170,7 @@ impl<V> PrefixCache<V> {
     fn trie_exact(&self, tokens: &[u32]) -> Option<usize> {
         let mut node_idx = 0usize;
         for &tok in tokens {
-            node_idx = *self.trie[node_idx].children.get(&tok)?;
+            node_idx = self.trie[node_idx].children.get(tok)?;
         }
         self.trie[node_idx].entry_index
     }
@@ -166,7 +205,7 @@ impl<V> PrefixCache<V> {
         let mut node_idx = 0usize;
         let mut best_index = self.trie[0].entry_index;
         for &tok in tokens {
-            let Some(&next) = self.trie[node_idx].children.get(&tok) else {
+            let Some(next) = self.trie[node_idx].children.get(tok) else {
                 break;
             };
             node_idx = next;
@@ -343,6 +382,59 @@ mod tests {
             assert_eq!(cache.longest_prefix(&tokens).unwrap().matched_tokens, 64);
             let live: usize = cache.entries.iter().map(|e| e.tokens.len()).sum();
             assert!(cache.trie.len() <= live * 2 + 1024 + 64);
+        }
+    }
+
+    /// Eviction takes the least-recently-used unpinned entry by scanning every
+    /// entry, and that scan runs once per evicted entry, so filling a full cache
+    /// repeatedly is quadratic in the number of entries. This measures where that
+    /// lands at the entry counts a real budget holds: snapshots of KV state are
+    /// megabytes, so even a 512 MiB budget is hundreds of entries, not millions.
+    #[test]
+    #[ignore = "CPU cost of prefix cache insertion under eviction"]
+    fn insertion_under_eviction() {
+        // Two shapes at the same entry count: `tokens` drives the trie and the
+        // index repair a removal does, `entry_bytes` only the budget. If the time
+        // follows `tokens`, the cost is the trie; if it follows `entries`, it is the
+        // LRU scan.
+        for (entries, entry_bytes, tokens) in [
+            (50usize, 4 << 20, 256usize),
+            (500, 1 << 20, 256),
+            (2_000, 256 << 10, 256),
+            (2_000, 256 << 10, 8),
+        ] {
+            let budget = entries * entry_bytes;
+            let mut cache = PrefixCache::new(budget);
+            let fill = |cache: &mut PrefixCache<Vec<u8>>| {
+                for i in 0..entries {
+                    cache.insert(
+                        (0..tokens).map(|t| (i * tokens + t) as u32).collect(),
+                        vec![0u8; entry_bytes],
+                        0,
+                    );
+                }
+            };
+            fill(&mut cache);
+            let t = std::time::Instant::now();
+            for _ in 0..entries {
+                fill(&mut cache);
+            }
+            let per_insert = t.elapsed().as_secs_f64() / entries as f64;
+            // The lookup is what a request pays before it prefills, so it is
+            // measured on the same full cache.
+            let probe: Vec<u32> = (0..tokens).map(|t| t as u32).collect();
+            let mut lookup = f64::MAX;
+            for _ in 0..entries {
+                let t = std::time::Instant::now();
+                std::hint::black_box(cache.longest_prefix(&probe));
+                lookup = lookup.min(t.elapsed().as_secs_f64());
+            }
+            println!(
+                "{entries} entries x {} KiB, {tokens} tokens: {:.3} ms per insert that evicts, {:.1} us per longest-prefix lookup",
+                entry_bytes >> 10,
+                per_insert * 1e3,
+                lookup * 1e6
+            );
         }
     }
 }

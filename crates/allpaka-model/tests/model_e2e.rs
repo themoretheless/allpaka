@@ -529,6 +529,41 @@ fn forward_batch_matches_sequential_forward() {
     }
 }
 
+#[test]
+fn chunked_prompt_skips_interior_heads_and_preserves_the_cache() {
+    let _guard = GREEDY_CHAIN_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let path = write_temp("prompt-chunks", &tiny_model("qwen3", true));
+    let file = GgufFile::open(&path).unwrap();
+    let model = Model::load(&file).unwrap();
+    let prompt: Vec<u32> = (0..521).map(|i| (i * 13) % VOCAB as u32).collect();
+    let mut reference = model.new_session(524);
+    let mut actual = model.new_session(524);
+    for s in [&mut reference, &mut actual] {
+        model.forward_batch(&[1, 2], s).unwrap();
+    }
+    let mut bad = prompt.clone();
+    *bad.last_mut().unwrap() = VOCAB as u32;
+    assert!(model.forward_prompt(&bad, &mut actual).is_err());
+    assert!(model.forward_prompt(&[], &mut actual).is_err());
+    assert!(model.forward_prompt(&[1; 523], &mut actual).is_err());
+    assert_eq!(actual.pos(), 2);
+    let mut expected = Vec::new();
+    for chunk in prompt.chunks(Model::prefill_chunk()) {
+        expected = model.forward_batch(chunk, &mut reference).unwrap();
+    }
+    assert_eq!(
+        model.forward_prompt(&prompt, &mut actual).unwrap(),
+        expected
+    );
+    assert_eq!(actual.pos(), 523);
+    assert_eq!(
+        model.forward(3, &mut actual).unwrap(),
+        model.forward(3, &mut reference).unwrap()
+    );
+    assert!(model.forward_batch_kv_only(&[1], &mut actual).is_err());
+    std::fs::remove_file(path).ok();
+}
+
 /// The MoE path routes per token inside a batch too.
 #[test]
 fn forward_batch_matches_sequential_on_a_moe() {
@@ -751,8 +786,10 @@ fn gpu_greedy_chain_matches_step_by_step_on_128_head_dim() {
     let model = Model::load(&f).unwrap();
     let prompt = [1u32, 5, 12];
 
-    std::env::set_var("ALLPAKA_GREEDY_CHAIN", "0");
     let mut s1 = model.new_session(32);
+    let mut opts = s1.decode_options();
+    opts.greedy_chain = false;
+    s1.set_decode_options(opts);
     let logits = model.forward_batch(&prompt, &mut s1).unwrap();
     let seed = logits
         .iter()
@@ -762,8 +799,10 @@ fn gpu_greedy_chain_matches_step_by_step_on_128_head_dim() {
         .unwrap();
     let ref_tokens = model.forward_greedy_n(seed, &mut s1, 4).unwrap();
 
-    std::env::set_var("ALLPAKA_GREEDY_CHAIN", "1");
     let mut s2 = model.new_session(32);
+    let mut opts = s2.decode_options();
+    opts.greedy_chain = true;
+    s2.set_decode_options(opts);
     let _ = model.forward_batch(&prompt, &mut s2).unwrap();
     let gpu_before = allpaka_backend::gpu::stats();
     let before = allpaka_backend::gpu::decode_path_stats();
@@ -787,8 +826,8 @@ fn gpu_greedy_chain_matches_step_by_step_on_128_head_dim() {
         assert_eq!(after.successes - before.successes, 4);
         assert_eq!(after.declines - before.declines, 0);
         assert_eq!(
-            waits, 2,
-            "expected 1 wait for seed + 1 wait for 3-token continuation chain"
+            waits, 1,
+            "expected a single Metal wait for the whole greedy chain"
         );
     }
     std::fs::remove_file(path).ok();
@@ -869,8 +908,10 @@ fn gpu_moe_greedy_chain_matches_step_by_step() {
     let model = Model::load(&f).unwrap();
     let prompt = [2u32, 7, 14];
 
-    std::env::set_var("ALLPAKA_GREEDY_CHAIN", "0");
     let mut s1 = model.new_session(32);
+    let mut opts = s1.decode_options();
+    opts.greedy_chain = false;
+    s1.set_decode_options(opts);
     let logits = model.forward_batch(&prompt, &mut s1).unwrap();
     let seed = logits
         .iter()
@@ -880,8 +921,10 @@ fn gpu_moe_greedy_chain_matches_step_by_step() {
         .unwrap();
     let ref_tokens = model.forward_greedy_n(seed, &mut s1, 4).unwrap();
 
-    std::env::set_var("ALLPAKA_GREEDY_CHAIN", "1");
     let mut s2 = model.new_session(32);
+    let mut opts = s2.decode_options();
+    opts.greedy_chain = true;
+    s2.set_decode_options(opts);
     let _ = model.forward_batch(&prompt, &mut s2).unwrap();
     let gpu_before = allpaka_backend::gpu::stats();
     let before = allpaka_backend::gpu::decode_path_stats();
@@ -905,8 +948,8 @@ fn gpu_moe_greedy_chain_matches_step_by_step() {
         assert_eq!(after.successes - before.successes, 4);
         assert_eq!(after.declines - before.declines, 0);
         assert_eq!(
-            waits, 2,
-            "expected 1 wait for seed + 1 wait for 3-token MoE continuation chain"
+            waits, 1,
+            "expected a single Metal wait for the whole greedy chain"
         );
     }
     std::fs::remove_file(path).ok();

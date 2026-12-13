@@ -1,44 +1,241 @@
-//! Batched verification pass: scores a run of draft tokens in one command
-//! buffer for speculative decoding.
+//! Short prompt prefill and speculative verification in one Metal pass.
 
 use super::*;
 
-/// The speculative multi-token verify: `m` tokens through the already
-/// resolved layers in ONE command buffer with ONE wait. Projections batch
-/// all m rows (TILE = m matvec pipelines, one weight pass); attention and
-/// MoE run per token; the GDN recurrence takes the batch kernels, with
-/// rollback slots written when armed. The matvec f32 dot per output row is
-/// the decode path's numerics, so the arbitration rows stay bit-compatible
-/// with plain greedy decode - unlike the mm (half-staged) prefill path,
-/// whose drift flips near-tie argmaxes (measured: stream divergence).
-pub(super) fn encode_verify_tokens(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProjectionKind {
+    Linear,
+    GateUp,
+    GeGlu,
+    SwigluDown,
+}
+
+/// A short projection covers 16 columns per group. The fused gate/up
+/// kernels produce 8 or 16 products depending on the tile. Verification
+/// keeps the per-row matvec reduction for near ties between draft tokens.
+struct RowProjection {
+    state: ComputePipelineState,
+    dispatch: RowDispatch,
+}
+
+enum RowDispatch {
+    Tile(ProjectionTile),
+    Matvec,
+    Grid(usize),
+}
+
+struct DenseRows {
+    gate: RowProjection,
+    up: Option<RowProjection>,
+    down: RowProjection,
+    activation: DenseActivation,
+}
+
+/// Sharing weights in a matrix tile changes the order of accumulation.
+/// Reuse the generation kernel for each verification token across
+/// independent grid rows, including the specialized Q6_K FFN dot.
+fn decode_projection(
+    gpu: &mut Gpu,
+    mat: &MatRef,
+    kernel: &'static str,
+    n_in: usize,
+    rows: usize,
+    swiglu: bool,
+) -> Option<RowProjection> {
+    let lpr = lanes_per_row(mat.ty, n_in);
+    if rows > 1
+        && matches!(
+            kernel,
+            "matvec_q2_k_mv"
+                | "matvec_q3_k_mv"
+                | "matvec_q4_k_mv"
+                | "matvec_q5_k_mv"
+                | "matvec_q6_k_mv"
+                | "matvec_q8_0_mv"
+                | "matvec_q8_0_grouped"
+                | "matvec_ffn_q6_k"
+                | "matvec_gate_up_q4_k"
+                | "matvec_geglu_q5_0"
+                | "matvec_q5_0"
+                | "matvec_iq4_nl"
+        )
+    {
+        return Some(RowProjection {
+            state: gpu.pipeline_rows(kernel, lpr, swiglu, false)?.to_owned(),
+            dispatch: RowDispatch::Grid(lpr),
+        });
+    }
+    Some(RowProjection {
+        state: gpu
+            .pipeline_full(kernel, rows, lpr, false, swiglu)?
+            .to_owned(),
+        dispatch: RowDispatch::Matvec,
+    })
+}
+
+fn row_projection(
+    gpu: &mut Gpu,
+    mat: &MatRef,
+    n_in: usize,
+    rows: usize,
+    mode: RowMode,
+    kind: ProjectionKind,
+) -> Option<RowProjection> {
+    if kind == ProjectionKind::GeGlu {
+        let tile = ProjectionTile::geglu(mat.ty, n_in, rows, mode)?;
+        return Some(RowProjection {
+            state: gpu.pipeline(tile.kernel, 1, 1)?.to_owned(),
+            dispatch: RowDispatch::Tile(tile),
+        });
+    }
+    let gate = kind == ProjectionKind::GateUp;
+    let sw_fused = kind == ProjectionKind::SwigluDown;
+    if !sw_fused {
+        if let Some(tile) = ProjectionTile::short(mat.ty, n_in, rows, gate, mode) {
+            return Some(RowProjection {
+                state: gpu.pipeline(tile.kernel, 1, 1)?.to_owned(),
+                dispatch: RowDispatch::Tile(tile),
+            });
+        }
+    }
+    // Only the F32 matvec reserves more than MAXT accumulators. The
+    // quantized fallback must decline before any KV or SSM writes.
+    if gate || (rows > BatchHead::Verify.max_rows() && mat.ty != GgmlType::F32) {
+        return None;
+    }
+    let kernel = if !sw_fused {
+        mat.vector_kernel(n_in)
+    } else {
+        mat.kernel
+    };
+    decode_projection(gpu, mat, kernel, n_in, rows, sw_fused)
+}
+
+struct ExpertRows {
+    state: ComputePipelineState,
+    groups: MTLSize,
+}
+
+impl ExpertRows {
+    fn new(
+        gpu: &mut Gpu,
+        mat: &MatRef,
+        n_in: usize,
+        n_out: usize,
+        rows: usize,
+        slots: usize,
+        swiglu: bool,
+    ) -> Option<Self> {
+        let lpr = lanes_per_row(mat.ty, n_in);
+        let groups = match mat.kernel {
+            // The 3D grid indexes (feature, token, selected expert) directly.
+            "matvec_q4_k_mv"
+            | "matvec_q6_k_mv"
+            | "matvec_expert_q4_k_mv"
+            | "matvec_expert_q6_k_mv" => MTLSize::new(
+                (n_out * lpr).div_ceil(128) as u64,
+                rows as u64,
+                slots as u64,
+            ),
+            "matvec_q2_k_mv" | "matvec_q3_k_mv" | "matvec_q5_k" | "matvec_q5_k_mv"
+            | "matvec_iq4_nl" | "matvec_q5_0" | "matvec_q6_k" | "matvec_q8_0"
+            | "matvec_q8_0_mv" => {
+                MTLSize::new((n_out * lpr * slots * rows).div_ceil(128) as u64, 1, 1)
+            }
+            _ => return None,
+        };
+        Some(Self {
+            state: gpu.pipeline_rows(mat.kernel, lpr, swiglu, true)?.to_owned(),
+            groups,
+        })
+    }
+    fn dispatch(&self, enc: &metal::ComputeCommandEncoderRef) {
+        enc.dispatch_thread_groups(self.groups, MTLSize::new(128, 1, 1));
+    }
+}
+
+fn expert_rows(
+    gpu: &mut Gpu,
+    ffn: &FfnRefs,
+    hidden: usize,
+    rows: usize,
+) -> Option<[ExpertRows; 3]> {
+    let FfnRefs::Moe {
+        mats,
+        expert_ffn,
+        n_used,
+        sw_fused,
+        ..
+    } = ffn
+    else {
+        return None;
+    };
+    Some([
+        ExpertRows::new(gpu, &mats[0], hidden, *expert_ffn, rows, *n_used, false)?,
+        ExpertRows::new(gpu, &mats[1], hidden, *expert_ffn, rows, *n_used, false)?,
+        ExpertRows::new(gpu, &mats[2], *expert_ffn, hidden, rows, *n_used, *sw_fused)?,
+    ])
+}
+
+pub(super) fn encode_token_rows(
     req: &TokenReq,
     gpu: &mut Gpu,
     layers: &[LayerRefs],
-    _sigmoid_gating: bool,
-) -> Option<TokenOut> {
+    head: BatchHead,
+    local: Option<LocalAttention>,
+) -> Option<Result<TokenOut, &'static str>> {
+    let verify = head == BatchHead::Verify;
     let m = req.m;
     let hidden = req.x.len() / m;
     let hd = req.head_dim;
     let q_dim = req.n_heads * hd;
     let kv = req.n_kv_heads * hd;
     let vocab = req.output.2;
-    let rp = req.rot_dim / 2;
 
     let out_norm = resolve_norm(gpu, req.output_norm, hidden)?;
     let out_mat = resolve(gpu, req.output.0, req.output.1)?;
 
-    let resnorm_state = gpu.pipelines[&("residual_norm", 1, 1)].to_owned();
+    let sandwich_state = if local.is_some() {
+        Some(gpu.pipeline("sandwich_norm", 1, 1)?.to_owned())
+    } else {
+        None
+    };
     let norm_rows_state = gpu.pipelines[&("norm_rows", 1, 1)].to_owned();
     let combine_rows_state = gpu.pipelines[&("moe_combine_rows", 1, 1)].to_owned();
+    // A short matrix product keeps router weights in registers across
+    // prompt rows. Verification must retain the single-row reduction.
+    let router_tile = if verify || !layers.iter().any(|l| matches!(&l.ffn, FfnRefs::Moe { .. })) {
+        None
+    } else {
+        ProjectionTile::router(hidden, m)
+    };
+    let projected = if let Some(tile) = router_tile {
+        Some((
+            RowProjection {
+                state: gpu.pipeline(tile.kernel, 1, 1)?.to_owned(),
+                dispatch: RowDispatch::Tile(tile),
+            },
+            gpu.pipeline("select_router_rows", 1, 1)?.to_owned(),
+        ))
+    } else {
+        None
+    };
+    let router_width = match (verify, m) {
+        (false, 2) => 16u32,
+        (false, 3..=5) => 8,
+        _ => 32,
+    };
     let resnorm_router_rows_state = gpu.pipelines[&("resnorm_router_rows", 1, 1)].to_owned();
     let swiglu_state = gpu.pipelines[&("swiglu", 1, 1)].to_owned();
-    let attend_state = gpu.pipelines[&(attend_kernel(), 1, 1)].to_owned();
-    let qk_prep_state = gpu.pipelines[&("qk_prep", 1, 1)].to_owned();
-    let qk_prep256_state = gpu.pipelines[&("qk_prep256", 1, 1)].to_owned();
-    let attend256_state = gpu.pipelines[&("attend_s32_256", 1, 1)].to_owned();
+    let attend_state = gpu.pipelines[&(attend_kernel(hd), 1, 1)].to_owned();
+    let qk_prep_batch_state = gpu.pipelines[&("qk_prep_batch", 1, 1)].to_owned();
     let qk_prep_batch256_state = gpu.pipelines[&("qk_prep_batch256", 1, 1)].to_owned();
-    let attend_rows256_state = gpu.pipelines[&("attend_rows256", 1, 1)].to_owned();
+    let attend_rows256_state =
+        if local.is_some() && req.layers.iter().any(|layer| layer.wq.0 == GgmlType::Q5_0) {
+            gpu.pipeline("attend_rows256_aligned", 1, 1)?.to_owned()
+        } else {
+            gpu.pipelines[&("attend_rows256", 1, 1)].to_owned()
+        };
     let gate_mul_state = gpu.pipelines[&("attn_gate_mul", 1, 1)].to_owned();
     let conv_state = gpu.pipelines[&("gdn_conv_batch", 1, 1)].to_owned();
     let step_state = gpu.pipelines[&("gdn_step_batch", 1, 1)].to_owned();
@@ -46,17 +243,21 @@ pub(super) fn encode_verify_tokens(
     let argmax_state = gpu.pipelines[&("argmax_f32", 1, 1)].to_owned();
     let argmax_final_state = gpu.pipelines[&("argmax_final", 1, 1)].to_owned();
 
-    // TILE=m pipelines for the batched projections (created up front: the
-    // registry needs &mut Gpu).
-    let tstate = |gpu: &mut Gpu, mat: &MatRef, n_in: usize| -> Option<ComputePipelineState> {
-        let lpr = lanes_per_row(mat.ty, n_in);
-        Some(gpu.pipeline(mat.kernel, m, lpr)?.to_owned())
+    // Resolve the entire graph before submitting work. The fused dense
+    // gate and up tiles pay off at three prompt rows, or two for Q8_0.
+    let mode = match head {
+        BatchHead::Verify => RowMode::Verify,
+        BatchHead::Last if req.pos == 0 => RowMode::Prompt,
+        BatchHead::Last => RowMode::Direct,
     };
-    let mut t_attn: Vec<Option<[ComputePipelineState; 4]>> = Vec::with_capacity(layers.len());
-    let mut t_gdn: Vec<Option<[ComputePipelineState; 5]>> = Vec::with_capacity(layers.len());
-    // TILE=m pipelines for the shared expert / its gate logit (MoE layers).
-    let mut t_sgate: Vec<Option<ComputePipelineState>> = Vec::with_capacity(layers.len());
-    let mut t_shared: Vec<Option<[ComputePipelineState; 3]>> = Vec::with_capacity(layers.len());
+    let tstate = |gpu: &mut Gpu, mat: &MatRef, n_in: usize| {
+        row_projection(gpu, mat, n_in, m, mode, ProjectionKind::Linear)
+    };
+    let mut t_attn = Vec::with_capacity(layers.len());
+    let mut t_gdn = Vec::with_capacity(layers.len());
+    let mut t_sgate = Vec::with_capacity(layers.len());
+    let mut t_shared = Vec::with_capacity(layers.len());
+    let mut t_dense = Vec::with_capacity(layers.len());
     for l in layers {
         match &l.ffn {
             FfnRefs::Moe {
@@ -74,11 +275,18 @@ pub(super) fn encode_verify_tokens(
                     Some((smats, _)) => Some([
                         tstate(gpu, &smats[0], hidden)?,
                         tstate(gpu, &smats[1], hidden)?,
-                        {
-                            let lpr = lanes_per_row(smats[2].ty, *expert_ffn);
-                            gpu.pipeline_full(smats[2].kernel, m, lpr, false, *sw_fused)?
-                                .to_owned()
-                        },
+                        row_projection(
+                            gpu,
+                            &smats[2],
+                            *expert_ffn,
+                            m,
+                            mode,
+                            if *sw_fused {
+                                ProjectionKind::SwigluDown
+                            } else {
+                                ProjectionKind::Linear
+                            },
+                        )?,
                     ]),
                     None => None,
                 });
@@ -89,66 +297,116 @@ pub(super) fn encode_verify_tokens(
             }
         }
     }
-    // ROWS expert pipelines: one dispatch per matrix covering every row's
-    // expert slots. Only the kernels whose source carries the ROWS mapping
-    // qualify (the per-output math there is the single-row kernel's
-    // verbatim); anything else falls back to the per-row dispatches below.
-    let mut t_moe_rows: Vec<Option<[ComputePipelineState; 3]>> = Vec::with_capacity(layers.len());
-    for l in layers {
-        t_moe_rows.push(match &l.ffn {
-            FfnRefs::Moe {
+    // Resolve all three expert matrices together. If one cannot handle
+    // a row grid, use the single-row kernels for the entire layer.
+    // The last layer has already populated its cache before the FFN.
+    // With independent experts it can project only the row we will read.
+    let last_only = |li: usize| {
+        !verify
+            && li + 1 == layers.len()
+            && matches!(
+                &layers[li].ffn,
+                FfnRefs::Moe { mats, shared: None, .. } if mats[0].kernel == "matvec_expert_q4_k_mv"
+            )
+    };
+    let t_moe_rows: Vec<_> = layers
+        .iter()
+        .enumerate()
+        .map(|(li, l)| expert_rows(gpu, &l.ffn, hidden, if last_only(li) { 1 } else { m }))
+        .collect();
+    // A logits-only prompt has already written every cache row. For
+    // fused GeGLU use the generation pipelines for the last row only.
+    let final_geglu = |li: usize| {
+        !verify
+            && local.is_some()
+            && li + 1 == layers.len()
+            && matches!(
+                &layers[li].ffn,
+                FfnRefs::Dense {
+                    activation: DenseActivation::GateUp,
+                    ..
+                }
+            )
+    };
+    for (li, l) in layers.iter().enumerate() {
+        t_dense.push(match &l.ffn {
+            FfnRefs::Dense { states, .. } if final_geglu(li) => {
+                let single = |i: usize| RowProjection {
+                    state: states[i].clone(),
+                    dispatch: RowDispatch::Matvec,
+                };
+                Some(DenseRows {
+                    gate: single(0),
+                    up: None,
+                    down: single(2),
+                    activation: DenseActivation::GateUp,
+                })
+            }
+            FfnRefs::Dense { mats, ffn_dim, .. }
+                if !verify
+                    && (m >= 3
+                        || (m == 2
+                            && ((mats[0].ty == GgmlType::Q8_0
+                                && mats[1].ty == GgmlType::Q8_0)
+                                || (local.is_some()
+                                    && mode == RowMode::Prompt
+                                    && mats[0].ty == GgmlType::Q5_0
+                                    && hidden % 128 == 0)))) =>
+            {
+                if mats[0].ty != mats[1].ty {
+                    return None;
+                }
+                Some(DenseRows {
+                    gate: row_projection(
+                        gpu,
+                        &mats[0],
+                        hidden,
+                        m,
+                        mode,
+                        if local.is_some() {
+                            ProjectionKind::GeGlu
+                        } else {
+                            ProjectionKind::GateUp
+                        },
+                    )?,
+                    up: None,
+                    down: tstate(gpu, &mats[2], *ffn_dim)?,
+                    activation: DenseActivation::GateUp,
+                })
+            }
+            FfnRefs::Dense {
                 mats,
-                expert_ffn,
-                sw_fused,
+                ffn_dim,
+                activation,
                 ..
             } => {
-                let n_outs = [*expert_ffn, *expert_ffn, hidden];
-                let mut v: Vec<ComputePipelineState> = Vec::with_capacity(3);
-                for (i, (mat, n_in)) in mats.iter().zip([hidden, hidden, *expert_ffn]).enumerate() {
-                    // The same _mv fallback decode applies per matrix.
-                    let kernel = match mat.kernel {
-                        "matvec_q2_k_mv" if n_outs[i] % 4 != 0 => "matvec_q2_k",
-                        "matvec_q3_k_mv" if n_outs[i] % 2 != 0 => "matvec_q3_k",
-                        "matvec_q4_k_mv" if n_outs[i] % 2 != 0 => "matvec_q4_k",
-                        "matvec_q5_k_mv" if n_outs[i] % 2 != 0 => "matvec_q5_k",
-                        "matvec_q6_k_mv" if n_outs[i] % 2 != 0 => "matvec_q6_k",
-                        "matvec_q8_0_mv" if n_outs[i] % q8_nr0() != 0 => "matvec_q8_0",
-                        k => k,
-                    };
-                    if !matches!(
-                        kernel,
-                        "matvec_q2_k_mv"
-                            | "matvec_q3_k_mv"
-                            | "matvec_q4_k_mv"
-                            | "matvec_q5_k"
-                            | "matvec_q5_k_mv"
-                            | "matvec_q6_k"
-                            | "matvec_q6_k_mv"
-                            | "matvec_q8_0"
-                            | "matvec_q8_0_mv"
-                    ) {
-                        v.clear();
-                        break;
-                    }
-                    let lpr = lanes_per_row(mat.ty, n_in);
-                    match gpu.pipeline_rows(kernel, lpr, i == 2 && *sw_fused) {
-                        Some(p) => v.push(p.to_owned()),
-                        None => {
-                            v.clear();
-                            break;
-                        }
-                    }
-                }
-                if v.len() == 3 {
-                    Some([v[0].clone(), v[1].clone(), v[2].clone()])
-                } else {
-                    None
-                }
+                let project = |gpu: &mut Gpu, i: usize, n_in| {
+                    decode_projection(
+                        gpu,
+                        &mats[i],
+                        activation.kernel(
+                            &mats[i],
+                            i,
+                            local.is_some() && mats[0].ty == GgmlType::Q5_0,
+                        ),
+                        n_in,
+                        m,
+                        i == 2 && *activation == DenseActivation::Down,
+                    )
+                };
+                Some(DenseRows {
+                    gate: project(gpu, 0, hidden)?,
+                    up: if *activation == DenseActivation::GateUp {
+                        None
+                    } else {
+                        Some(project(gpu, 1, hidden)?)
+                    },
+                    down: project(gpu, 2, *ffn_dim)?,
+                    activation: *activation,
+                })
             }
             _ => None,
         });
-    }
-    for l in layers {
         t_attn.push(match &l.mats {
             Some(mats) => Some([
                 tstate(gpu, &mats[0], hidden)?,
@@ -169,7 +427,15 @@ pub(super) fn encode_verify_tokens(
             None => None,
         });
     }
-    let t_out = tstate(gpu, &out_mat, hidden)?;
+    let output_rows = if verify { m } else { 1 };
+    let t_out = row_projection(
+        gpu,
+        &out_mat,
+        hidden,
+        output_rows,
+        mode,
+        ProjectionKind::Linear,
+    )?;
 
     // Arena layout, element offsets over f32 (ids are u32-in-f32 slots).
     let align = |n: usize| (n + 63) & !63;
@@ -231,7 +497,11 @@ pub(super) fn encode_verify_tokens(
             }
         }
     }
-    let gate_span = (m * max_slots * max_ffn).max(max_dense_ffn);
+    // Gate and up both survive until the batched activation has
+    // consumed the last token. The activation count is a Metal uint.
+    let dense_span = m.checked_mul(max_dense_ffn)?;
+    u32::try_from(dense_span).ok()?;
+    let gate_span = (m * max_slots * max_ffn).max(dense_span);
     let x_at = 0usize;
     let delta_at = x_at + align(m * hidden);
     let h_at = delta_at + align(m * hidden);
@@ -263,11 +533,20 @@ pub(super) fn encode_verify_tokens(
     let sg_up_at = sg_gate_at + align(m * max_ffn);
     let sg_down_at = sg_up_at + align(m * max_ffn);
     let out_logits_at = sg_down_at + align(m * hidden);
-    let flag_at = out_logits_at + align(m * vocab);
+    let flag_at = out_logits_at + align(output_rows * vocab);
     let ctr_at = flag_at + align(1);
     let amax_at = ctr_at + align(1);
-    let total = amax_at + align(m * (64 * 2 + 1));
-    gpu.ensure_arenas(4096, total * 4);
+    // Sixteen 128-wide RoPE rows take 8 KiB, beyond Metal's inline
+    // argument limit. Stage all sin/cos pairs once for the entire batch.
+    let rope_at = amax_at + align(if verify { m * (64 * 2 + 1) } else { 0 });
+    let local_at = rope_at + align(req.rope.len() * 2);
+    let post_at = local_at.checked_add(align(local.map_or(0, |p| p.rope.len() * 2)))?;
+    let total = if local.is_some() {
+        post_at.checked_add(hidden.checked_mul(2)?.checked_mul(layers.len())?)?
+    } else {
+        post_at
+    };
+    gpu.ensure_arenas(4096, total.checked_mul(4)?);
 
     // SAFETY: `ensure_arenas(4096, total * 4)` reserved all offsets below
     // `total`. `req.x.len() == m * hidden` (the caller checked `len % m == 0`
@@ -279,6 +558,17 @@ pub(super) fn encode_verify_tokens(
     unsafe {
         let yp = gpu.y_arena.contents() as *mut f32;
         std::ptr::copy_nonoverlapping(req.x.as_ptr(), yp.add(x_at), req.x.len());
+        std::ptr::copy_nonoverlapping(req.rope.as_ptr(), yp.add(rope_at).cast(), req.rope.len());
+        if let Some(p) = local {
+            // The layer layout and both rotary spans were validated
+            // before projection selection. The post weights follow them.
+            std::ptr::copy_nonoverlapping(p.rope.as_ptr(), yp.add(local_at).cast(), p.rope.len());
+            copy_post_norms(
+                req,
+                hidden,
+                std::slice::from_raw_parts_mut(yp.add(post_at), total - post_at),
+            )?;
+        }
         std::ptr::write_bytes(yp.add(delta_at), 0, m * hidden);
         std::ptr::write_bytes(yp.add(flag_at), 0, 1);
         std::ptr::write_bytes(yp.add(ctr_at), 0, 1);
@@ -297,7 +587,6 @@ pub(super) fn encode_verify_tokens(
         }
     }
 
-    let gpu_failed = std::cell::Cell::new(false);
     let out = objc::rc::autoreleasepool(|| {
         let t_encode = std::time::Instant::now();
         let mut cmd = gpu.queue.new_command_buffer();
@@ -307,56 +596,64 @@ pub(super) fn encode_verify_tokens(
         let bar = |enc: &metal::ComputeCommandEncoderRef| enc.memory_barrier_with_resources(&[y]);
         let e = |off: usize| (off * 4) as u64;
 
-        // One plain TILE=m matvec over all m rows: one weight pass.
+        let bind_mv = |enc: &metal::ComputeCommandEncoderRef,
+                       state: &ComputePipelineState,
+                       mat: &MatRef,
+                       n_in: usize,
+                       n_out: usize,
+                       x_off: usize,
+                       y_off: usize| {
+            enc.set_compute_pipeline_state(state);
+            enc.set_buffer(0, Some(&gpu.chunks[mat.chunk].buf), 0);
+            enc.set_buffer(1, Some(y), e(x_off));
+            enc.set_buffer(2, Some(y), e(y_off));
+            let a = n_in as u32;
+            let b = n_out as u32;
+            enc.set_bytes(3, 4, &a as *const u32 as *const _);
+            enc.set_bytes(4, 4, &b as *const u32 as *const _);
+            enc.set_bytes(5, 8, &mat.w_off as *const u64 as *const _);
+        };
         let matvec = |enc: &metal::ComputeCommandEncoderRef,
-                      state: &ComputePipelineState,
+                      projection: &RowProjection,
                       mat: &MatRef,
                       n_in: usize,
                       n_out: usize,
                       x_off: usize,
                       y_off: usize| {
-            enc.set_compute_pipeline_state(state);
-            enc.set_buffer(0, Some(&gpu.chunks[mat.chunk].buf), 0);
-            enc.set_buffer(1, Some(y), e(x_off));
-            enc.set_buffer(2, Some(y), e(y_off));
-            let a = n_in as u32;
-            let b = n_out as u32;
-            enc.set_bytes(3, 4, &a as *const u32 as *const _);
-            enc.set_bytes(4, 4, &b as *const u32 as *const _);
-            enc.set_bytes(5, 8, &mat.w_off as *const u64 as *const _);
-            dispatch_mv(enc, mat.ty, n_in, n_out);
+            bind_mv(enc, &projection.state, mat, n_in, n_out, x_off, y_off);
+            match projection.dispatch {
+                RowDispatch::Tile(tile) => tile.dispatch(enc, n_out, m),
+                RowDispatch::Matvec => dispatch_mv(enc, mat.ty, n_in, n_out),
+                RowDispatch::Grid(lpr) => {
+                    let tg = mv_tg();
+                    enc.dispatch_thread_groups(
+                        MTLSize::new(((n_out * lpr) as u64).div_ceil(tg), m as u64, 1),
+                        MTLSize::new(tg, 1, 1),
+                    );
+                }
+            }
         };
-        // Single-row matvec for the per-token expert/shared projections.
-        let resnorm = |enc: &metal::ComputeCommandEncoderRef, norm: &NormRef, i: usize| {
-            enc.set_compute_pipeline_state(&resnorm_state);
-            enc.set_buffer(0, Some(y), e(x_at + i * hidden));
-            enc.set_buffer(1, Some(y), e(delta_at + i * hidden));
-            enc.set_buffer(2, Some(y), e(h_at + i * hidden));
+        let norm_rows = |enc: &metal::ComputeCommandEncoderRef,
+                         norm: &NormRef,
+                         offset: usize,
+                         rows: usize,
+                         stage: usize| {
+            if let Some(state) = sandwich_state.as_ref().filter(|_| stage > 0) {
+                enc.set_compute_pipeline_state(state);
+                enc.set_buffer(6, Some(y), e(post_at + (stage - 1) * hidden));
+            } else {
+                enc.set_compute_pipeline_state(&norm_rows_state);
+                enc.set_bytes(6, 4, (&1u32 as *const u32).cast());
+            }
+            enc.set_buffer(0, Some(y), e(x_at + offset));
+            enc.set_buffer(1, Some(y), e(delta_at + offset));
+            enc.set_buffer(2, Some(y), e(h_at + offset));
             enc.set_buffer(3, Some(&gpu.chunks[norm.chunk].buf), norm.off);
             let n = hidden as u32;
             enc.set_bytes(4, 4, &n as *const u32 as *const _);
             enc.set_bytes(5, 4, &req.eps as *const f32 as *const _);
-            enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
+            enc.dispatch_thread_groups(MTLSize::new(rows as u64, 1, 1), MTLSize::new(256, 1, 1));
         };
-        let matvec_row = |enc: &metal::ComputeCommandEncoderRef,
-                          state: &ComputePipelineState,
-                          mat: &MatRef,
-                          n_in: usize,
-                          n_out: usize,
-                          x_off: usize,
-                          y_off: usize| {
-            enc.set_compute_pipeline_state(state);
-            enc.set_buffer(0, Some(&gpu.chunks[mat.chunk].buf), 0);
-            enc.set_buffer(1, Some(y), e(x_off));
-            enc.set_buffer(2, Some(y), e(y_off));
-            let a = n_in as u32;
-            let b = n_out as u32;
-            enc.set_bytes(3, 4, &a as *const u32 as *const _);
-            enc.set_bytes(4, 4, &b as *const u32 as *const _);
-            enc.set_bytes(5, 8, &mat.w_off as *const u64 as *const _);
-            dispatch_mv(enc, mat.ty, n_in, n_out);
-        };
-
         let mut dispatched = 0u64;
         let vdbg = crate::runtime::get().metal_verify_debug;
         for (li, (l, refs)) in req.layers.iter().zip(layers).enumerate() {
@@ -364,6 +661,9 @@ pub(super) fn encode_verify_tokens(
                 enc.end_encoding();
                 cmd.commit();
                 cmd.wait_until_completed();
+                if crate::command::command_failed(cmd) {
+                    return Err("Metal verification layer failed");
+                }
                 // SAFETY: `ensure_arenas(4096, total * 4)` reserved at least
                 // `total` f32 elements in `StorageModeShared` `y_arena`, and
                 // `cmd.wait_until_completed()` retired all GPU writes before
@@ -403,24 +703,7 @@ pub(super) fn encode_verify_tokens(
                 enc = cmd
                     .compute_command_encoder_with_dispatch_type(metal::MTLDispatchType::Concurrent);
             }
-            // h = rmsnorm(x + delta) * attn_norm over ALL rows in ONE
-            // dispatch (norm_rows is residual_norm's body with the row from
-            // the grid, bit-identical per row).
-            enc.set_compute_pipeline_state(&norm_rows_state);
-            enc.set_buffer(0, Some(y), e(x_at));
-            enc.set_buffer(1, Some(y), e(delta_at));
-            enc.set_buffer(2, Some(y), e(h_at));
-            enc.set_buffer(
-                3,
-                Some(&gpu.chunks[refs.attn_norm.chunk].buf),
-                refs.attn_norm.off,
-            );
-            let n = hidden as u32;
-            enc.set_bytes(4, 4, &n as *const u32 as *const _);
-            enc.set_bytes(5, 4, &req.eps as *const f32 as *const _);
-            let one = 1u32;
-            enc.set_bytes(6, 4, &one as *const u32 as *const _);
-            enc.dispatch_thread_groups(MTLSize::new(m as u64, 1, 1), MTLSize::new(256, 1, 1));
+            norm_rows(enc, &refs.attn_norm, 0, m, 2 * li);
             dispatched += 1;
             bar(enc);
 
@@ -560,7 +843,7 @@ pub(super) fn encode_verify_tokens(
                     enc.set_buffer(8, Some(&slots_buf.buf), 0);
                     enc.set_bytes(9, 4, &slot_total as *const u32 as *const _);
                     enc.dispatch_thread_groups(
-                        MTLSize::new((g.d / 4) as u64, g.heads_v as u64, 1),
+                        MTLSize::new((sargs.d / GDN_ROWS_PER_GROUP) as u64, g.heads_v as u64, 1),
                         MTLSize::new(32, 4, 1),
                     );
                     enc.memory_barrier_with_resources(&[y, ssm_buf]);
@@ -580,7 +863,7 @@ pub(super) fn encode_verify_tokens(
                     enc.set_bytes(5, 4, &req.eps as *const f32 as *const _);
                     enc.dispatch_thread_groups(
                         MTLSize::new(g.heads_v as u64, m as u64, 1),
-                        MTLSize::new(g.d as u64, 1, 1),
+                        MTLSize::new(32, 1, 1),
                     );
                     bar(enc);
                     matvec(
@@ -603,15 +886,14 @@ pub(super) fn encode_verify_tokens(
                 matvec(enc, &ts[1], &amats[1], hidden, kv, h_at, k_at);
                 matvec(enc, &ts[2], &amats[2], hidden, kv, h_at, v_at);
                 bar(enc);
-                if hd == 256 && wq_max == wq_out {
-                    // Batched qk_prep: one threadgroup per (head, row); the
-                    // per-row math is qk_prep256's verbatim (prefill's
-                    // kernel), so every row is bit-identical to decode.
+                // Projection rows are packed at wq_out, even when another
+                // layer requested a larger Q scratch allocation.
+                enc.set_buffer(0, Some(y), e(q_at));
+                enc.set_buffer(1, Some(y), e(k_at));
+                enc.set_buffer(2, Some(y), e(v_at));
+                enc.set_buffer(3, Some(&req.cache.buf), 0);
+                if hd == 256 {
                     enc.set_compute_pipeline_state(&qk_prep_batch256_state);
-                    enc.set_buffer(0, Some(y), e(q_at));
-                    enc.set_buffer(1, Some(y), e(k_at));
-                    enc.set_buffer(2, Some(y), e(v_at));
-                    enc.set_buffer(3, Some(&req.cache.buf), 0);
                     let args = QkPrepBatch256Args {
                         n_heads: req.n_heads as u32,
                         n_kv_heads: req.n_kv_heads as u32,
@@ -631,184 +913,99 @@ pub(super) fn encode_verify_tokens(
                         std::mem::size_of::<QkPrepBatch256Args>() as u64,
                         &args as *const QkPrepBatch256Args as *const _,
                     );
-                    let ones = [1.0f32; 256];
-                    let qw = l.q_norm.unwrap_or(&ones);
-                    let kw = l.k_norm.unwrap_or(&ones);
-                    enc.set_bytes(5, (256 * 4) as u64, qw.as_ptr() as *const _);
-                    enc.set_bytes(6, (256 * 4) as u64, kw.as_ptr() as *const _);
-                    enc.set_bytes(7, (rp * 8) as u64, req.rope.as_ptr() as *const _);
                     enc.set_buffer(8, Some(y), e(qn_at));
                     enc.set_buffer(9, Some(y), e(qgate_at));
-                    enc.dispatch_thread_groups(
-                        MTLSize::new((req.n_heads + 2 * req.n_kv_heads) as u64, m as u64, 1),
-                        MTLSize::new(32, 1, 1),
-                    );
                 } else {
-                    for i in 0..m {
-                        let pos = req.pos + i;
-                        if hd == 256 {
-                            enc.set_compute_pipeline_state(&qk_prep256_state);
-                            enc.set_buffer(0, Some(y), e(q_at + i * wq_max));
-                            enc.set_buffer(1, Some(y), e(k_at + i * kv));
-                            enc.set_buffer(2, Some(y), e(v_at + i * kv));
-                            enc.set_buffer(3, Some(&req.cache.buf), 0);
-                            let args = QkPrep256Args {
-                                n_heads: req.n_heads as u32,
-                                n_kv_heads: req.n_kv_heads as u32,
-                                kv_dim: req.kv_dim as u32,
-                                eps: req.eps,
-                                pos: pos as u32,
-                                has_qk_norm: l.q_norm.is_some() as u32,
-                                rot_dim: req.rot_dim as u32,
-                                gate_in_q: l.gate_in_q as u32,
-                                k_base: l.k_off as u64,
-                                v_base: l.v_off as u64,
-                                rope_norm: req.rope_norm as u32,
-                                pad0: 0,
-                            };
-                            enc.set_bytes(
-                                4,
-                                std::mem::size_of::<QkPrep256Args>() as u64,
-                                &args as *const QkPrep256Args as *const _,
-                            );
-                            let ones = [1.0f32; 256];
-                            let qw = l.q_norm.unwrap_or(&ones);
-                            let kw = l.k_norm.unwrap_or(&ones);
-                            enc.set_bytes(5, (256 * 4) as u64, qw.as_ptr() as *const _);
-                            enc.set_bytes(6, (256 * 4) as u64, kw.as_ptr() as *const _);
-                            enc.set_bytes(
-                                7,
-                                (rp * 8) as u64,
-                                req.rope[i * rp..].as_ptr() as *const _,
-                            );
-                            enc.set_buffer(8, Some(y), e(qn_at + i * q_dim));
-                            enc.set_buffer(9, Some(y), e(qgate_at + i * q_dim));
-                            enc.dispatch_thread_groups(
-                                MTLSize::new((req.n_heads + 2 * req.n_kv_heads) as u64, 1, 1),
-                                MTLSize::new(32, 1, 1),
-                            );
-                        } else {
-                            enc.set_compute_pipeline_state(&qk_prep_state);
-                            enc.set_buffer(0, Some(y), e(q_at + i * wq_max));
-                            enc.set_buffer(1, Some(y), e(k_at + i * kv));
-                            enc.set_buffer(2, Some(y), e(v_at + i * kv));
-                            enc.set_buffer(3, Some(&req.cache.buf), 0);
-                            let args = QkPrepArgs {
-                                n_heads: req.n_heads as u32,
-                                n_kv_heads: req.n_kv_heads as u32,
-                                head_dim: hd as u32,
-                                kv_dim: req.kv_dim as u32,
-                                eps: req.eps,
-                                pos: pos as u32,
-                                has_qk_norm: l.q_norm.is_some() as u32,
-                                rot_dim: req.rot_dim as u32,
-                                k_base: l.k_off as u64,
-                                v_base: l.v_off as u64,
-                                has_bias: refs.q_bias.is_some() as u32,
-                                rope_norm: req.rope_norm as u32,
-                            };
-                            enc.set_bytes(
-                                4,
-                                std::mem::size_of::<QkPrepArgs>() as u64,
-                                &args as *const QkPrepArgs as *const _,
-                            );
-                            let ones = [1.0f32; ATTN_HEAD_DIM];
-                            let qw = l.q_norm.unwrap_or(&ones);
-                            let kw = l.k_norm.unwrap_or(&ones);
-                            enc.set_bytes(5, (hd * 4) as u64, qw.as_ptr() as *const _);
-                            enc.set_bytes(6, (hd * 4) as u64, kw.as_ptr() as *const _);
-                            enc.set_bytes(
-                                7,
-                                (rp * 8) as u64,
-                                req.rope[i * rp..].as_ptr() as *const _,
-                            );
-                            let dummy = &gpu.chunks[refs.attn_norm.chunk].buf;
-                            for (index, b) in
-                                [(8u64, &refs.q_bias), (9, &refs.k_bias), (10, &refs.v_bias)]
-                            {
-                                match b {
-                                    Some(r) => {
-                                        enc.set_buffer(index, Some(&gpu.chunks[r.chunk].buf), r.off)
-                                    }
-                                    None => enc.set_buffer(index, Some(dummy), 0),
-                                }
-                            }
-                            enc.dispatch_thread_groups(
-                                MTLSize::new((req.n_heads + 2 * req.n_kv_heads) as u64, 1, 1),
-                                MTLSize::new(32, 1, 1),
-                            );
+                    enc.set_compute_pipeline_state(&qk_prep_batch_state);
+                    let args = QkPrepArgs {
+                        n_heads: req.n_heads as u32,
+                        n_kv_heads: req.n_kv_heads as u32,
+                        head_dim: hd as u32,
+                        kv_dim: req.kv_dim as u32,
+                        eps: req.eps,
+                        pos: req.pos as u32,
+                        has_qk_norm: l.q_norm.is_some() as u32,
+                        rot_dim: req.rot_dim as u32,
+                        k_base: l.k_off as u64,
+                        v_base: l.v_off as u64,
+                        has_bias: refs.q_bias.is_some() as u32,
+                        rope_norm: req.rope_norm as u32,
+                    };
+                    enc.set_bytes(
+                        4,
+                        std::mem::size_of::<QkPrepArgs>() as u64,
+                        &args as *const QkPrepArgs as *const _,
+                    );
+                    let dummy = &gpu.chunks[refs.attn_norm.chunk].buf;
+                    for (index, b) in [(8u64, &refs.q_bias), (9, &refs.k_bias), (10, &refs.v_bias)]
+                    {
+                        match b {
+                            Some(r) => enc.set_buffer(index, Some(&gpu.chunks[r.chunk].buf), r.off),
+                            None => enc.set_buffer(index, Some(dummy), 0),
                         }
                     }
                 }
+                let ones = [1.0f32; 256];
+                let qw = l.q_norm.unwrap_or(&ones);
+                let kw = l.k_norm.unwrap_or(&ones);
+                enc.set_bytes(5, (hd * 4) as u64, qw.as_ptr().cast());
+                enc.set_bytes(6, (hd * 4) as u64, kw.as_ptr().cast());
+                let position = if l.swa_rope { local_at } else { rope_at };
+                enc.set_buffer(7, Some(y), e(position));
+                enc.dispatch_thread_groups(
+                    MTLSize::new((req.n_heads + 2 * req.n_kv_heads) as u64, m as u64, 1),
+                    MTLSize::new(32, 1, 1),
+                );
                 enc.memory_barrier_with_resources(&[y, &req.cache.buf]);
-                if hd == 256 && wq_max == wq_out {
-                    // Batched attend: one threadgroup per (head, row), row r
-                    // covers base + r + 1 positions; attend_rows256 is
-                    // attend_s32_256's body with the row from grid.y.
+
+                // The 256-wide kernel takes a zero-based position. The
+                // 64/128-wide kernels take a count including the current row.
+                let batched = hd != 128 || attend_kernel(hd) == "attend_mv";
+                let rows = if batched { m } else { 1 };
+                let base = req.pos + usize::from(hd != 256);
+                let query = if hd == 256 { qn_at } else { q_at };
+                let threads = if hd == 256 {
                     enc.set_compute_pipeline_state(&attend_rows256_state);
-                    enc.set_buffer(0, Some(&req.cache.buf), 0);
-                    enc.set_buffer(1, Some(&req.cache.buf), 0);
-                    enc.set_buffer(2, Some(y), e(qn_at));
-                    enc.set_buffer(3, Some(y), e(attn_at));
-                    for (index, value) in [
-                        (4u64, req.kv_dim as u32),
-                        (5, hd as u32),
-                        (6, req.pos as u32),
-                        (7, (req.n_heads / req.n_kv_heads.max(1)) as u32),
-                    ] {
-                        enc.set_bytes(index, 4, &value as *const u32 as *const _);
-                    }
-                    enc.set_bytes(8, 4, &req.scale as *const f32 as *const _);
-                    for (index, value) in [(9u64, l.k_off as u64), (10, l.v_off as u64)] {
-                        enc.set_bytes(index, 8, &value as *const u64 as *const _);
-                    }
-                    let heads32 = req.n_heads as u32;
-                    enc.set_bytes(11, 4, &heads32 as *const u32 as *const _);
-                    enc.dispatch_thread_groups(
-                        MTLSize::new(req.n_heads as u64, m as u64, 1),
-                        MTLSize::new(512, 1, 1),
-                    );
+                    let heads = req.n_heads as u32;
+                    enc.set_bytes(11, 4, (&heads as *const u32).cast());
+                    let window = local.filter(|_| l.swa_rope).map_or(0, |p| p.window as u32);
+                    enc.set_bytes(12, 4, (&window as *const u32).cast());
+                    512
                 } else {
-                    for i in 0..m {
-                        let n_pos = (req.pos + i + 1) as u32;
-                        enc.set_buffer(0, Some(&req.cache.buf), 0);
-                        enc.set_buffer(1, Some(&req.cache.buf), 0);
-                        let q_off = if hd == 256 {
-                            qn_at + i * q_dim
-                        } else {
-                            q_at + i * wq_max
-                        };
-                        enc.set_buffer(2, Some(y), e(q_off));
-                        enc.set_buffer(3, Some(y), e(attn_at + i * q_dim));
-                        for (index, value) in [
-                            (4u64, req.kv_dim as u32),
-                            (5, hd as u32),
-                            (6, n_pos),
-                            (7, (req.n_heads / req.n_kv_heads.max(1)) as u32),
-                        ] {
-                            enc.set_bytes(index, 4, &value as *const u32 as *const _);
-                        }
-                        enc.set_bytes(8, 4, &req.scale as *const f32 as *const _);
-                        for (index, value) in [(9u64, l.k_off as u64), (10, l.v_off as u64)] {
-                            enc.set_bytes(index, 8, &value as *const u64 as *const _);
-                        }
-                        if hd == 256 {
-                            enc.set_compute_pipeline_state(&attend256_state);
-                            enc.dispatch_thread_groups(
-                                MTLSize::new(req.n_heads as u64, 1, 1),
-                                MTLSize::new(512, 1, 1),
-                            );
-                        } else {
-                            enc.set_compute_pipeline_state(&attend_state);
-                            enc.dispatch_thread_groups(
-                                MTLSize::new(req.n_heads as u64, 1, 1),
-                                MTLSize::new(attend_tg(), 1, 1),
-                            );
-                        }
+                    enc.set_compute_pipeline_state(&attend_state);
+                    if hd == 128 && batched && req.pos + m <= 32 {
+                        32
+                    } else {
+                        attend_tg(hd)
                     }
+                };
+                enc.set_buffer(0, Some(&req.cache.buf), 0);
+                enc.set_buffer(1, Some(&req.cache.buf), 0);
+                for (index, value) in [
+                    (4u64, req.kv_dim as u32),
+                    (5, hd as u32),
+                    (7, (req.n_heads / req.n_kv_heads) as u32),
+                ] {
+                    enc.set_bytes(index, 4, &value as *const u32 as *const _);
+                }
+                enc.set_bytes(8, 4, &req.scale as *const f32 as *const _);
+                for (index, value) in [(9u64, l.k_off as u64), (10, l.v_off as u64)] {
+                    enc.set_bytes(index, 8, &value as *const u64 as *const _);
+                }
+                for i in (0..m).step_by(rows) {
+                    let pos = (base + i) as u32;
+                    enc.set_buffer(2, Some(y), e(query + i * q_dim));
+                    enc.set_buffer(3, Some(y), e(attn_at + i * q_dim));
+                    enc.set_bytes(6, 4, (&pos as *const u32).cast());
+                    enc.dispatch_thread_groups(
+                        MTLSize::new(req.n_heads as u64, rows as u64, 1),
+                        MTLSize::new(threads, 1, 1),
+                    );
                 }
                 bar(enc);
+                dispatched += 4 + (m / rows) as u64;
                 if l.gate_in_q && hd == 256 {
+                    dispatched += 1;
                     enc.set_compute_pipeline_state(&gate_mul_state);
                     enc.set_buffer(0, Some(y), e(attn_at));
                     enc.set_buffer(1, Some(y), e(qgate_at));
@@ -836,21 +1033,20 @@ pub(super) fn encode_verify_tokens(
                     }
                 } else {
                     matvec(enc, &ts[3], &amats[3], q_dim, hidden, attn_at, delta_at);
+                    dispatched += 1;
                 }
                 bar(enc);
-                dispatched += 6 + 2 * m as u64;
             }
 
-            // The FFN half: resnorm+router+top-k fused per token
-            // (resnorm_router - decode_token's default moe_plain path, so
-            // the router logits are bit-identical to plain decode; a
-            // matvec_f32+topk pair rounds differently and flips near-tie
-            // expert picks). The barrier is load-bearing. Dense layers take
-            // the plain resnorm first (resnorm_router is MoE-only).
-            if matches!(&refs.ffn, FfnRefs::Dense { .. }) {
-                for i in 0..m {
-                    resnorm(enc, &refs.ffn_norm, i);
-                }
+            let last_expert_row = last_only(li);
+            let projected = projected.as_ref().filter(|_| !last_expert_row);
+            // With a matrix router the normalized activations feed a
+            // second dispatch. The small vector path folds both into one.
+            let first = if final_geglu(li) { m - 1 } else { 0 };
+            let offset = first * hidden;
+            if projected.is_some() || matches!(&refs.ffn, FfnRefs::Dense { .. }) {
+                norm_rows(enc, &refs.ffn_norm, offset, m - first, 2 * li + 1);
+                dispatched += 1;
                 bar(enc);
             }
             // Debug kill switch, mirrors the CPU path's MOE_ZERO: zero the
@@ -870,68 +1066,55 @@ pub(super) fn encode_verify_tokens(
                 continue;
             }
             match &refs.ffn {
-                FfnRefs::Dense {
-                    mats,
-                    states,
-                    ffn_dim,
-                    sw_fused,
-                } => {
-                    for i in 0..m {
-                        matvec_row(
-                            enc,
-                            &states[0],
-                            &mats[0],
-                            hidden,
-                            *ffn_dim,
-                            h_at + i * hidden,
-                            gate_at,
-                        );
-                        matvec_row(
-                            enc,
-                            &states[1],
-                            &mats[1],
-                            hidden,
-                            *ffn_dim,
-                            h_at + i * hidden,
-                            up_at,
-                        );
-                        bar(enc);
-                        if !*sw_fused {
-                            enc.set_compute_pipeline_state(&swiglu_state);
-                            enc.set_buffer(0, Some(y), e(gate_at));
-                            enc.set_buffer(1, Some(y), e(up_at));
-                            let n = *ffn_dim as u32;
-                            enc.set_bytes(2, 4, &n as *const u32 as *const _);
-                            enc.dispatch_thread_groups(
-                                MTLSize::new((n as u64).div_ceil(256), 1, 1),
-                                MTLSize::new(256, 1, 1),
-                            );
-                            bar(enc);
-                            matvec_row(
-                                enc,
-                                &states[2],
-                                &mats[2],
-                                *ffn_dim,
-                                hidden,
-                                gate_at,
-                                delta_at + i * hidden,
-                            );
-                            dispatched += 4;
-                        } else {
-                            enc.set_buffer(8, Some(y), e(up_at));
-                            matvec_row(
-                                enc,
-                                &states[2],
-                                &mats[2],
-                                *ffn_dim,
-                                hidden,
-                                gate_at,
-                                delta_at + i * hidden,
-                            );
-                            dispatched += 3;
-                        }
-                        bar(enc);
+                FfnRefs::Dense { mats, ffn_dim, .. } => {
+                    let rows = t_dense[li]
+                        .as_ref()
+                        .expect("dense projections not resolved");
+                    rows.activation.bind_up(enc, gpu, &mats[1]);
+                    matvec(
+                        enc,
+                        &rows.gate,
+                        &mats[0],
+                        hidden,
+                        *ffn_dim,
+                        h_at + offset,
+                        gate_at,
+                    );
+                    if let Some(up) = &rows.up {
+                        matvec(enc, up, &mats[1], hidden, *ffn_dim, h_at, up_at);
+                        dispatched += 1;
                     }
+                    bar(enc);
+                    if rows.activation == DenseActivation::Separate {
+                        enc.set_compute_pipeline_state(if l.gelu {
+                            &gpu.pipelines[&("geglu_tanh", 1, 1)]
+                        } else {
+                            &swiglu_state
+                        });
+                        enc.set_buffer(0, Some(y), e(gate_at));
+                        enc.set_buffer(1, Some(y), e(up_at));
+                        let n = (m * *ffn_dim) as u32;
+                        enc.set_bytes(2, 4, &n as *const u32 as *const _);
+                        enc.dispatch_thread_groups(
+                            MTLSize::new((n as u64).div_ceil(256), 1, 1),
+                            MTLSize::new(256, 1, 1),
+                        );
+                        bar(enc);
+                        dispatched += 1;
+                    } else if rows.activation == DenseActivation::Down {
+                        enc.set_buffer(8, Some(y), e(up_at));
+                    }
+                    matvec(
+                        enc,
+                        &rows.down,
+                        &mats[2],
+                        *ffn_dim,
+                        hidden,
+                        gate_at,
+                        delta_at + offset,
+                    );
+                    dispatched += 2;
+                    bar(enc);
                 }
                 FfnRefs::Moe {
                     router,
@@ -951,25 +1134,41 @@ pub(super) fn encode_verify_tokens(
                     gu_dual: _,
                     down_tail: _,
                 } => {
+                    let offset = if last_expert_row { (m - 1) * hidden } else { 0 };
+                    let m = if last_expert_row { 1 } else { m };
+                    let x_at = x_at + offset;
+                    let delta_at = delta_at + offset;
+                    let width = if last_expert_row && hidden % 16 == 0 {
+                        128u32
+                    } else if mats[0].kernel == "matvec_expert_q4_k_mv" {
+                        router_width
+                    } else {
+                        32
+                    };
                     let n_slots = *n_used + shared.is_some() as usize;
-                    // Stage 1: FFN resnorm + router matvec + gating top-k over
-                    // ALL rows in ONE dispatch (resnorm_router_rows is
-                    // resnorm_router's body with the row from grid.y, so every
-                    // row is bit-identical to decode's fused router).
-                    enc.set_compute_pipeline_state(&resnorm_router_rows_state);
-                    enc.set_buffer(0, Some(y), e(x_at));
-                    enc.set_buffer(1, Some(y), e(delta_at));
-                    enc.set_buffer(2, Some(y), e(h_at));
-                    enc.set_buffer(
-                        3,
-                        Some(&gpu.chunks[refs.ffn_norm.chunk].buf),
-                        refs.ffn_norm.off,
-                    );
-                    let hd = hidden as u32;
-                    enc.set_bytes(4, 4, &hd as *const u32 as *const _);
-                    enc.set_bytes(5, 4, &req.eps as *const f32 as *const _);
-                    enc.set_buffer(6, Some(&gpu.chunks[router.chunk].buf), 0);
-                    enc.set_bytes(7, 8, &router.w_off as *const u64 as *const _);
+                    if let Some((router_mm, select)) = projected {
+                        matvec(enc, router_mm, router, hidden, *n_expert, h_at, logits_at);
+                        bar(enc);
+                        enc.set_compute_pipeline_state(select);
+                        enc.set_buffer(0, Some(y), e(logits_at));
+                        dispatched += 1;
+                    } else {
+                        enc.set_compute_pipeline_state(&resnorm_router_rows_state);
+                        enc.set_buffer(0, Some(y), e(x_at));
+                        enc.set_buffer(1, Some(y), e(delta_at));
+                        enc.set_buffer(2, Some(y), e(h_at));
+                        enc.set_buffer(
+                            3,
+                            Some(&gpu.chunks[refs.ffn_norm.chunk].buf),
+                            refs.ffn_norm.off,
+                        );
+                        let hd = hidden as u32;
+                        enc.set_bytes(4, 4, &hd as *const u32 as *const _);
+                        enc.set_bytes(5, 4, &req.eps as *const f32 as *const _);
+                        enc.set_buffer(6, Some(&gpu.chunks[router.chunk].buf), 0);
+                        enc.set_bytes(7, 8, &router.w_off as *const u64 as *const _);
+                        enc.set_bytes(16, 4, &width as *const u32 as *const _);
+                    }
                     enc.set_buffer(8, Some(y), e(ids_at));
                     enc.set_buffer(9, Some(y), e(wts_at));
                     let n = *n_expert as u32;
@@ -987,7 +1186,7 @@ pub(super) fn encode_verify_tokens(
                     enc.set_bytes(15, 4, &(max_slots as u32) as *const u32 as *const _);
                     enc.dispatch_thread_groups(
                         MTLSize::new(1, m as u64, 1),
-                        MTLSize::new(256, 1, 1),
+                        MTLSize::new(if projected.is_some() { 32 } else { 256 }, 1, 1),
                     );
                     bar(enc);
                     // Stage 2: gate/up. Every row is independent (per-row
@@ -1020,7 +1219,7 @@ pub(super) fn encode_verify_tokens(
                         // expert slots (per-output math identical to the
                         // per-row indexed dispatches).
                         for (mi, y_off) in [gate_at, up_at].into_iter().enumerate() {
-                            enc.set_compute_pipeline_state(&rs[mi]);
+                            enc.set_compute_pipeline_state(&rs[mi].state);
                             enc.set_buffer(0, Some(&gpu.chunks[mats[mi].chunk].buf), 0);
                             enc.set_buffer(1, Some(y), e(h_at));
                             enc.set_buffer(2, Some(y), e(y_off));
@@ -1042,16 +1241,7 @@ pub(super) fn encode_verify_tokens(
                                 std::mem::size_of::<GpuIdxArgs>() as u64,
                                 &idx as *const GpuIdxArgs as *const _,
                             );
-                            enc.dispatch_thread_groups(
-                                MTLSize::new(
-                                    ((*expert_ffn * *n_used * m) as u64
-                                        * lanes_per_row(mats[mi].ty, hidden) as u64)
-                                        .div_ceil(128),
-                                    1,
-                                    1,
-                                ),
-                                MTLSize::new(128, 1, 1),
-                            );
+                            rs[mi].dispatch(enc);
                         }
                     } else {
                         for i in 0..m {
@@ -1081,7 +1271,7 @@ pub(super) fn encode_verify_tokens(
                                 std::mem::size_of::<GpuIdxArgs>() as u64,
                                 &idx as *const GpuIdxArgs as *const _,
                             );
-                            dispatch_mv_indexed(enc, mats[0].ty, hidden, *expert_ffn, *n_used);
+                            dispatch_mv_indexed(enc, &mats[0], hidden, *expert_ffn, *n_used);
                             enc.set_compute_pipeline_state(&states[1]);
                             enc.set_buffer(0, Some(&gpu.chunks[mats[1].chunk].buf), 0);
                             enc.set_buffer(1, Some(y), e(x_off));
@@ -1104,7 +1294,7 @@ pub(super) fn encode_verify_tokens(
                                 std::mem::size_of::<GpuIdxArgs>() as u64,
                                 &idx as *const GpuIdxArgs as *const _,
                             );
-                            dispatch_mv_indexed(enc, mats[1].ty, hidden, *expert_ffn, *n_used);
+                            dispatch_mv_indexed(enc, &mats[1], hidden, *expert_ffn, *n_used);
                         }
                     }
                     bar(enc);
@@ -1140,7 +1330,7 @@ pub(super) fn encode_verify_tokens(
                         if *sw_fused {
                             enc.set_buffer(8, Some(y), e(up_at));
                         }
-                        enc.set_compute_pipeline_state(&rs[2]);
+                        enc.set_compute_pipeline_state(&rs[2].state);
                         enc.set_buffer(0, Some(&gpu.chunks[mats[2].chunk].buf), 0);
                         enc.set_buffer(1, Some(y), e(gate_at));
                         enc.set_buffer(2, Some(y), e(downo_at));
@@ -1162,16 +1352,7 @@ pub(super) fn encode_verify_tokens(
                             std::mem::size_of::<GpuIdxArgs>() as u64,
                             &idx as *const GpuIdxArgs as *const _,
                         );
-                        enc.dispatch_thread_groups(
-                            MTLSize::new(
-                                ((hidden * *n_used * m) as u64
-                                    * lanes_per_row(mats[2].ty, *expert_ffn) as u64)
-                                    .div_ceil(128),
-                                1,
-                                1,
-                            ),
-                            MTLSize::new(128, 1, 1),
-                        );
+                        rs[2].dispatch(enc);
                     } else {
                         for i in 0..m {
                             let ids_off = ids_at + i * max_slots;
@@ -1203,7 +1384,7 @@ pub(super) fn encode_verify_tokens(
                                 std::mem::size_of::<GpuIdxArgs>() as u64,
                                 &idx as *const GpuIdxArgs as *const _,
                             );
-                            dispatch_mv_indexed(enc, mats[2].ty, *expert_ffn, hidden, *n_used);
+                            dispatch_mv_indexed(enc, &mats[2], *expert_ffn, hidden, *n_used);
                         }
                     }
                     // The shared expert's down projection as one TILE matvec
@@ -1253,28 +1434,40 @@ pub(super) fn encode_verify_tokens(
                         MTLSize::new(256, 1, 1),
                     );
                     bar(enc);
-                    dispatched += 4 + 3 * m as u64;
+                    // Router selection and combine each dispatch once.
+                    let matrix_calls = if t_moe_rows[li].is_some() {
+                        1
+                    } else {
+                        m as u64
+                    };
+                    let shared_calls = u64::from(shared.is_some());
+                    dispatched += 2
+                        + 3 * (matrix_calls + shared_calls)
+                        + u64::from(!*sw_fused) * (1 + shared_calls)
+                        + u64::from(shared_gate.is_some());
                 }
             }
         }
-        // Final norm over ALL rows in one dispatch (norm_rows), then the
-        // head over all rows and a per-row argmax.
-        enc.set_compute_pipeline_state(&norm_rows_state);
-        enc.set_buffer(0, Some(y), e(x_at));
-        enc.set_buffer(1, Some(y), e(delta_at));
-        enc.set_buffer(2, Some(y), e(h_at));
-        enc.set_buffer(3, Some(&gpu.chunks[out_norm.chunk].buf), out_norm.off);
-        let n = hidden as u32;
-        enc.set_bytes(4, 4, &n as *const u32 as *const _);
-        enc.set_bytes(5, 4, &req.eps as *const f32 as *const _);
-        let one = 1u32;
-        enc.set_bytes(6, 4, &one as *const u32 as *const _);
-        enc.dispatch_thread_groups(MTLSize::new(m as u64, 1, 1), MTLSize::new(256, 1, 1));
+        // Prompt prefill normalizes and projects only the last row. Earlier
+        // rows have already populated all attention and recurrent caches.
+        let last = (m - output_rows) * hidden;
+        norm_rows(enc, &out_norm, last, output_rows, 2 * layers.len());
         dispatched += 1;
         bar(enc);
-        matvec(enc, &t_out, &out_mat, hidden, vocab, h_at, out_logits_at);
-        bar(enc);
-        for i in 0..m {
+        matvec(
+            enc,
+            &t_out,
+            &out_mat,
+            hidden,
+            vocab,
+            h_at + last,
+            out_logits_at,
+        );
+        let winners = if verify { m } else { 0 };
+        if verify {
+            bar(enc);
+        }
+        for i in 0..winners {
             let slot = amax_at + i * (64 * 2 + 1);
             enc.set_compute_pipeline_state(&argmax_state);
             enc.set_buffer(0, Some(y), e(out_logits_at + i * vocab));
@@ -1298,10 +1491,21 @@ pub(super) fn encode_verify_tokens(
         cmd.commit();
         cmd.wait_until_completed();
         note_gpu_times(cmd);
-        gpu_failed.set(crate::command::command_failed(cmd));
         WAIT_NS.fetch_add(t_wait.elapsed().as_nanos() as u64, Ordering::Relaxed);
         CALLS.fetch_add(1, Ordering::Relaxed);
-        DISPATCHES.fetch_add(dispatched + 2, Ordering::Relaxed);
+        DISPATCHES.fetch_add(dispatched + 1 + 2 * winners as u64, Ordering::Relaxed);
+        if crate::command::command_failed(cmd) {
+            return Err("Metal multi-row command failed");
+        }
+        if !verify {
+            // SAFETY: the command completed and the arena reserves exactly
+            // one output row for prompt prefill at this f32 offset.
+            let logits = unsafe {
+                let yp = gpu.y_arena.contents() as *const f32;
+                std::slice::from_raw_parts(yp.add(out_logits_at), vocab).to_vec()
+            };
+            return Ok(TokenOut::Logits(logits));
+        }
 
         let mut argmax = Vec::with_capacity(m);
         let mut hidden_rows = vec![0f32; m * hidden];
@@ -1316,13 +1520,10 @@ pub(super) fn encode_verify_tokens(
             }
             std::ptr::copy_nonoverlapping(yp.add(h_at), hidden_rows.as_mut_ptr(), m * hidden);
         }
-        TokenOut::Rows {
+        Ok(TokenOut::Rows {
             argmax,
             hidden: hidden_rows,
-        }
+        })
     });
-    if gpu_failed.get() {
-        return None;
-    }
     Some(out)
 }

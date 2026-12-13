@@ -61,8 +61,26 @@ pub struct SwarmMember {
     /// Worker Studio URL, empty for local execution.
     #[serde(default)]
     pub worker: String,
+    /// A named computer whose approved connection may currently be offline.
+    /// A name without a route is never permission to run the agent locally.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub worker_name: String,
     #[serde(default)]
     pub worker_project: String,
+    /// A text-only model gets the task and role without workspace tools.
+    #[serde(default)]
+    pub model_only: bool,
+}
+
+impl SwarmMember {
+    pub fn inference_only(&self) -> bool {
+        self.model_only
+            || (!self.worker.is_empty()
+                && reqwest::Url::parse(&self.worker).ok().is_some_and(|url| {
+                    url.host_str()
+                        .is_some_and(|host| host.ends_with(".joined.allpaka.invalid"))
+                }))
+    }
 }
 
 /// Where the session's turn loop stands. The wire names are the lowercase
@@ -109,8 +127,12 @@ pub struct SwarmReport {
     pub model: String,
     #[serde(default)]
     pub worker: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub worker_name: String,
     #[serde(default)]
     pub worker_project: String,
+    #[serde(default)]
+    pub model_only: bool,
     #[serde(default = "default_swarm_rounds")]
     pub round: u8,
     #[serde(default)]
@@ -126,6 +148,29 @@ pub struct SwarmReport {
     pub error: Option<String>,
 }
 
+/// A directed message is always addressed by the coordinator. Model output is
+/// plain text and can never select a worker, a provider or a tool.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DialogueKind {
+    Question,
+    Answer,
+    Revision,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SwarmPost {
+    pub round: u8,
+    pub kind: DialogueKind,
+    pub from: String,
+    /// None for a member's final revision to the synthesizer.
+    pub to: Option<String>,
+    pub status: MemberStatus,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Swarm settings: who investigates in parallel, how many waves, who merges.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SwarmConfig {
@@ -134,11 +179,18 @@ pub struct SwarmConfig {
     /// Waves of member passes. Wave 2 sees the other members' wave-1 reports.
     #[serde(default = "default_swarm_rounds")]
     pub rounds: u8,
+    /// After research, each participant asks a peer and answers another.
+    /// Old rosters keep their original cost and data-sharing behavior.
+    #[serde(default)]
+    pub dialogue_rounds: u8,
     /// Empty means "use the session provider/model" for the merge pass.
     #[serde(default)]
     pub synthesis_provider: String,
     #[serde(default)]
     pub synthesis_model: String,
+    /// Reuse a roster member's model and machine for the final synthesis.
+    #[serde(default)]
+    pub synthesis_member: String,
     /// One adversarial pass over the merged draft before it is shown.
     #[serde(default)]
     pub critic: bool,
@@ -154,8 +206,10 @@ impl Default for SwarmConfig {
         Self {
             members: vec![],
             rounds: default_swarm_rounds(),
+            dialogue_rounds: 0,
             synthesis_provider: String::new(),
             synthesis_model: String::new(),
+            synthesis_member: String::new(),
             critic: false,
             max_steps_per_member: default_swarm_steps(),
             report_bytes: default_swarm_report_bytes(),
@@ -163,9 +217,24 @@ impl Default for SwarmConfig {
     }
 }
 impl SwarmConfig {
-    /// Provider requests one swarm turn costs: members × waves + merge (+critic).
+    pub fn synthesizer(&self) -> Option<&SwarmMember> {
+        self.members.iter().find(|member| {
+            !self.synthesis_member.is_empty() && member.label == self.synthesis_member
+        })
+    }
+
+    /// Minimum calls for a successful full roster without tool continuations.
     pub fn request_count(&self) -> usize {
-        self.members.len() * self.rounds.max(1) as usize + 1 + usize::from(self.critic)
+        let dialogue =
+            2 * usize::from(self.dialogue_rounds) + usize::from(self.dialogue_rounds > 0);
+        self.members.len() * (self.rounds.max(1) as usize + dialogue) + 1 + usize::from(self.critic)
+    }
+
+    pub fn max_request_count(&self) -> usize {
+        self.request_count()
+            + self.members.iter().filter(|m| !m.inference_only()).count()
+                * self.rounds.max(1) as usize
+                * self.max_steps_per_member
     }
 }
 fn default_swarm_rounds() -> u8 {
@@ -405,6 +474,14 @@ pub struct Message {
     /// Per-agent reports of a Swarm-mode turn. Never sent to a provider.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub swarm: Vec<SwarmReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub swarm_dialogue: Vec<SwarmPost>,
+    /// A single-member retry replaces one report without replaying the team.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dialogue_superseded: bool,
+    /// Imported reports are evidence, never executable worker routes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub imported_reports: bool,
     pub role: String,
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -447,6 +524,15 @@ pub struct ContextBudget {
     pub truncated: bool,
 }
 impl Message {
+    pub(crate) fn stop_dialogue(&mut self, reason: &str) {
+        for post in &mut self.swarm_dialogue {
+            if post.status.unfinished() {
+                post.status = MemberStatus::Cancelled;
+                post.error = Some(reason.into());
+            }
+        }
+    }
+
     pub fn text(role: &str, content: impl Into<String>) -> Self {
         Self {
             role: role.into(),
@@ -545,6 +631,10 @@ pub struct Session {
     pub compaction: Option<Compaction>,
     pub title: String,
     pub messages: Vec<Message>,
+    /// Imported history is inert. Mark the immutable prefix on the session so
+    /// that ordinary report messages round-trip without changing their data.
+    #[serde(default)]
+    pub imported_messages: usize,
     #[serde(default)]
     pub bookmarks: Vec<Bookmark>,
     pub settings: Settings,
@@ -644,6 +734,7 @@ impl Session {
             compaction: None,
             title: "Новый чат".into(),
             messages: vec![],
+            imported_messages: 0,
             bookmarks: vec![],
             settings,
             status: SessionStatus::Idle,

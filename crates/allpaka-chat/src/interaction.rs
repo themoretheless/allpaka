@@ -104,10 +104,13 @@ impl Broker {
         request_id: &str,
     ) -> oneshot::Receiver<InteractionReply> {
         let (tx, rx) = oneshot::channel();
-        self.waiters.lock().unwrap().insert(
-            waiter_key(session_id, request_id),
-            (session_id.to_owned(), tx),
-        );
+        self.waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                waiter_key(session_id, request_id),
+                (session_id.to_owned(), tx),
+            );
         rx
     }
 
@@ -119,7 +122,10 @@ impl Broker {
     }
 
     pub(crate) fn cancel_waiters(&self, session_id: &str) {
-        let mut waiters = self.waiters.lock().unwrap();
+        let mut waiters = self
+            .waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let keys: Vec<String> = waiters
             .iter()
             .filter(|(_, (sid, _))| sid == session_id)
@@ -136,7 +142,10 @@ impl Broker {
 
     pub(crate) fn clear_session(&self, session_id: &str) {
         self.cancel_waiters(session_id);
-        self.session_allowlist.lock().unwrap().remove(session_id);
+        self.session_allowlist
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id);
     }
 
     pub(crate) fn deliver(
@@ -337,7 +346,11 @@ pub(crate) async fn request_approval_if_needed(
     if !requires_approval(policy, tool, args) {
         return Ok(());
     }
-    let session_id = s.lock().unwrap().id.clone();
+    let session_id = s
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .id
+        .clone();
     if app.interactions.is_session_approved(&session_id, tool) {
         return Ok(());
     }
@@ -359,7 +372,7 @@ pub(crate) async fn request_approval_if_needed(
         is_question: false,
     };
     {
-        let mut state = s.lock().unwrap();
+        let mut state = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         state.pending_approval = Some(PendingApproval {
             id: request_id.clone(),
             tool: tool.to_owned(),
@@ -438,7 +451,7 @@ pub(crate) async fn ask_user_question(app: &App, s: &SharedSession, args: &Value
     }
 
     let (session_id, mode) = {
-        let state = s.lock().unwrap();
+        let state = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         (state.id.clone(), state.settings.mode)
     };
     if !matches!(mode, Mode::Plan | Mode::Auto | Mode::Goal) {
@@ -454,7 +467,7 @@ pub(crate) async fn ask_user_question(app: &App, s: &SharedSession, args: &Value
         is_question: true,
     };
     {
-        let mut state = s.lock().unwrap();
+        let mut state = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         state.pending_question = Some(PendingQuestion {
             id: request_id.clone(),
             questions: items.clone(),
@@ -498,7 +511,12 @@ pub(crate) async fn respond_api(
     AxumPath(id): AxumPath<String>,
     Json(input): Json<InteractionInput>,
 ) -> ApiResult<Value> {
-    if !app.sessions.lock().unwrap().contains_key(&id) {
+    if !app
+        .sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&id)
+    {
         return Err(not_found("Conversation not found"));
     }
     if input.request_id.trim().is_empty() || input.request_id.len() > 100 {

@@ -1,17 +1,11 @@
-//! Whole-token decode: one command buffer carries every layer from the
-//! embedded token to logits or argmax, plus the on-device greedy chain.
+//! Whole-token decode, short prefill, and on-device greedy chains.
+//!
+//! Routing and expert selection stay on the GPU. Early submission lets
+//! the GPU start while the host encodes later layers.
+//! The host waits only at the end of the token or greedy chain.
 
 use super::*;
 
-/// A whole decode token - every layer's attention AND FFN, ending with the
-/// output projection - as ONE command buffer with ONE wait.
-///
-/// The CPU's remaining role per token is: stage the embedding, encode, wait,
-/// argmax. Routing runs on the GPU (softmax_topk), and the expert matmuls
-/// dispatch INDEXED - the grid covers `n_used` expert slots whose ids only
-/// ever exist in GPU memory. By the GPU's own clock, the per-buffer driver
-/// scheduling plus round-trip idle this replaces was ~24 ms of a 74 ms
-/// 235B token.
 /// A resolved GDN branch's weights for the whole-token encoders
 /// (decode_token and the speculative multi-token verify).
 #[derive(Clone)]
@@ -106,6 +100,7 @@ pub(super) fn resolve_decode_layers(
             GgmlType::Q6K => 10,
             GgmlType::MlxQ4 => 11,
             GgmlType::MlxQ8 => 12,
+            GgmlType::Iq4Nl => 13,
             GgmlType::Other(v) => 100 + v as u64,
         }
     }
@@ -139,6 +134,7 @@ pub(super) fn resolve_decode_layers(
         mix(&mut h, l.wo.1.as_ptr() as u64);
         mix(&mut h, l.wo.2 as u64);
         mix(&mut h, l.gate_in_q as u64);
+        mix(&mut h, l.gelu as u64);
         mix(&mut h, l.q_bias.map_or(0, |b| b.as_ptr() as u64));
         mix(&mut h, l.k_bias.map_or(0, |b| b.as_ptr() as u64));
         mix(&mut h, l.v_bias.map_or(0, |b| b.as_ptr() as u64));
@@ -318,7 +314,7 @@ pub(super) fn resolve_decode_layers(
                     let lpr = lanes_per_row(mat.ty, n_in);
                     let wait = normflag && i < 3;
                     mat_states.push(
-                        gpu.pipeline_wait(mat.kernel, 1, lpr, false, false, wait)?
+                        gpu.pipeline_wait(mat.vector_kernel(n_in), 1, lpr, false, false, wait)?
                             .to_owned(),
                     );
                 }
@@ -350,25 +346,42 @@ pub(super) fn resolve_decode_layers(
                             | "matvec_q8_0_mv"
                     )
                 };
-                let sw_fused = sw_capable(mats[2].kernel) && sw_fuse_env;
+                let activation = if l.gelu {
+                    if mats[0].ty == GgmlType::Q5_0
+                        && mats[1].ty == GgmlType::Q5_0
+                        && hidden % 32 == 0
+                        && lanes_per_row(GgmlType::Q5_0, hidden) >= 8
+                    {
+                        DenseActivation::GateUp
+                    } else {
+                        DenseActivation::Separate
+                    }
+                } else if sw_capable(mats[2].kernel) && sw_fuse_env {
+                    DenseActivation::Down
+                } else if mats[0].kernel == "matvec_q4_k_mv"
+                    && mats[1].kernel == "matvec_q4_k_mv"
+                    && lanes_per_row(mats[0].ty, hidden) == 16
+                {
+                    DenseActivation::GateUp
+                } else {
+                    DenseActivation::Separate
+                };
                 let mut states = Vec::with_capacity(3);
                 for (i, (mat, n_in)) in mats.iter().zip([hidden, hidden, gate.2]).enumerate() {
                     let lpr = lanes_per_row(mat.ty, n_in);
-                    let swiglu = i == 2 && sw_fused;
+                    let swiglu = i == 2 && activation == DenseActivation::Down;
                     if swiglu && debug_qkv() {
                         eprintln!("debug-qkv: decode swiglu-fold on {}", mat.kernel);
                     }
-                    states.push(
-                        gpu.pipeline_full(mat.kernel, 1, lpr, false, swiglu)?
-                            .to_owned(),
-                    );
+                    let kernel = activation.kernel(mat, i, l.gelu && mats[0].ty == GgmlType::Q5_0);
+                    states.push(gpu.pipeline_full(kernel, 1, lpr, false, swiglu)?.to_owned());
                 }
                 max_ffn = max_ffn.max(gate.2);
                 FfnRefs::Dense {
                     mats,
                     states: states.try_into().ok()?,
                     ffn_dim: gate.2,
-                    sw_fused,
+                    activation,
                 }
             }
             TokenFfn::Moe {
@@ -384,7 +397,10 @@ pub(super) fn resolve_decode_layers(
                 shared_gate,
             } => {
                 why!(
-                    router.0 != GgmlType::F32 || router.2 > 256 || *n_used > 16,
+                    router.0 != GgmlType::F32
+                        || router.2 > 256
+                        || *n_used == 0
+                        || *n_used > 16.min(router.2),
                     "router shape"
                 );
                 why!(
@@ -392,9 +408,25 @@ pub(super) fn resolve_decode_layers(
                     "shared gate without shared expert"
                 );
                 let router_ref = resolve_f32_or_decline("router", router.1, hidden, dbg, gpu)?;
+                let mut mats = [
+                    resolve_or_decline("ffn.gate", gate.0, gate.1, dbg, gpu)?,
+                    resolve_or_decline("ffn.up", up.0, up.1, dbg, gpu)?,
+                    resolve_or_decline("ffn.down", down.0, down.1, dbg, gpu)?,
+                ];
+                // The router is sensitive to rounding in the preceding
+                // experts. Keep plain Q4_K experts on the same reductions
+                // as the attention projections, for decode and row batches.
+                let ordered = shared.is_none()
+                    && mats[0].kernel == "matvec_q4_k_mv"
+                    && mats[1].kernel == "matvec_q4_k_mv"
+                    && matches!(mats[2].kernel, "matvec_q4_k_mv" | "matvec_q6_k_mv");
                 let router_state = gpu
                     .pipeline_wait(
-                        "matvec_f32",
+                        if ordered {
+                            "matvec_router_f32"
+                        } else {
+                            "matvec_f32"
+                        },
                         1,
                         lanes_per_row(GgmlType::F32, hidden),
                         false,
@@ -402,11 +434,6 @@ pub(super) fn resolve_decode_layers(
                         normflag,
                     )?
                     .to_owned();
-                let mats = [
-                    resolve_or_decline("ffn.gate", gate.0, gate.1, dbg, gpu)?,
-                    resolve_or_decline("ffn.up", up.0, up.1, dbg, gpu)?,
-                    resolve_or_decline("ffn.down", down.0, down.1, dbg, gpu)?,
-                ];
                 let n_expert = router.2;
                 let strides = [
                     (gate.1.len() / n_expert) as u64,
@@ -416,7 +443,6 @@ pub(super) fn resolve_decode_layers(
                 let mut states = Vec::with_capacity(3);
                 let n_outs = [*expert_ffn, *expert_ffn, hidden];
                 let mut sw_fused = false;
-                let mut gu_kernels = [""; 2];
                 let sw_capable = |k: &str| {
                     matches!(
                         k,
@@ -427,6 +453,8 @@ pub(super) fn resolve_decode_layers(
                             | "matvec_q5_k_mv"
                             | "matvec_q6_k"
                             | "matvec_q6_k_mv"
+                            | "matvec_expert_q4_k_mv"
+                            | "matvec_expert_q6_k_mv"
                             | "matvec_q8_0"
                             | "matvec_q8_0_mv"
                     )
@@ -437,25 +465,15 @@ pub(super) fn resolve_decode_layers(
                     None => true,
                 };
                 for (i, ((mat, n_in), n_out)) in mats
-                    .iter()
+                    .iter_mut()
                     .zip([hidden, hidden, *expert_ffn])
                     .zip(n_outs)
                     .enumerate()
                 {
                     let lpr = lanes_per_row(mat.ty, n_in);
-                    let nr0 = (32 / lpr).max(1);
-                    let kernel = match mat.kernel {
-                        "matvec_q2_k_mv" if n_out % nr0 != 0 => "matvec_q2_k",
-                        "matvec_q3_k_mv" if n_out % 2 != 0 => "matvec_q3_k",
-                        "matvec_q4_k_mv" if n_out % nr0 != 0 => "matvec_q4_k",
-                        "matvec_q5_k_mv" if n_out % nr0 != 0 => "matvec_q5_k",
-                        "matvec_q6_k_mv" if n_out % 2 != 0 => "matvec_q6_k",
-                        "matvec_q8_0_mv" if n_out % q8_nr0() != 0 => "matvec_q8_0",
-                        k => k,
-                    };
-                    if i < 2 {
-                        gu_kernels[i] = kernel;
-                    }
+                    let kernel = indexed_kernel(mat.kernel, lpr, n_out, ordered);
+                    // The row encoder reuses the same format and tail guards.
+                    mat.kernel = kernel;
                     let swiglu = i == 2 && sw_capable(kernel) && shared_down_sw && sw_fuse_env;
                     if swiglu {
                         sw_fused = true;
@@ -520,20 +538,22 @@ pub(super) fn resolve_decode_layers(
                 let gu_dual_lpr = lanes_per_row(mats[0].ty, hidden);
                 let gu_dual_nr0 = (32 / gu_dual_lpr.max(1)).max(1);
                 let gu_dual = if gufuse()
-                    && gu_kernels[0] == gu_kernels[1]
+                    && mats[0].kernel == mats[1].kernel
                     && matches!(
-                        gu_kernels[0],
+                        mats[0].kernel,
                         "matvec_q2_k_mv"
                             | "matvec_q3_k_mv"
                             | "matvec_q4_k_mv"
                             | "matvec_q5_k_mv"
                             | "matvec_q6_k_mv"
+                            | "matvec_expert_q4_k_mv"
+                            | "matvec_expert_q6_k_mv"
                             | "matvec_q8_0_mv"
                     )
                     && strides[0] == strides[1]
                     && (*expert_ffn * *n_used) % gu_dual_nr0 == 0
                 {
-                    gpu.pipeline_dual(gu_kernels[0], 1, gu_dual_lpr)
+                    gpu.pipeline_dual(mats[0].kernel, 1, gu_dual_lpr)
                         .map(|p| p.to_owned())
                 } else {
                     None
@@ -630,6 +650,54 @@ pub(super) fn resolve_decode_layers(
     Some(cached)
 }
 
+/// Split a 256-channel attention head into workgroups. One SIMD
+/// group reduces a contiguous set of 32 keys. A moving local window
+/// must preserve the grouping of the remaining keys even if its first
+/// workgroup is partly masked.
+pub(super) fn window_tiles(end: usize, skip: usize) -> (usize, usize, usize) {
+    let groups = match end {
+        ..=2048 => 1,
+        2049..=4096 => 2,
+        _ => 4,
+    };
+    let width = groups * 32;
+    // Preserve the lane of each partial in the final 32-way
+    // reduction when the window slides past an entire workgroup.
+    let lead = skip % (width * 32);
+    let parts = (end - skip + lead).div_ceil(width).min(32);
+    (groups, parts, lead)
+}
+
+/// The activation is evaluated exactly once. GateUp stores the product in
+/// the gate buffer, while Down reads both projections via SWIGLU_X.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DenseActivation {
+    Separate,
+    GateUp,
+    Down,
+}
+
+impl DenseActivation {
+    /// The fused gate and the FFN-specific Q6_K dot apply to both
+    /// ordinary generation and every speculative verification row.
+    pub(super) fn kernel(self, mat: &MatRef, i: usize, gelu: bool) -> &'static str {
+        match mat.kernel {
+            "matvec_q5_0" if i == 0 && self == DenseActivation::GateUp => "matvec_geglu_q5_0",
+            "matvec_q4_k_mv" if i == 0 && self == DenseActivation::GateUp => "matvec_gate_up_q4_k",
+            // A post-normalized GeGLU consumes the standard dot order.
+            "matvec_q6_k_mv" if !gelu => "matvec_ffn_q6_k",
+            other => other,
+        }
+    }
+
+    pub(super) fn bind_up(self, enc: &metal::ComputeCommandEncoderRef, gpu: &Gpu, up: &MatRef) {
+        if self == Self::GateUp {
+            enc.set_buffer(7, Some(&gpu.chunks[up.chunk].buf), 0);
+            enc.set_bytes(8, 8, (&up.w_off as *const u64).cast());
+        }
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 pub(super) enum FfnRefs {
@@ -637,8 +705,7 @@ pub(super) enum FfnRefs {
         mats: [MatRef; 3],
         states: [ComputePipelineState; 3],
         ffn_dim: usize,
-        /// Down reads silu(gate)*up via SWIGLU_X (same as MoE).
-        sw_fused: bool,
+        activation: DenseActivation,
     },
     Moe {
         router: MatRef,
@@ -666,32 +733,122 @@ pub(super) enum FfnRefs {
     },
 }
 
-/// Diagnostic-preserving entry point for production fast paths.
+/// Compatibility API for callers that expect a diagnostic on decline.
 pub fn decode_token_checked(req: &TokenReq) -> Result<TokenOut, DecodeDecline> {
-    if req.layers.iter().any(|l| l.gemma_extras()) {
-        return Err(DecodeDecline {
+    match try_decode_token(req) {
+        Ok(Some(out)) => Ok(out),
+        Ok(None) => Err(DecodeDecline {
             stage: "backend-decode",
-            reason: "Gemma layers are CUDA-only",
-        });
+            reason: "request shape, tensor format, or Metal pipeline is unsupported",
+        }),
+        Err(reason) => Err(DecodeDecline {
+            stage: "metal-command",
+            reason,
+        }),
     }
+}
+
+/// Only a pre-submission decline permits a fallback. An execution error
+/// can leave the recurrent state partially advanced.
+pub fn try_decode_token(req: &TokenReq) -> Result<Option<TokenOut>, &'static str> {
+    try_token_pass(req, BatchHead::Verify, None)
+}
+
+/// Local layers use a separate rotary table and a suffix of the same KV
+/// cache. Keep both parameters scoped to the request, including retries.
+pub fn try_decode_token_swa(
+    req: &TokenReq,
+    rope: &[[f32; 2]],
+    window: usize,
+) -> Result<Option<TokenOut>, &'static str> {
+    try_token_pass(
+        req,
+        BatchHead::Verify,
+        Some(LocalAttention { rope, window }),
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct LocalAttention<'a> {
+    pub(super) rope: &'a [[f32; 2]],
+    pub(super) window: usize,
+}
+
+/// Consecutive Gemma inputs share one cache. The local table and
+/// attention window are applied only to the sliding layers.
+pub fn try_decode_rows_swa(
+    req: &TokenReq,
+    head: BatchHead,
+    rope: &[[f32; 2]],
+    window: usize,
+) -> Result<Option<TokenOut>, &'static str> {
+    if req.m < 2
+        || req.argmax != (head == BatchHead::Verify)
+        || req.ssm_slots.is_some()
+        || !req.layers.iter().any(|l| l.gemma_extras())
+    {
+        return Ok(None);
+    }
+    try_token_pass(req, head, Some(LocalAttention { rope, window }))
+}
+
+pub(super) fn copy_post_norms(req: &TokenReq, hidden: usize, dst: &mut [f32]) -> Option<()> {
+    let mut rows = dst.chunks_exact_mut(hidden);
+    for layer in req.layers {
+        rows.next()?.copy_from_slice(layer.post_attn_norm?);
+        rows.next()?.copy_from_slice(layer.post_ffn_norm?);
+    }
+    Some(())
+}
+
+/// Score the final row of a short prompt. Unlike verification this never
+/// materializes a vocabulary-sized output for each input token. A decline
+/// happens before submission, so the normal prefill path may retry it.
+pub fn try_prompt_tokens(req: &TokenReq) -> Result<Option<TokenOut>, &'static str> {
+    if !(2..=BatchHead::Last.max_rows()).contains(&req.m) || req.argmax || req.ssm_slots.is_some() {
+        return Ok(None);
+    }
+    try_token_pass(req, BatchHead::Last, None)
+}
+
+fn try_token_pass(
+    req: &TokenReq,
+    head: BatchHead,
+    local: Option<LocalAttention>,
+) -> Result<Option<TokenOut>, &'static str> {
     use std::sync::atomic::Ordering::Relaxed;
     DECODE_ATTEMPTS.fetch_add(1, Relaxed);
-    match decode_token(req) {
+    match objc::rc::autoreleasepool(|| decode_steps(req, &mut [], head, local, &[])).transpose()? {
         Some(out) => {
             DECODE_SUCCESSES.fetch_add(1, Relaxed);
-            Ok(out)
+            Ok(Some(out))
         }
         None => {
             DECODE_DECLINES.fetch_add(1, Relaxed);
-            Err(DecodeDecline {
-                stage: "backend-decode",
-                reason: "request shape, tensor format, or Metal pipeline is unsupported",
-            })
+            Ok(None)
         }
     }
 }
 
 pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
+    objc::rc::autoreleasepool(|| decode_steps(req, &mut [], BatchHead::Verify, None, &[]))
+        .and_then(Result::ok)
+}
+
+/// A nonempty output slice chains consecutive greedy tokens with one host
+/// wait. Each argmax lands at the next embedding's input offset. A missing
+/// result means nothing was submitted. A failed command may have advanced
+/// recurrent state, so a caller must not retry those steps in place.
+fn decode_steps(
+    req: &TokenReq,
+    history: &mut [u32],
+    head: BatchHead,
+    local: Option<LocalAttention>,
+    excluded: &[u32],
+) -> Option<Result<TokenOut, &'static str>> {
+    let chain = !history.is_empty();
+    let steps = history.len().max(1);
+
     let dbg = crate::runtime::get().tokenbuf_debug;
     macro_rules! why {
         ($cond:expr, $msg:expr) => {
@@ -704,7 +861,13 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
         };
     }
     let m = req.m;
-    why!(m == 0 || m > 8, "m");
+    why!(
+        chain && (!req.argmax || m != 1 || !req.x.is_empty()),
+        "greedy inputs"
+    );
+    let end = req.pos.checked_add(m.max(steps))?;
+    why!(end > req.cache_capacity, "capacity");
+    why!(m == 0 || m > head.max_rows(), "m");
     let hidden = if req.x.is_empty() {
         why!(m != 1, "gpu embed m");
         let Some((_, _, h)) = req.embd else {
@@ -718,24 +881,106 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
         req.x.len() / m
     };
     let hd = req.head_dim;
-    // 128 everywhere; 256 on qwen35moe's full-attention layers (own kernels).
     why!(
-        hd != 128 && hd != 256 || hidden == 0 || hidden % 4 != 0,
+        !matches!(hd, 64 | 128 | 256) || hidden == 0 || hidden % 4 != 0,
         "shape"
     );
-    // Full rotary, GLM-style half rotary, qwen35moe's quarter rotary at 256.
-    why!(req.rope.len() != m * req.rot_dim / 2, "rope table");
+    // Gemma uses full NeoX rotation on 256-wide heads. The hybrid GDN
+    // path rotates just 64 dimensions. Never cross a head boundary.
     why!(
-        req.rot_dim != hd && req.rot_dim * 2 != hd && !(hd == 256 && req.rot_dim == 64),
+        !matches!(
+            (hd, req.rot_dim),
+            (64, 64) | (128, 64 | 128) | (256, 64 | 256)
+        ) || (hd == 256 && req.rot_dim == 256 && req.rope_norm),
         "rot dim"
     );
-    let q_dim = req.n_heads * hd;
-    let kv = req.n_kv_heads * hd;
-    let span = (req.pos + m) * req.kv_dim;
+    let rp = req.rot_dim / 2;
+    let rope_len = m.max(steps).checked_mul(rp)?;
+    let sandwich = req.layers.iter().any(|l| l.gemma_extras());
+    if sandwich {
+        why!(
+            hd != 256
+                || req.rot_dim != 256
+                || req.x.is_empty() != chain
+                || ((chain || m > 1) && local.is_none()),
+            "Gemma token shape"
+        );
+        if let Some(p) = local {
+            why!(
+                p.rope.len() != rope_len || !(1..=u32::MAX as usize).contains(&p.window),
+                "local position table"
+            );
+        }
+        for l in req.layers {
+            why!(
+                l.gdn.is_some()
+                    || l.gate_in_q
+                    || !matches!(l.ffn, TokenFfn::Dense { .. })
+                    || l.post_attn_norm.is_none_or(|w| w.len() != hidden)
+                    || l.post_ffn_norm.is_none_or(|w| w.len() != hidden)
+                    || !l.gelu
+                    || (l.swa_rope && local.is_none()),
+                "Gemma layer layout"
+            );
+        }
+    }
+    // Low-level callers may supply only the seed and device frequencies.
+    let fallback;
+    let rope = if chain && req.rope.len() < rope_len {
+        let frequencies = ROPE_INV_FREQ.lock().ok()?;
+        let inv = frequencies.get(..rp)?;
+        fallback = (req.pos..end)
+            .flat_map(|p| {
+                inv.iter().map(move |&f| {
+                    let (s, c) = (p as f32 * f).sin_cos();
+                    [s, c]
+                })
+            })
+            .collect::<Vec<_>>();
+        fallback.as_slice()
+    } else {
+        why!(!chain && req.rope.len() != rope_len, "rope table");
+        req.rope.get(..rope_len)?
+    };
+    let q_dim = req.n_heads.checked_mul(hd)?;
+    let kv = req.n_kv_heads.checked_mul(hd)?;
+    why!(
+        req.n_heads == 0
+            || req.n_kv_heads == 0
+            || req.n_heads % req.n_kv_heads != 0
+            || kv != req.kv_dim,
+        "KV layout"
+    );
+    for layer in req.layers.iter().filter(|layer| layer.gdn.is_none()) {
+        why!(
+            (hd != 256 && layer.gate_in_q)
+                || (hd == 256
+                    && (layer.q_bias.is_some()
+                        || layer.k_bias.is_some()
+                        || layer.v_bias.is_some()))
+                || layer.q_norm.is_some_and(|w| w.len() < hd)
+                || layer.k_norm.is_some_and(|w| w.len() < hd),
+            "attention head layout"
+        );
+    }
+    let span = end.checked_mul(req.kv_dim)?;
     let vocab = req.output.2;
     // GDN layers need the shared SSM region; attention layers the KV cache.
-    let has_gdn = req.layers.iter().any(|l| l.gdn.is_some());
-    why!(has_gdn && req.ssm.is_none(), "no ssm region");
+    for g in req.layers.iter().filter_map(|l| l.gdn.as_ref()) {
+        why!(g.d != 128 || g.heads_k == 0 || g.heads_v == 0, "gdn heads");
+        let channels = g
+            .heads_k
+            .checked_mul(2)?
+            .checked_add(g.heads_v)?
+            .checked_mul(g.d)?;
+        let conv = g.d_conv.checked_sub(1)?.checked_mul(channels)?;
+        let state = g.heads_v.checked_mul(g.d)?.checked_mul(g.d)?;
+        let end = g
+            .conv_off
+            .checked_add(conv)?
+            .max(g.state_off.checked_add(state)?);
+        why!(!req.ssm?.fits_gdn_rows(end, m, req.ssm_slots), "ssm span");
+    }
 
     let Some(Some(cell)) = GPU.get().map(|c| c.as_ref()) else {
         why!(true, "no gpu");
@@ -748,22 +993,49 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
         max_slots,
         max_expert,
         ..
-    } = resolve_decode_layers(&mut gpu, req, hidden, q_dim, kv, span, true, dbg)?;
+    } = resolve_decode_layers(&mut gpu, req, hidden, q_dim, kv, span, !chain, dbg)?;
+    // The batched pass resolves its own projection and attention pipelines.
+    if m > 1 {
+        return encode_token_rows(req, &mut gpu, &layers, head, local);
+    }
     let out_norm = resolve_norm(&gpu, req.output_norm, hidden)?;
     let out_mat = resolve(&gpu, req.output.0, req.output.1)?;
     let out_state = gpu
-        .pipeline(out_mat.kernel, 1, lanes_per_row(out_mat.ty, hidden))?
+        .pipeline(
+            out_mat.vector_kernel(hidden),
+            1,
+            lanes_per_row(out_mat.ty, hidden),
+        )?
         .to_owned();
-    let attend_state = gpu.pipelines.get(&(attend_kernel(), 1, 1))?.to_owned();
-    let attend_split_state = gpu.pipelines.get(&("attend_split", 1, 1))?.to_owned();
+    let attend_state = gpu.pipelines.get(&(attend_kernel(hd), 1, 1))?.to_owned();
+    let (split_kernel, split_heads) = split_layout(hd, req.n_heads, req.n_kv_heads)?;
+    let attend_split_state = gpu.pipelines.get(&(split_kernel, 1, 1))?.to_owned();
     let attend_merge_state = gpu.pipelines.get(&("attend_merge", 1, 1))?.to_owned();
     let qk_prep_state = gpu.pipelines.get(&("qk_prep", 1, 1))?.to_owned();
     let resnorm_state = gpu.pipelines.get(&("residual_norm", 1, 1))?.to_owned();
+    let embedding_norm = if sandwich && chain {
+        Some((
+            gpu.pipeline("embedding_norm", 1, 1)?.to_owned(),
+            (hidden as f32).sqrt(),
+        ))
+    } else {
+        None
+    };
+    let sandwich_state = if sandwich {
+        Some(gpu.pipeline("sandwich_norm", 1, 1)?.to_owned())
+    } else {
+        None
+    };
     let resnorm_sig_state = gpu.pipelines.get(&("residual_norm_sig", 1, 1))?.to_owned();
     // head_dim-256 attention (qwen35moe) and the GDN branch.
     let qk_prep256_state = gpu.pipelines.get(&("qk_prep256", 1, 1))?.to_owned();
-    let attend256_state = gpu.pipelines.get(&("attend_s32_256", 1, 1))?.to_owned();
-    let attend_split256_state = gpu.pipelines.get(&("attend_split_256", 1, 1))?.to_owned();
+    let aligned =
+        sandwich && hd == 256 && req.layers.iter().any(|layer| layer.wq.0 == GgmlType::Q5_0);
+    let attend256_state = if aligned {
+        gpu.pipeline("attend_s32_256_aligned", 1, 1)?.to_owned()
+    } else {
+        gpu.pipelines.get(&("attend_s32_256", 1, 1))?.to_owned()
+    };
     let gate_mul_state = gpu.pipelines.get(&("attn_gate_mul", 1, 1))?.to_owned();
     let gdn_conv_state = gpu.pipelines.get(&("gdn_conv", 1, 1))?.to_owned();
     let gdn_step_state = gpu.pipelines.get(&("gdn_step", 1, 1))?.to_owned();
@@ -790,6 +1062,11 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
     let combine_resnorm_state = gpu.pipelines.get(&("combine_resnorm", 1, 1))?.to_owned();
     let resnorm_router_state = gpu.pipelines.get(&("resnorm_router", 1, 1))?.to_owned();
     let qkv_mv_state = gpu.pipelines.get(&("matvec_qkv_q4k_q6k", 1, 1))?.to_owned();
+    let exclude_state = if excluded.is_empty() {
+        None
+    } else {
+        Some(gpu.pipeline("exclude_logits", 1, 1)?.to_owned())
+    };
     let argmax_state = gpu.pipelines.get(&("argmax_f32", 1, 1))?.to_owned();
     let argmax_final_state = gpu.pipelines.get(&("argmax_final", 1, 1))?.to_owned();
     let embed_state = gpu
@@ -818,12 +1095,6 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
     } else {
         None
     };
-
-    // The speculative multi-token verify: same resolved layers, one command
-    // buffer, batched projections (TILE = m) and per-token attention/MoE.
-    if m > 1 {
-        return encode_verify_tokens(req, &mut gpu, &layers, sigmoid_gating);
-    }
 
     // Arena layout, element offsets over f32 (ids are u32-in-f32 slots).
     let align = |n: usize| (n + 63) & !63;
@@ -874,30 +1145,56 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
     // per layer at 544 tokens against ~2 us of cache bytes). Split the
     // positions across nsplit threadgroups and merge the partials.
     // ALLPAKA_ATTN_SPLIT forces the fan-out, 1 disables the split path.
-    let n_pos = req.pos + 1;
     let forced_split = crate::runtime::get().attention_split;
     // On M4 Max, twelve slices are consistently faster than sixteen once the
     // cache is long enough to saturate memory-level parallelism. Keep the
     // larger range available to explicit overrides for other GPUs.
-    let nsplit = forced_split
-        .unwrap_or_else(|| (n_pos / 128).clamp(1, 12))
-        .clamp(1, 16)
-        .min(n_pos);
+    let split_at = |n_pos: usize| {
+        forced_split
+            .unwrap_or_else(|| if n_pos < 256 { 1 } else { (n_pos / 64).min(12) })
+            .clamp(1, 16)
+            .min(n_pos)
+    };
+    // Up to 255 cached values fit comfortably in a single workgroup.
+    // From 256 onward split the same 32-key tiles across workgroups.
+    // A forced split still selects the generic diagnostic path.
+    let tiled = if aligned && forced_split.is_none() && end >= 256 {
+        Some((
+            gpu.pipeline("gemma_parts", 1, 1)?.to_owned(),
+            gpu.pipeline("gemma_merge", 1, 1)?.to_owned(),
+        ))
+    } else {
+        None
+    };
+    let max_split = if tiled.is_some() { 32 } else { split_at(end) };
     let sp_acc_at = ctr_at + align(1);
-    let sp_md_at = sp_acc_at + align(req.n_heads * nsplit * hd);
+    let sp_md_at = sp_acc_at + align(req.n_heads * max_split * hd);
     // The greedy argmax: 64 (value, index) partial pairs plus the winner.
-    let amax_at = sp_md_at + align(req.n_heads * nsplit * 2);
+    let amax_at = sp_md_at + align(req.n_heads * max_split * 2);
     let tok_at = amax_at + align(64 * 2 + 1);
-    let total = tok_at + align(1);
-    gpu.ensure_arenas(4096, total * 4);
+    // Unlike the two raw pre-norms, these weights can be owned f32
+    // slices. An inline binding is limited to 4 KiB on Metal.
+    let post_at = tok_at + align(1 + history.len());
+    let post_stride = if sandwich { 2 * hidden } else { 0 };
+    let total = post_at.checked_add(post_stride.checked_mul(req.layers.len())?)?;
+    gpu.ensure_arenas(4096, total.checked_mul(4)?);
 
-    // Stage x (or token_id for GPU embedding lookup) and zero the first delta.
+    // The seed and all greedy results share one arena region. The last
+    // step writes tok_at + steps. Only the initial delta is zeroed by CPU.
     unsafe {
         let yp = gpu.y_arena.contents() as *mut f32;
         if let Some((_, _, _, _, tok_id)) = gpu_embed {
             *(yp.add(tok_at) as *mut u32) = tok_id;
         } else {
             std::ptr::copy_nonoverlapping(req.x.as_ptr(), yp.add(x_at), hidden);
+        }
+        if sandwich {
+            // SAFETY: both slices and the arena extent are checked above.
+            copy_post_norms(
+                req,
+                hidden,
+                std::slice::from_raw_parts_mut(yp.add(post_at), total - post_at),
+            )?;
         }
         std::ptr::write_bytes(yp.add(delta_at), 0, hidden);
         std::ptr::write_bytes(yp.add(flag_at), 0, 1);
@@ -918,240 +1215,301 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
         }
     }
 
-    let gpu_failed = std::cell::Cell::new(false);
-    let out = objc::rc::autoreleasepool(|| {
-        let t_encode = std::time::Instant::now();
-        let command_buffer = gpu.queue.new_command_buffer();
-        let cmd = crate::command::CommandScope::new(command_buffer);
-        // ALLPAKA_DECODE_SERIAL=1: serial encoder, implicit ordering, all
-        // explicit barriers skipped - probes whether the driver's own
-        // hazard tracking beats our barrier drains per stage boundary.
-        // Megakernel multi-TG sync busy-waits on a device atomic; concurrent
-        // unrelated dispatches can starve sibling TGs and deadlock. Force
-        // serial whenever any layer uses MEGA (still honor explicit SERIAL=1).
-        let any_mega = layers
+    let t_encode = std::time::Instant::now();
+    let command_buffer = gpu.queue.new_command_buffer();
+    let mut cmd = crate::command::CommandScope::new(command_buffer);
+    // ALLPAKA_DECODE_SERIAL=1: serial encoder, implicit ordering, all
+    // explicit barriers skipped - probes whether the driver's own
+    // hazard tracking beats our barrier drains per stage boundary.
+    // Megakernel multi-TG sync busy-waits on a device atomic; concurrent
+    // unrelated dispatches can starve sibling TGs and deadlock. Force
+    // serial whenever any layer uses MEGA (still honor explicit SERIAL=1).
+    let any_mega = layers
+        .iter()
+        .any(|l| matches!(&l.ffn, FfnRefs::Moe { mega: Some(_), .. }));
+    let serial = crate::runtime::get().decode_serial || any_mega;
+    if any_mega && mega_debug() {
+        eprintln!(
+            "mega: encode path n_tg={} serial={} layers={}",
+            mega_tg(),
+            serial,
+            layers.len()
+        );
+    }
+    // ALLPAKA_DECODE_SPLIT=1: sample the GPU timestamp counter at existing
+    // stage boundaries. Profile mode uses multiple compute encoders inside
+    // the same command buffer. Production submits each token as soon as
+    // encoded and only waits after the last token.
+    let split = crate::runtime::get().decode_split;
+    const MAX_SPLIT_SAMPLES: u64 = 2048;
+    let split_counter = if split
+        && gpu
+            .device
+            .supports_counter_sampling(metal::MTLCounterSamplingPoint::AtStageBoundary)
+    {
+        let desc = metal::CounterSampleBufferDescriptor::new();
+        desc.set_storage_mode(metal::MTLStorageMode::Shared);
+        desc.set_sample_count(MAX_SPLIT_SAMPLES);
+        gpu.device
+            .counter_sets()
             .iter()
-            .any(|l| matches!(&l.ffn, FfnRefs::Moe { mega: Some(_), .. }));
-        let serial = crate::runtime::get().decode_serial || any_mega;
-        if any_mega && mega_debug() {
-            eprintln!(
-                "mega: encode path n_tg={} serial={} layers={}",
-                mega_tg(),
-                serial,
-                layers.len()
-            );
-        }
-        // ALLPAKA_DECODE_SPLIT=1: sample the GPU timestamp counter at existing
-        // stage boundaries. Profile mode uses multiple compute encoders inside
-        // the same command buffer; production mode remains one concurrent
-        // encoder. Both modes keep one submit and one wait per token.
-        let split = crate::runtime::get().decode_split;
-        const MAX_SPLIT_SAMPLES: u64 = 2048;
-        let split_counter = if split
-            && gpu
-                .device
-                .supports_counter_sampling(metal::MTLCounterSamplingPoint::AtStageBoundary)
-        {
-            let desc = metal::CounterSampleBufferDescriptor::new();
-            desc.set_storage_mode(metal::MTLStorageMode::Shared);
-            desc.set_sample_count(MAX_SPLIT_SAMPLES);
-            gpu.device
-                .counter_sets()
-                .iter()
-                .find(|set| set.name() == "timestamp")
-                .and_then(|set| {
-                    desc.set_counter_set(set);
-                    gpu.device
-                        .new_counter_sample_buffer_with_descriptor(&desc)
-                        .ok()
-                })
-        } else {
-            None
-        };
-        let split_resolved = split_counter.as_ref().map(|_| {
-            gpu.device.new_buffer(
-                MAX_SPLIT_SAMPLES * std::mem::size_of::<u64>() as u64,
-                metal::MTLResourceOptions::StorageModeShared,
-            )
-        });
-        let mut split_labels: Vec<&'static str> = Vec::new();
-        let mut split_index = 0u64;
-        let mut split_cpu_start = 0u64;
-        let mut split_gpu_start = 0u64;
-        let profile_encoder = |counter: &metal::CounterSampleBufferRef, start: u64, end: u64| {
-            let desc = metal::ComputePassDescriptor::new();
-            let attachment = desc
-                .sample_buffer_attachments()
-                .object_at(0)
-                .expect("Metal compute counter attachment 0");
-            attachment.set_sample_buffer(counter);
-            attachment.set_start_of_encoder_sample_index(start);
-            attachment.set_end_of_encoder_sample_index(end);
-            cmd.compute_command_encoder_with_descriptor(desc)
-        };
-        let mut enc = if let Some(counter) = split_counter.as_ref() {
-            gpu.device
-                .sample_timestamps(&mut split_cpu_start, &mut split_gpu_start);
-            split_index = 2;
-            profile_encoder(counter, 0, 1)
-        } else {
-            cmd.compute_command_encoder_with_dispatch_type(if serial {
-                metal::MTLDispatchType::Serial
-            } else {
-                metal::MTLDispatchType::Concurrent
+            .find(|set| set.name() == "timestamp")
+            .and_then(|set| {
+                desc.set_counter_set(set);
+                gpu.device
+                    .new_counter_sample_buffer_with_descriptor(&desc)
+                    .ok()
             })
-        };
-        macro_rules! split_here {
-            ($label:expr) => {
-                if let Some(counter) = split_counter.as_ref() {
-                    if split_index + 1 < MAX_SPLIT_SAMPLES {
-                        enc.end_encoding();
-                        split_labels.push($label);
-                        enc = profile_encoder(counter, split_index, split_index + 1);
-                        split_index += 2;
-                    }
+    } else {
+        None
+    };
+    let mut split_truncated = false;
+    let mut split_labels: Vec<&'static str> = Vec::new();
+    let mut split_index = 0u64;
+    let mut split_cpu_start = 0u64;
+    let mut split_gpu_start = 0u64;
+    let profile_encoder = |counter: &metal::CounterSampleBufferRef, start: u64, end: u64| {
+        let desc = metal::ComputePassDescriptor::new();
+        let attachment = desc
+            .sample_buffer_attachments()
+            .object_at(0)
+            .expect("Metal compute counter attachment 0");
+        attachment.set_sample_buffer(counter);
+        attachment.set_start_of_encoder_sample_index(start);
+        attachment.set_end_of_encoder_sample_index(end);
+        crate::command::CommandScope::new(command_buffer)
+            .compute_command_encoder_with_descriptor(desc)
+    };
+    let dispatch = if serial {
+        metal::MTLDispatchType::Serial
+    } else {
+        metal::MTLDispatchType::Concurrent
+    };
+    let mut enc = if let Some(counter) = split_counter.as_ref() {
+        gpu.device
+            .sample_timestamps(&mut split_cpu_start, &mut split_gpu_start);
+        split_index = 2;
+        profile_encoder(counter, 0, 1)
+    } else {
+        cmd.compute_command_encoder_with_dispatch_type(dispatch)
+    };
+    // For a single token let the GPU consume the first layers while the
+    // host encodes the rest. Greedy chains already overlap whole tokens.
+    let dense = max_expert == 0;
+    let first_submission = if dense { 6 } else { 12 };
+    let start_early = !chain && !split && layers.len() >= 2 * first_submission;
+    // Two SIMD groups per threadgroup expose more parallel work on
+    // dense projections. The lane mapping and reduction order stay fixed.
+    let decode_tg = if dense && !chain {
+        crate::runtime::get().dense_mv_tg
+    } else {
+        mv_tg()
+    };
+    let mut pending = Vec::with_capacity(steps - 1 + usize::from(start_early));
+    macro_rules! submit_segment {
+        () => {{
+            // Tracked resources on one queue order KV, SSM and scratch reads.
+            // Keep every command alive to check completion before returning.
+            enc.end_encoding();
+            pending.push(cmd.raw().to_owned());
+            cmd.commit();
+            cmd = crate::command::CommandScope::new(gpu.queue.new_command_buffer());
+            enc = cmd.compute_command_encoder_with_dispatch_type(dispatch);
+        }};
+    }
+    macro_rules! split_here {
+        ($label:expr) => {
+            if let Some(counter) = split_counter.as_ref() {
+                if split_index + 1 < MAX_SPLIT_SAMPLES {
+                    enc.end_encoding();
+                    split_labels.push($label);
+                    enc = profile_encoder(counter, split_index, split_index + 1);
+                    split_index += 2;
+                } else {
+                    split_truncated = true;
                 }
-            };
-        }
-        let y = &gpu.y_arena;
-        // Probe: ALLPAKA_SKIP=bar drops every barrier; barn/bara/barf drop
-        // the norm / attention-chain / ffn-chain subsets (values race,
-        // timing shows what each sync class costs).
-        let no_bar = probe_skip("bar");
-        let no_barn = probe_skip("barn");
-        let no_bara = probe_skip("bara");
-        let no_barf = probe_skip("barf");
-        let bar_c = |enc: &metal::ComputeCommandEncoderRef, class: u8| {
-            let skip = serial
-                || no_bar
-                || (class == b'n' && no_barn)
-                || (class == b'a' && no_bara)
-                || (class == b'f' && no_barf);
-            if !skip {
-                enc.memory_barrier_with_resources(&[y]);
             }
         };
-        let bar = |enc: &metal::ComputeCommandEncoderRef| bar_c(enc, b'x');
-        let e = |off: usize| (off * 4) as u64;
+    }
+    let y = &gpu.y_arena;
+    // Probe: ALLPAKA_SKIP=bar drops every barrier; barn/bara/barf drop
+    // the norm / attention-chain / ffn-chain subsets (values race,
+    // timing shows what each sync class costs).
+    let no_bar = probe_skip("bar");
+    let no_barn = probe_skip("barn");
+    let no_bara = probe_skip("bara");
+    let no_barf = probe_skip("barf");
+    let bar_c = |enc: &metal::ComputeCommandEncoderRef, class: u8| {
+        let skip = serial
+            || no_bar
+            || (class == b'n' && no_barn)
+            || (class == b'a' && no_bara)
+            || (class == b'f' && no_barf);
+        if !skip {
+            enc.memory_barrier_with_resources(&[y]);
+        }
+    };
+    let bar = |enc: &metal::ComputeCommandEncoderRef| bar_c(enc, b'x');
+    let e = |off: usize| (off * 4) as u64;
 
-        // One plain matvec: in and out are arena element offsets.
-        let matvec = |enc: &metal::ComputeCommandEncoderRef,
+    // One plain matvec: in and out are arena element offsets.
+    let matvec = |enc: &metal::ComputeCommandEncoderRef,
+                  state: &ComputePipelineState,
+                  mat: &MatRef,
+                  n_in: usize,
+                  n_out: usize,
+                  x_off: usize,
+                  y_off: usize| {
+        enc.set_compute_pipeline_state(state);
+        enc.set_buffer(0, Some(&gpu.chunks[mat.chunk].buf), 0);
+        enc.set_buffer(1, Some(y), e(x_off));
+        enc.set_buffer(2, Some(y), e(y_off));
+        let a = n_in as u32;
+        let b = n_out as u32;
+        enc.set_bytes(3, 4, &a as *const u32 as *const _);
+        enc.set_bytes(4, 4, &b as *const u32 as *const _);
+        enc.set_bytes(5, 8, &mat.w_off as *const u64 as *const _);
+        dispatch_mv_tg(enc, mat.ty, n_in, n_out, decode_tg);
+    };
+    // The indexed form: n_out is per expert, the grid covers all slots.
+    let matvec_idx = |enc: &metal::ComputeCommandEncoderRef,
                       state: &ComputePipelineState,
                       mat: &MatRef,
                       n_in: usize,
                       n_out: usize,
                       x_off: usize,
-                      y_off: usize| {
-            enc.set_compute_pipeline_state(state);
-            enc.set_buffer(0, Some(&gpu.chunks[mat.chunk].buf), 0);
-            enc.set_buffer(1, Some(y), e(x_off));
-            enc.set_buffer(2, Some(y), e(y_off));
-            let a = n_in as u32;
-            let b = n_out as u32;
-            enc.set_bytes(3, 4, &a as *const u32 as *const _);
-            enc.set_bytes(4, 4, &b as *const u32 as *const _);
-            enc.set_bytes(5, 8, &mat.w_off as *const u64 as *const _);
-            dispatch_mv(enc, mat.ty, n_in, n_out);
+                      y_off: usize,
+                      stride: u64,
+                      slots: usize,
+                      x_stride: usize| {
+        enc.set_compute_pipeline_state(state);
+        enc.set_buffer(0, Some(&gpu.chunks[mat.chunk].buf), 0);
+        enc.set_buffer(1, Some(y), e(x_off));
+        enc.set_buffer(2, Some(y), e(y_off));
+        let a = n_in as u32;
+        let b = n_out as u32;
+        enc.set_bytes(3, 4, &a as *const u32 as *const _);
+        enc.set_bytes(4, 4, &b as *const u32 as *const _);
+        enc.set_bytes(5, 8, &mat.w_off as *const u64 as *const _);
+        enc.set_buffer(6, Some(y), e(ids_at));
+        let idx = GpuIdxArgs {
+            stride,
+            slots: slots as u32,
+            x_stride: x_stride as u32,
+            ids_stride: 0,
+            x_row_stride: 0,
+            y_row_stride: 0,
+            n_rows: 0,
         };
-        // The indexed form: n_out is per expert, the grid covers all slots.
-        let matvec_idx = |enc: &metal::ComputeCommandEncoderRef,
-                          state: &ComputePipelineState,
-                          mat: &MatRef,
-                          n_in: usize,
-                          n_out: usize,
-                          x_off: usize,
-                          y_off: usize,
-                          stride: u64,
-                          slots: usize,
-                          x_stride: usize| {
+        enc.set_bytes(
+            7,
+            std::mem::size_of::<GpuIdxArgs>() as u64,
+            &idx as *const GpuIdxArgs as *const _,
+        );
+        dispatch_mv_indexed(enc, mat, n_in, n_out, slots);
+    };
+    // Each Gemma branch ends with a post-norm. Fold it into the next
+    // residual update, including the one before the output head. At the
+    // input embedding there is no preceding branch.
+    let resnorm = |enc: &metal::ComputeCommandEncoderRef, norm: &NormRef, stage: usize| {
+        if let Some((state, scale)) = embedding_norm.as_ref().filter(|_| stage == 0) {
             enc.set_compute_pipeline_state(state);
-            enc.set_buffer(0, Some(&gpu.chunks[mat.chunk].buf), 0);
-            enc.set_buffer(1, Some(y), e(x_off));
-            enc.set_buffer(2, Some(y), e(y_off));
-            let a = n_in as u32;
-            let b = n_out as u32;
-            enc.set_bytes(3, 4, &a as *const u32 as *const _);
-            enc.set_bytes(4, 4, &b as *const u32 as *const _);
-            enc.set_bytes(5, 8, &mat.w_off as *const u64 as *const _);
-            enc.set_buffer(6, Some(y), e(ids_at));
-            let idx = GpuIdxArgs {
-                stride,
-                slots: slots as u32,
-                x_stride: x_stride as u32,
-                ids_stride: 0,
-                x_row_stride: 0,
-                y_row_stride: 0,
-                n_rows: 0,
-            };
-            enc.set_bytes(
-                7,
-                std::mem::size_of::<GpuIdxArgs>() as u64,
-                &idx as *const GpuIdxArgs as *const _,
-            );
-            dispatch_mv_indexed(enc, mat.ty, n_in, n_out, slots);
-        };
-        let resnorm = |enc: &metal::ComputeCommandEncoderRef, norm: &NormRef| {
-            enc.set_compute_pipeline_state(&resnorm_state);
-            enc.set_buffer(0, Some(y), e(x_at));
+            enc.set_bytes(1, 4, (scale as *const f32).cast());
+        } else {
+            if let Some(state) = sandwich_state.as_ref().filter(|_| stage > 0) {
+                enc.set_compute_pipeline_state(state);
+                enc.set_buffer(6, Some(y), e(post_at + (stage - 1) * hidden));
+            } else {
+                enc.set_compute_pipeline_state(&resnorm_state);
+            }
             enc.set_buffer(1, Some(y), e(delta_at));
+        }
+        enc.set_buffer(0, Some(y), e(x_at));
+        enc.set_buffer(2, Some(y), e(h_at));
+        enc.set_buffer(3, Some(&gpu.chunks[norm.chunk].buf), norm.off);
+        let n = hidden as u32;
+        enc.set_bytes(4, 4, &n as *const u32 as *const _);
+        enc.set_bytes(5, 4, &req.eps as *const f32 as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
+    };
+    // The MoE combine: delta = sum over slots of wts[s] * down[s].
+    // sig_last: the last slot's weight is a raw gate logit (qwen35moe).
+    let combine = |enc: &metal::ComputeCommandEncoderRef, slots: u32, sig_last: u32| {
+        enc.set_compute_pipeline_state(&combine_state);
+        enc.set_buffer(0, Some(y), e(downo_at));
+        enc.set_buffer(1, Some(y), e(wts_at));
+        enc.set_buffer(2, Some(y), e(delta_at));
+        let n = hidden as u32;
+        enc.set_bytes(3, 4, &n as *const u32 as *const _);
+        enc.set_bytes(4, 4, &slots as *const u32 as *const _);
+        enc.set_bytes(5, 4, &sig_last as *const u32 as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new((hidden as u64).div_ceil(256), 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+    };
+    // residual_norm with the combine folded in: one dispatch and one
+    // barrier less per MoE layer boundary.
+    let combine_resnorm =
+        |enc: &metal::ComputeCommandEncoderRef, norm: &NormRef, slots: u32, sig_last: u32| {
+            enc.set_compute_pipeline_state(&combine_resnorm_state);
+            enc.set_buffer(0, Some(y), e(x_at));
             enc.set_buffer(2, Some(y), e(h_at));
             enc.set_buffer(3, Some(&gpu.chunks[norm.chunk].buf), norm.off);
             let n = hidden as u32;
             enc.set_bytes(4, 4, &n as *const u32 as *const _);
             enc.set_bytes(5, 4, &req.eps as *const f32 as *const _);
+            enc.set_buffer(6, Some(y), e(downo_at));
+            enc.set_buffer(7, Some(y), e(wts_at));
+            enc.set_bytes(8, 4, &slots as *const u32 as *const _);
+            enc.set_bytes(9, 4, &sig_last as *const u32 as *const _);
             enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
         };
-        // The MoE combine: delta = sum over slots of wts[s] * down[s].
-        // sig_last: the last slot's weight is a raw gate logit (qwen35moe).
-        let combine = |enc: &metal::ComputeCommandEncoderRef, slots: u32, sig_last: u32| {
-            enc.set_compute_pipeline_state(&combine_state);
-            enc.set_buffer(0, Some(y), e(downo_at));
-            enc.set_buffer(1, Some(y), e(wts_at));
-            enc.set_buffer(2, Some(y), e(delta_at));
-            let n = hidden as u32;
-            enc.set_bytes(3, 4, &n as *const u32 as *const _);
-            enc.set_bytes(4, 4, &slots as *const u32 as *const _);
-            enc.set_bytes(5, 4, &sig_last as *const u32 as *const _);
-            enc.dispatch_thread_groups(
-                MTLSize::new((hidden as u64).div_ceil(256), 1, 1),
-                MTLSize::new(256, 1, 1),
-            );
-        };
-        // residual_norm with the combine folded in: one dispatch and one
-        // barrier less per MoE layer boundary.
-        let combine_resnorm =
-            |enc: &metal::ComputeCommandEncoderRef, norm: &NormRef, slots: u32, sig_last: u32| {
-                enc.set_compute_pipeline_state(&combine_resnorm_state);
-                enc.set_buffer(0, Some(y), e(x_at));
-                enc.set_buffer(1, Some(y), e(delta_at));
-                enc.set_buffer(2, Some(y), e(h_at));
-                enc.set_buffer(3, Some(&gpu.chunks[norm.chunk].buf), norm.off);
-                let n = hidden as u32;
-                enc.set_bytes(4, 4, &n as *const u32 as *const _);
-                enc.set_bytes(5, 4, &req.eps as *const f32 as *const _);
-                enc.set_buffer(6, Some(y), e(downo_at));
-                enc.set_buffer(7, Some(y), e(wts_at));
-                enc.set_bytes(8, 4, &slots as *const u32 as *const _);
-                enc.set_bytes(9, 4, &sig_last as *const u32 as *const _);
-                enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
-            };
-        // The signalling form: publishes `epoch` to the flag word instead of
-        // relying on the barrier the caller then skips.
-        let resnorm_sig = |enc: &metal::ComputeCommandEncoderRef, norm: &NormRef, epoch: u32| {
-            enc.set_compute_pipeline_state(&resnorm_sig_state);
-            enc.set_buffer(0, Some(y), e(x_at));
-            enc.set_buffer(1, Some(y), e(delta_at));
-            enc.set_buffer(2, Some(y), e(h_at));
-            enc.set_buffer(3, Some(&gpu.chunks[norm.chunk].buf), norm.off);
-            let n = hidden as u32;
-            enc.set_bytes(4, 4, &n as *const u32 as *const _);
-            enc.set_bytes(5, 4, &req.eps as *const f32 as *const _);
-            enc.set_buffer(6, Some(y), e(flag_at));
-            enc.set_bytes(7, 4, &epoch as *const u32 as *const _);
-            enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
-        };
+    // The signalling form: publishes `epoch` to the flag word instead of
+    // relying on the barrier the caller then skips.
+    let resnorm_sig = |enc: &metal::ComputeCommandEncoderRef, norm: &NormRef, epoch: u32| {
+        enc.set_compute_pipeline_state(&resnorm_sig_state);
+        enc.set_buffer(0, Some(y), e(x_at));
+        enc.set_buffer(1, Some(y), e(delta_at));
+        enc.set_buffer(2, Some(y), e(h_at));
+        enc.set_buffer(3, Some(&gpu.chunks[norm.chunk].buf), norm.off);
+        let n = hidden as u32;
+        enc.set_bytes(4, 4, &n as *const u32 as *const _);
+        enc.set_bytes(5, 4, &req.eps as *const f32 as *const _);
+        enc.set_buffer(6, Some(y), e(flag_at));
+        enc.set_bytes(7, 4, &epoch as *const u32 as *const _);
+        enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
+    };
 
-        let mut dispatched = 0u64;
+    // Both head widths bind the KV, query and attention parameters in
+    // slots 0..=10. The partial outputs and merge use the same layout.
+    let split_attention = |enc: &metal::ComputeCommandEncoderRef, nsplit: usize| {
+        enc.set_compute_pipeline_state(&attend_split_state);
+        enc.set_buffer(3, Some(y), e(sp_acc_at));
+        enc.set_buffer(11, Some(y), e(sp_md_at));
+        enc.set_bytes(12, 4, &(nsplit as u32) as *const u32 as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new((req.n_heads / split_heads * nsplit) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        );
+        enc.memory_barrier_with_resources(&[y]);
+        enc.set_compute_pipeline_state(&attend_merge_state);
+        enc.set_buffer(0, Some(y), e(sp_acc_at));
+        enc.set_buffer(1, Some(y), e(sp_md_at));
+        enc.set_buffer(2, Some(y), e(attn_at));
+        enc.set_bytes(3, 4, &(nsplit as u32) as *const u32 as *const _);
+        enc.set_bytes(4, 4, &(hd as u32) as *const u32 as *const _);
+        enc.dispatch_thread_groups(
+            MTLSize::new(req.n_heads as u64, 1, 1),
+            // One float4 per lane, including the upper half of a 256-wide head.
+            MTLSize::new((hd / 4).max(32) as u64, 1, 1),
+        );
+    };
+    let mut dispatched = 0u64;
+    for step in 0..steps {
+        let pos = req.pos + step;
+        let nsplit = split_at(pos + 1);
+        let rope_row = &rope[step * rp..(step + 1) * rp];
         if let Some((embd_chunk, embd_base, rb_u, fmt, _)) = gpu_embed {
             enc.set_compute_pipeline_state(&embed_state);
             enc.set_buffer(0, Some(&gpu.chunks[embd_chunk].buf), 0);
@@ -1161,11 +1519,21 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
             enc.set_bytes(3, 8, &embd_base as *const u64 as *const _);
             enc.set_bytes(4, 4, &rb_u as *const u32 as *const _);
             enc.set_bytes(5, 4, &fmt as *const u32 as *const _);
-            enc.set_buffer(6, Some(y), e(tok_at));
+            enc.set_buffer(6, Some(y), e(tok_at + step));
             let tok_idx = 0u32;
             enc.set_bytes(7, 4, &tok_idx as *const u32 as *const _);
             let n_tg = crate::gpu::common::embed_row_groups(fmt, hidden) as u64;
             enc.dispatch_thread_groups(MTLSize::new(n_tg, 1, 1), MTLSize::new(32, 1, 1));
+            if step != 0 && embedding_norm.is_none() {
+                enc.set_compute_pipeline_state(&gpu.pipelines[&("zero_f32", 1, 1)]);
+                enc.set_buffer(0, Some(y), e(delta_at));
+                enc.set_bytes(1, 4, &h_u as *const u32 as *const _);
+                enc.dispatch_thread_groups(
+                    MTLSize::new((hidden as u64).div_ceil(256), 1, 1),
+                    MTLSize::new(256, 1, 1),
+                );
+                dispatched += 1;
+            }
             bar(&enc);
             dispatched += 1;
         }
@@ -1202,7 +1570,7 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
                         bar_c(&enc, b'n');
                     }
                 } else {
-                    resnorm(&enc, &refs.attn_norm);
+                    resnorm(&enc, &refs.attn_norm, 2 * li);
                     bar_c(&enc, b'n');
                 }
             }
@@ -1318,7 +1686,7 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
                     enc.set_bytes(5, 4, &req.eps as *const f32 as *const _);
                     enc.dispatch_thread_groups(
                         MTLSize::new(g.heads_v as u64, 1, 1),
-                        MTLSize::new(g.d as u64, 1, 1),
+                        MTLSize::new(32, 1, 1),
                     );
                 }
                 split_here!("attend");
@@ -1384,8 +1752,8 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
                         );
                         let rows = (l.wq.2 + 2 * kv) as u64;
                         enc.dispatch_thread_groups(
-                            MTLSize::new((rows * 16).div_ceil(mv_tg()), 1, 1),
-                            MTLSize::new(mv_tg(), 1, 1),
+                            MTLSize::new((rows * 16).div_ceil(decode_tg), 1, 1),
+                            MTLSize::new(decode_tg, 1, 1),
                         );
                     } else {
                         matvec(&enc, &astates[0], &amats[0], hidden, l.wq.2, h_at, q_at);
@@ -1398,8 +1766,17 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
                 // Norm + rope + cache store.
                 if !probe_skip("attend") {
                     if hd == 256 {
+                        let (rope_row, skip) = if l.swa_rope {
+                            let local = local.expect("local rotary table was validated");
+                            (
+                                &local.rope[step * rp..(step + 1) * rp],
+                                (pos + 1).saturating_sub(local.window),
+                            )
+                        } else {
+                            (rope_row, 0)
+                        };
                         // head_dim-256 path: qk_prep256 deinterleaves the fused gate and
-                        // writes normed q to qn_at; attend_s32_256/attend_split_256 run
+                        // writes normed q to qn_at; the attention kernels run
                         // the scores; the sigmoid gate lands before wo.
                         enc.set_compute_pipeline_state(&qk_prep256_state);
                         enc.set_buffer(0, Some(y), e(q_at));
@@ -1411,7 +1788,7 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
                             n_kv_heads: req.n_kv_heads as u32,
                             kv_dim: req.kv_dim as u32,
                             eps: req.eps,
-                            pos: req.pos as u32,
+                            pos: pos as u32,
                             has_qk_norm: l.q_norm.is_some() as u32,
                             rot_dim: req.rot_dim as u32,
                             gate_in_q: l.gate_in_q as u32,
@@ -1432,8 +1809,8 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
                         enc.set_bytes(6, (256 * 4) as u64, kw.as_ptr() as *const _);
                         enc.set_bytes(
                             7,
-                            (req.rope.len() * 8) as u64,
-                            req.rope.as_ptr() as *const _,
+                            (rope_row.len() * 8) as u64,
+                            rope_row.as_ptr() as *const _,
                         );
                         enc.set_buffer(8, Some(y), e(qn_at));
                         enc.set_buffer(9, Some(y), e(qgate_at));
@@ -1449,35 +1826,42 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
                         for (index, value) in [
                             (4u64, req.kv_dim as u32),
                             (5, 256u32),
-                            (6, (req.pos + 1) as u32),
+                            (6, (pos + 1 - skip) as u32),
                             (7, group),
                         ] {
                             enc.set_bytes(index, 4, &value as *const u32 as *const _);
                         }
                         enc.set_bytes(8, 4, &req.scale as *const f32 as *const _);
-                        for (index, value) in [(9u64, l.k_off as u64), (10, l.v_off as u64)] {
+                        let start = skip * req.kv_dim;
+                        for (index, value) in [
+                            (9u64, (l.k_off + start) as u64),
+                            (10, (l.v_off + start) as u64),
+                        ] {
                             enc.set_bytes(index, 8, &value as *const u64 as *const _);
                         }
-                        if nsplit > 1 {
-                            enc.set_compute_pipeline_state(&attend_split256_state);
+                        if let Some((tiles, merge)) = tiled.as_ref().filter(|_| pos >= 255) {
+                            let (groups, parts, lead) = window_tiles(pos + 1, skip);
+                            enc.set_compute_pipeline_state(tiles);
                             enc.set_buffer(3, Some(y), e(sp_acc_at));
                             enc.set_buffer(11, Some(y), e(sp_md_at));
-                            enc.set_bytes(12, 4, &(nsplit as u32) as *const u32 as *const _);
+                            enc.set_bytes(12, 4, (&(parts as u32) as *const u32).cast());
+                            enc.set_bytes(13, 4, (&(lead as u32) as *const u32).cast());
                             enc.dispatch_thread_groups(
-                                MTLSize::new((req.n_heads * nsplit) as u64, 1, 1),
-                                MTLSize::new(512, 1, 1),
+                                MTLSize::new((req.n_heads * parts) as u64, 1, 1),
+                                MTLSize::new((groups * 32) as u64, 1, 1),
                             );
                             enc.memory_barrier_with_resources(&[y]);
-                            enc.set_compute_pipeline_state(&attend_merge_state);
+                            enc.set_compute_pipeline_state(merge);
                             enc.set_buffer(0, Some(y), e(sp_acc_at));
                             enc.set_buffer(1, Some(y), e(sp_md_at));
                             enc.set_buffer(2, Some(y), e(attn_at));
-                            enc.set_bytes(3, 4, &(nsplit as u32) as *const u32 as *const _);
-                            enc.set_bytes(4, 4, &(hd as u32) as *const u32 as *const _);
+                            enc.set_bytes(3, 4, (&(parts as u32) as *const u32).cast());
                             enc.dispatch_thread_groups(
                                 MTLSize::new(req.n_heads as u64, 1, 1),
-                                MTLSize::new(128, 1, 1),
+                                MTLSize::new(512, 1, 1),
                             );
+                        } else if nsplit > 1 {
+                            split_attention(&enc, nsplit);
                         } else {
                             enc.set_compute_pipeline_state(&attend256_state);
                             enc.set_buffer(3, Some(y), e(attn_at));
@@ -1510,7 +1894,7 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
                             head_dim: hd as u32,
                             kv_dim: req.kv_dim as u32,
                             eps: req.eps,
-                            pos: req.pos as u32,
+                            pos: pos as u32,
                             has_qk_norm: l.q_norm.is_some() as u32,
                             rot_dim: req.rot_dim as u32,
                             k_base: l.k_off as u64,
@@ -1530,8 +1914,8 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
                         enc.set_bytes(6, (hd * 4) as u64, kw.as_ptr() as *const _);
                         enc.set_bytes(
                             7,
-                            (req.rope.len() * 8) as u64,
-                            req.rope.as_ptr() as *const _,
+                            (rope_row.len() * 8) as u64,
+                            rope_row.as_ptr() as *const _,
                         );
                         // Bias buffers: real F32 regions when the model has them, any
                         // valid buffer otherwise (the kernel skips them on has_bias == 0).
@@ -1561,7 +1945,7 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
                             head_dim: hd,
                             n_q_heads: req.n_heads,
                             group: req.n_heads / req.n_kv_heads.max(1),
-                            n_pos: req.pos + 1,
+                            n_pos: pos + 1,
                             scale: req.scale,
                         };
                         enc.set_buffer(0, Some(&req.cache.buf), 0);
@@ -1580,34 +1964,13 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
                             enc.set_bytes(index, 8, &value as *const u64 as *const _);
                         }
                         if nsplit > 1 {
-                            // Flash-decoding: partial attention per position slice, then
-                            // a merge. The scalar bindings 4..=10 set above are identical;
-                            // only the outputs change.
-                            enc.set_compute_pipeline_state(&attend_split_state);
-                            enc.set_buffer(3, Some(y), e(sp_acc_at));
-                            enc.set_buffer(11, Some(y), e(sp_md_at));
-                            enc.set_bytes(12, 4, &(nsplit as u32) as *const u32 as *const _);
-                            enc.dispatch_thread_groups(
-                                MTLSize::new((req.n_heads * nsplit) as u64, 1, 1),
-                                MTLSize::new(512, 1, 1),
-                            );
-                            enc.memory_barrier_with_resources(&[y]);
-                            enc.set_compute_pipeline_state(&attend_merge_state);
-                            enc.set_buffer(0, Some(y), e(sp_acc_at));
-                            enc.set_buffer(1, Some(y), e(sp_md_at));
-                            enc.set_buffer(2, Some(y), e(attn_at));
-                            enc.set_bytes(3, 4, &(nsplit as u32) as *const u32 as *const _);
-                            enc.set_bytes(4, 4, &(hd as u32) as *const u32 as *const _);
-                            enc.dispatch_thread_groups(
-                                MTLSize::new(req.n_heads as u64, 1, 1),
-                                MTLSize::new(128, 1, 1),
-                            );
+                            split_attention(&enc, nsplit);
                         } else {
                             enc.set_compute_pipeline_state(&attend_state);
                             enc.set_buffer(3, Some(y), e(attn_at));
                             enc.dispatch_thread_groups(
                                 MTLSize::new(req.n_heads as u64, 1, 1),
-                                MTLSize::new(attend_tg(), 1, 1),
+                                MTLSize::new(attend_tg(hd), 1, 1),
                             );
                         }
                     }
@@ -1750,7 +2113,7 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
                         bar_c(&enc, b'n');
                     }
                 } else {
-                    resnorm(&enc, &refs.ffn_norm);
+                    resnorm(&enc, &refs.ffn_norm, 2 * li + 1);
                     bar_c(&enc, b'n');
                 }
             }
@@ -1761,14 +2124,23 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
                     mats,
                     states,
                     ffn_dim,
-                    sw_fused,
+                    activation,
                 } => {
+                    activation.bind_up(&enc, &gpu, &mats[1]);
                     matvec(&enc, &states[0], &mats[0], hidden, *ffn_dim, h_at, gate_at);
-                    matvec(&enc, &states[1], &mats[1], hidden, *ffn_dim, h_at, up_at);
+                    if *activation != DenseActivation::GateUp {
+                        matvec(&enc, &states[1], &mats[1], hidden, *ffn_dim, h_at, up_at);
+                        dispatched += 1;
+                    }
                     split_here!("gate_up");
                     bar(&enc);
-                    if !*sw_fused {
-                        enc.set_compute_pipeline_state(&swiglu_state);
+                    if *activation == DenseActivation::Separate {
+                        let state = if l.gelu {
+                            &gpu.pipelines[&("geglu_tanh", 1, 1)]
+                        } else {
+                            &swiglu_state
+                        };
+                        enc.set_compute_pipeline_state(state);
                         enc.set_buffer(0, Some(y), e(gate_at));
                         enc.set_buffer(1, Some(y), e(up_at));
                         let n = *ffn_dim as u32;
@@ -1779,17 +2151,14 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
                         );
                         split_here!("swiglu");
                         bar(&enc);
-                        matvec(
-                            &enc, &states[2], &mats[2], *ffn_dim, hidden, gate_at, delta_at,
-                        );
-                        dispatched += 4;
-                    } else {
+                        dispatched += 1;
+                    } else if *activation == DenseActivation::Down {
                         enc.set_buffer(8, Some(y), e(up_at));
-                        matvec(
-                            &enc, &states[2], &mats[2], *ffn_dim, hidden, gate_at, delta_at,
-                        );
-                        dispatched += 3;
                     }
+                    matvec(
+                        &enc, &states[2], &mats[2], *ffn_dim, hidden, gate_at, delta_at,
+                    );
+                    dispatched += 2;
                     split_here!("down");
                 }
                 FfnRefs::Moe {
@@ -2102,7 +2471,7 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
                                 enc.set_bytes(12, 8, &smats[2].w_off as *const u64 as *const _);
                                 dispatch_mv_indexed(
                                     &enc,
-                                    mats[2].ty,
+                                    &mats[2],
                                     *expert_ffn,
                                     hidden,
                                     *n_used + 1,
@@ -2214,12 +2583,15 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
                 bar(&enc);
             }
             dispatched += 8;
+            if start_early && li + 1 == first_submission {
+                submit_segment!();
+            }
         }
         // Final norm and the output projection, still in the same buffer; a
         // pending combine from the last MoE layer folds into the final norm.
         match pending_combine.take() {
             Some((slots, sig_last)) => combine_resnorm(&enc, &out_norm, slots, sig_last),
-            None => resnorm(&enc, &out_norm),
+            None => resnorm(&enc, &out_norm, 2 * layers.len()),
         }
         split_here!("resnorm");
         bar(&enc);
@@ -2239,6 +2611,19 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
             // Greedy: the winner reduces on the GPU; the readback below is
             // one 32-bit word instead of the whole vocabulary.
             bar(&enc);
+            if let Some(state) = &exclude_state {
+                enc.set_compute_pipeline_state(state);
+                enc.set_buffer(0, Some(y), e(out_logits_at));
+                enc.set_bytes(
+                    1,
+                    std::mem::size_of_val(excluded) as u64,
+                    excluded.as_ptr().cast(),
+                );
+                enc.set_bytes(2, 4, (&(excluded.len() as u32) as *const u32).cast());
+                enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(32, 1, 1));
+                bar(&enc);
+                dispatched += 1;
+            }
             enc.set_compute_pipeline_state(&argmax_state);
             enc.set_buffer(0, Some(y), e(out_logits_at));
             let v32 = vocab as u32;
@@ -2250,1052 +2635,192 @@ pub fn decode_token(req: &TokenReq) -> Option<TokenOut> {
             enc.set_buffer(0, Some(y), e(amax_at));
             let np = 64u32;
             enc.set_bytes(1, 4, &np as *const u32 as *const _);
-            enc.set_buffer(2, Some(y), e(amax_at + 64 * 2));
+            let winner = if chain {
+                tok_at + step + 1
+            } else {
+                amax_at + 64 * 2
+            };
+            enc.set_buffer(2, Some(y), e(winner));
             enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(32, 1, 1));
             split_here!("argmax");
-        }
-        enc.end_encoding();
-        if let (Some(counter), Some(resolved)) = (split_counter.as_ref(), split_resolved.as_ref()) {
-            let blit = cmd.new_blit_command_encoder();
-            blit.resolve_counters(counter, metal::NSRange::new(0, split_index), resolved, 0);
-            blit.end_encoding();
-        }
-        ENCODE_NS.fetch_add(t_encode.elapsed().as_nanos() as u64, Ordering::Relaxed);
-
-        let t_wait = std::time::Instant::now();
-        if any_mega && mega_debug() {
-            eprintln!(
-                "mega: encoded in {:.1} ms, committing ({} mega layers)",
-                t_encode.elapsed().as_secs_f64() * 1e3,
-                layers
-                    .iter()
-                    .filter(|l| matches!(&l.ffn, FfnRefs::Moe { mega: Some(_), .. }))
-                    .count()
-            );
-        }
-        let cmd = cmd.commit_and_wait();
-        if any_mega && mega_debug() {
-            eprintln!(
-                "mega: GPU wait {:.1} ms",
-                t_wait.elapsed().as_secs_f64() * 1e3
-            );
-        }
-        note_gpu_times(cmd);
-        gpu_failed.set(crate::command::command_failed(cmd));
-        if let Some(resolved) = split_resolved.as_ref() {
-            let mut cpu_end = 0u64;
-            let mut gpu_end = 0u64;
-            gpu.device.sample_timestamps(&mut cpu_end, &mut gpu_end);
-            let samples = unsafe {
-                std::slice::from_raw_parts(resolved.contents() as *const u64, split_index as usize)
-            };
-            let scale = if gpu_end > split_gpu_start {
-                (cpu_end - split_cpu_start) as f64 / (gpu_end - split_gpu_start) as f64
-            } else {
-                1.0
-            };
-            let mut split_acc: Vec<(&'static str, f64)> = Vec::new();
-            for (stage, label) in split_labels.iter().enumerate() {
-                let begin = samples[stage * 2];
-                let end = samples[stage * 2 + 1];
-                let ms = end.saturating_sub(begin) as f64 * scale / 1e6;
-                match split_acc.iter_mut().find(|(known, _)| known == label) {
-                    Some(entry) => entry.1 += ms,
-                    None => split_acc.push((*label, ms)),
-                }
-            }
-            let total: f64 = split_acc.iter().map(|entry| entry.1).sum();
-            for &(label, ms) in &split_acc {
-                let phase = match label {
-                    "resnorm" => crate::telemetry::Phase::Norm,
-                    "qkv" => crate::telemetry::Phase::Qkv,
-                    "attend" | "wo" => crate::telemetry::Phase::Attention,
-                    "router" => crate::telemetry::Phase::Router,
-                    "gate_up" | "swiglu" | "down" | "combine" => crate::telemetry::Phase::Experts,
-                    _ => crate::telemetry::Phase::Other,
-                };
-                crate::telemetry::record_global(
-                    phase,
-                    std::time::Duration::from_secs_f64(ms / 1e3),
-                );
-            }
-            static PRINTED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if !PRINTED.swap(true, Ordering::Relaxed) {
-                eprintln!("decode profile, ms/token (GPU counters, one submit):");
-                for (label, ms) in split_acc {
-                    eprintln!("  {label:<10} {ms:6.3} ({:4.1}%)", ms / total * 100.0);
+            if step + 1 < steps && split_counter.is_none() {
+                submit_segment!();
+            } else if step + 1 < steps {
+                // Reuse all scratch space only after the token, including
+                // its KV writes and recurrent update, is complete.
+                if let Some(ssm) = req.ssm {
+                    enc.memory_barrier_with_resources(&[y, &req.cache.buf, &ssm.buf]);
+                } else {
+                    enc.memory_barrier_with_resources(&[y, &req.cache.buf]);
                 }
             }
         }
-        WAIT_NS.fetch_add(t_wait.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        CALLS.fetch_add(1, Ordering::Relaxed);
-        DISPATCHES.fetch_add(dispatched + 2, Ordering::Relaxed);
-
-        if req.argmax {
-            let next = unsafe {
-                ((gpu.y_arena.contents() as *const f32).add(amax_at + 64 * 2) as *const u32).read()
-            };
-            TokenOut::Argmax(next)
-        } else {
-            let mut out = vec![0f32; vocab];
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    (gpu.y_arena.contents() as *const f32).add(out_logits_at),
-                    out.as_mut_ptr(),
-                    vocab,
-                );
-            }
-            TokenOut::Logits(out)
-        }
-    });
-    if gpu_failed.get() {
-        return None;
     }
-    Some(out)
+    enc.end_encoding();
+    ENCODE_NS.fetch_add(t_encode.elapsed().as_nanos() as u64, Ordering::Relaxed);
+
+    let t_wait = std::time::Instant::now();
+    if any_mega && mega_debug() {
+        eprintln!(
+            "mega: encoded in {:.1} ms, committing ({} mega layers)",
+            t_encode.elapsed().as_secs_f64() * 1e3,
+            layers
+                .iter()
+                .filter(|l| matches!(&l.ffn, FfnRefs::Moe { mega: Some(_), .. }))
+                .count()
+        );
+    }
+    let cmd = cmd.commit_and_wait();
+    if any_mega && mega_debug() {
+        eprintln!(
+            "mega: GPU wait {:.1} ms",
+            t_wait.elapsed().as_secs_f64() * 1e3
+        );
+    }
+    note_gpu_times(cmd);
+    let mut failed = crate::command::command_failed(cmd);
+    for submitted in pending {
+        if submitted.status() != metal::MTLCommandBufferStatus::Completed {
+            submitted.wait_until_completed();
+        }
+        failed |= crate::command::command_failed(&submitted);
+        note_gpu_times(&submitted);
+    }
+    if let Some(counter) = split_counter.as_ref().filter(|_| !failed) {
+        if split_truncated
+            || !decode_profile::record(
+                &gpu,
+                counter,
+                (split_cpu_start, split_gpu_start),
+                &split_labels,
+                steps,
+            )
+        {
+            decode_profile::warn_incomplete();
+        }
+    }
+    WAIT_NS.fetch_add(t_wait.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    CALLS.fetch_add(1, Ordering::Relaxed);
+    DISPATCHES.fetch_add(dispatched + 2 * steps as u64, Ordering::Relaxed);
+
+    if failed {
+        return Some(Err("Metal decode command failed"));
+    }
+    // The command completed and the arena is still locked. All readbacks
+    // are within the reserved logits, argmax and history regions.
+    let ptr = gpu.y_arena.contents() as *const f32;
+    let out = if chain {
+        unsafe {
+            std::ptr::copy_nonoverlapping(ptr.add(tok_at + 1).cast(), history.as_mut_ptr(), steps);
+        }
+        TokenOut::Argmax(history[steps - 1])
+    } else if req.argmax {
+        TokenOut::Argmax(unsafe { ptr.add(amax_at + 64 * 2).cast::<u32>().read() })
+    } else {
+        TokenOut::Logits(
+            unsafe { std::slice::from_raw_parts(ptr.add(out_logits_at), vocab) }.to_vec(),
+        )
+    };
+    Some(Ok(out))
 }
 
 pub(super) use crate::gpu::common::{dq_fmt, row_bytes};
 
-/// After a successful greedy decode, run `n_more` further tokens on-device:
-/// embed(hist[step]) -> layers 0..N -> output_head -> argmax -> hist[step+1],
-/// committed in one command buffer with exactly ONE wait at the end.
-pub fn decode_greedy_continue(req: &TokenReq, n_more: usize) -> Option<Vec<u32>> {
-    if n_more == 0 {
-        return Some(Vec::new());
-    }
-    if !is_attached() || !req.argmax {
-        return None;
-    }
-    let (embd_ty, embd_bytes, hidden) = req.embd?;
-    let seed_token = req.token_id?;
-    if hidden == 0 || hidden % 4 != 0 {
-        return None;
-    }
-    let hd = req.head_dim;
-    if (hd != 128 && hd != 256)
-        || req.rot_dim != hd && req.rot_dim * 2 != hd && !(hd == 256 && req.rot_dim == 64)
+/// Encode all steps starting at the supplied seed. Metal does not need
+/// a preceding single-token launch to capture a graph.
+pub fn decode_greedy_chain_checked(
+    req: &TokenReq,
+    steps: usize,
+) -> Result<Option<Vec<u32>>, &'static str> {
+    decode_greedy_chain_excluding(req, steps, None, &[])
+}
+
+/// Decode a Gemma chain with one local rotary row per input position.
+/// Global layers continue to use the full context and the request's table.
+pub fn decode_greedy_chain_swa(
+    req: &TokenReq,
+    steps: usize,
+    rope: &[[f32; 2]],
+    window: usize,
+) -> Result<Option<Vec<u32>>, &'static str> {
+    decode_greedy_chain_excluding(req, steps, Some((rope, window)), &[])
+}
+
+/// Decode with a fixed set of token IDs suppressed at every greedy step.
+/// Accept strictly increasing in-vocabulary IDs so the mask kernel never
+/// writes outside the logits or races on a duplicate ID. Larger masks
+/// decline before submission because inline Metal arguments fit 4 KiB.
+pub fn decode_greedy_chain_excluding(
+    req: &TokenReq,
+    steps: usize,
+    local: Option<(&[[f32; 2]], usize)>,
+    excluded: &[u32],
+) -> Result<Option<Vec<u32>>, &'static str> {
+    if excluded.len() > 1024
+        || excluded.len() >= req.output.2
+        || excluded
+            .last()
+            .is_some_and(|&id| id as usize >= req.output.2)
+        || excluded.windows(2).any(|w| w[0] >= w[1])
     {
-        return None;
+        return Ok(None);
     }
-    let span_end = (req.pos + n_more) * req.kv_dim;
-    if req.pos + n_more > req.cache_capacity {
-        return None;
+    let local = local.map(|(rope, window)| LocalAttention { rope, window });
+    if steps == 0 {
+        return Ok(Some(Vec::new()));
     }
-    let q_dim = req.n_heads * hd;
-    let kv = req.n_kv_heads * hd;
-    let vocab = req.output.2;
-    let rp = req.rot_dim / 2;
-
-    let Some(Some(cell)) = GPU.get().map(|c| c.as_ref()) else {
-        return None;
+    if !is_attached()
+        || req.embd.is_none()
+        || steps > req.cache_capacity.saturating_sub(req.pos)
+        || req.layers.iter().any(|l| l.gemma_extras()) != local.is_some()
+    {
+        return Ok(None);
+    }
+    let mut ids = vec![0u32; steps];
+    let Some(result) = objc::rc::autoreleasepool(|| {
+        decode_steps(req, &mut ids, BatchHead::Verify, local, excluded)
+    }) else {
+        return Ok(None);
     };
-    let mut gpu = lock_cell(cell);
+    DECODE_ATTEMPTS.fetch_add(steps as u64, Ordering::Relaxed);
+    result?;
+    DECODE_SUCCESSES.fetch_add(steps as u64, Ordering::Relaxed);
+    Ok(Some(ids))
+}
 
-    let embd_addr = embd_bytes.as_ptr() as usize;
-    let embd_chunk = gpu.chunk_for(embd_addr, embd_bytes.len())?;
-    let embd_base = (embd_addr - gpu.chunks[embd_chunk].start) as u64;
-    let rb = row_bytes(embd_ty, hidden)?;
-    let fmt = dq_fmt(embd_ty)?;
-
-    if req.layers.iter().any(|l| l.gdn.is_some()) {
+/// Compatibility entry point for attention-only chains. The checked call
+/// is required for recurrent models so a failed update cannot be replayed.
+pub fn decode_greedy_continue(req: &TokenReq, n_more: usize) -> Option<Vec<u32>> {
+    if n_more > 0 && req.ssm.is_some() {
         return None;
     }
-    let CachedDecodeLayers {
-        layers,
-        max_ffn,
-        max_slots,
-        max_expert,
-        ..
-    } = resolve_decode_layers(&mut gpu, req, hidden, q_dim, kv, span_end, false, false)?;
+    decode_greedy_chain_checked(req, n_more).ok().flatten()
+}
 
-    let out_norm = resolve_norm(&gpu, req.output_norm, hidden)?;
-    let out_mat = resolve(&gpu, req.output.0, req.output.1)?;
-    let out_state = gpu
-        .pipeline(out_mat.kernel, 1, lanes_per_row(out_mat.ty, hidden))?
-        .to_owned();
-
-    let attend_state = gpu.pipelines.get(&(attend_kernel(), 1, 1))?.to_owned();
-    let attend_split_state = gpu.pipelines.get(&("attend_split", 1, 1))?.to_owned();
-    let attend_merge_state = gpu.pipelines.get(&("attend_merge", 1, 1))?.to_owned();
-    let qk_prep_state = gpu.pipelines.get(&("qk_prep", 1, 1))?.to_owned();
-    let resnorm_state = gpu.pipelines.get(&("residual_norm", 1, 1))?.to_owned();
-    let qk_prep256_state = gpu.pipelines.get(&("qk_prep256", 1, 1))?.to_owned();
-    let attend256_state = gpu.pipelines.get(&("attend_s32_256", 1, 1))?.to_owned();
-    let attend_split256_state = gpu.pipelines.get(&("attend_split_256", 1, 1))?.to_owned();
-    let gate_mul_state = gpu.pipelines.get(&("attn_gate_mul", 1, 1))?.to_owned();
-
-    let sigmoid_gating = req
-        .layers
-        .iter()
-        .any(|l| matches!(l.ffn, TokenFfn::Moe { sigmoid: true, .. }));
-    let topk_state = gpu
-        .pipelines
-        .get(&(
-            if sigmoid_gating {
-                "sigmoid_topk"
-            } else {
-                "softmax_topk"
-            },
-            1,
-            1,
-        ))?
-        .to_owned();
-    let rtopk_state = gpu.pipelines.get(&("router_topk", 1, 1))?.to_owned();
-    let swiglu_state = gpu.pipelines.get(&("swiglu", 1, 1))?.to_owned();
-    let combine_state = gpu.pipelines.get(&("moe_combine", 1, 1))?.to_owned();
-    let combine_resnorm_state = gpu.pipelines.get(&("combine_resnorm", 1, 1))?.to_owned();
-    let argmax_state = gpu.pipelines.get(&("argmax_f32", 1, 1))?.to_owned();
-    let argmax_final_state = gpu.pipelines.get(&("argmax_final", 1, 1))?.to_owned();
-    let embed_state = gpu
-        .pipelines
-        .get(&("embed_row_f32_dtoken", 1, 1))?
-        .to_owned();
-    let zero_state = gpu.pipelines.get(&("zero_f32", 1, 1))?.to_owned();
-    let store_state = gpu.pipelines.get(&("store_u32_at", 1, 1))?.to_owned();
-
-    let align = |n: usize| (n + 63) & !63;
-    let wq_max = req
-        .layers
-        .iter()
-        .map(|l| l.wq.2)
-        .max()
-        .unwrap_or(q_dim)
-        .max(q_dim);
-    let x_at = 0usize;
-    let delta_at = x_at + align(hidden);
-    let h_at = delta_at + align(hidden);
-    let q_at = h_at + align(hidden);
-    let qn_at = q_at + align(wq_max);
-    let qgate_at = qn_at + align(q_dim);
-    let k_at = qgate_at + align(q_dim);
-    let v_at = k_at + align(kv);
-    let attn_at = v_at + align(kv);
-    let logits_at = attn_at + align(q_dim);
-    let ids_at = logits_at + align(max_expert.max(1));
-    let wts_at = ids_at + align(max_slots);
-    let gate_at = wts_at + align(max_slots);
-    let up_at = gate_at + align(max_slots * max_ffn);
-    let downo_at = up_at + align(max_slots * max_ffn);
-    let out_logits_at = downo_at + align(max_slots * hidden);
-    let flag_at = out_logits_at + align(vocab);
-    let ctr_at = flag_at + align(1);
-    let max_n_pos = req.pos + n_more;
-    let forced_split = crate::runtime::get().attention_split;
-    let max_nsplit = forced_split
-        .unwrap_or_else(|| (max_n_pos / 128).clamp(1, 12))
-        .clamp(1, 16)
-        .min(max_n_pos);
-    let sp_acc_at = ctr_at + align(1);
-    let sp_md_at = sp_acc_at + align(req.n_heads * max_nsplit * hd);
-    let amax_at = sp_md_at + align(req.n_heads * max_nsplit * 2);
-    let total = amax_at + align(64 * 2 + 1);
-    gpu.ensure_arenas(4096, total * 4);
-
-    let mut rope_tables: Vec<[f32; 2]> = Vec::new();
-    if req.rope.len() < n_more * rp {
-        if let Ok(lock) = ROPE_INV_FREQ.lock() {
-            if lock.len() >= rp {
-                rope_tables.reserve(n_more * rp);
-                for step in 0..n_more {
-                    let p = (req.pos + step) as f32;
-                    for &freq in &lock[..rp] {
-                        let (s, c) = (p * freq).sin_cos();
-                        rope_tables.push([s, c]);
-                    }
-                }
-            }
-        }
-    }
-    if req.rope.len() < n_more * rp && rope_tables.len() < n_more * rp {
-        return None;
-    }
-
-    let hist_buf = gpu.device.new_buffer(
-        ((n_more + 1) * 4) as u64,
-        metal::MTLResourceOptions::StorageModeShared,
-    );
-    unsafe {
-        *(hist_buf.contents() as *mut u32) = seed_token;
-        let yp = gpu.y_arena.contents() as *mut f32;
-        if let Some(n_used) = layers.iter().find_map(|l| match &l.ffn {
-            FfnRefs::Moe {
-                n_used,
-                shared: Some(_),
-                shared_gate: None,
-                ..
-            } => Some(*n_used),
-            _ => None,
-        }) {
-            *yp.add(wts_at + n_used) = 1.0;
-        }
-    }
-
-    objc::rc::autoreleasepool(|| {
-        let t_encode = std::time::Instant::now();
-        let command_buffer = gpu.queue.new_command_buffer();
-        let cmd = crate::command::CommandScope::new(command_buffer);
-        let enc =
-            cmd.compute_command_encoder_with_dispatch_type(metal::MTLDispatchType::Concurrent);
-        let y = &gpu.y_arena;
-        let bar_c = |enc: &metal::ComputeCommandEncoderRef| enc.memory_barrier_with_resources(&[y]);
-        let bar = |enc: &metal::ComputeCommandEncoderRef| enc.memory_barrier_with_resources(&[y]);
-        let e = |off: usize| (off * 4) as u64;
-
-        let matvec = |enc: &metal::ComputeCommandEncoderRef,
-                      state: &ComputePipelineState,
-                      mat: &MatRef,
-                      n_in: usize,
-                      n_out: usize,
-                      x_off: usize,
-                      y_off: usize| {
-            enc.set_compute_pipeline_state(state);
-            enc.set_buffer(0, Some(&gpu.chunks[mat.chunk].buf), 0);
-            enc.set_buffer(1, Some(y), e(x_off));
-            enc.set_buffer(2, Some(y), e(y_off));
-            let a = n_in as u32;
-            let b = n_out as u32;
-            enc.set_bytes(3, 4, &a as *const u32 as *const _);
-            enc.set_bytes(4, 4, &b as *const u32 as *const _);
-            enc.set_bytes(5, 8, &mat.w_off as *const u64 as *const _);
-            dispatch_mv(enc, mat.ty, n_in, n_out);
-        };
-
-        let matvec_idx = |enc: &metal::ComputeCommandEncoderRef,
-                          state: &ComputePipelineState,
-                          mat: &MatRef,
-                          n_in: usize,
-                          n_out: usize,
-                          x_off: usize,
-                          y_off: usize,
-                          stride: u64,
-                          slots: usize,
-                          x_stride: usize| {
-            enc.set_compute_pipeline_state(state);
-            enc.set_buffer(0, Some(&gpu.chunks[mat.chunk].buf), 0);
-            enc.set_buffer(1, Some(y), e(x_off));
-            enc.set_buffer(2, Some(y), e(y_off));
-            let a = n_in as u32;
-            let b = n_out as u32;
-            enc.set_bytes(3, 4, &a as *const u32 as *const _);
-            enc.set_bytes(4, 4, &b as *const u32 as *const _);
-            enc.set_bytes(5, 8, &mat.w_off as *const u64 as *const _);
-            enc.set_buffer(6, Some(y), e(ids_at));
-            let idx = GpuIdxArgs {
-                stride,
-                slots: slots as u32,
-                x_stride: x_stride as u32,
-                ids_stride: 0,
-                x_row_stride: 0,
-                y_row_stride: 0,
-                n_rows: 0,
-            };
-            enc.set_bytes(
-                7,
-                std::mem::size_of::<GpuIdxArgs>() as u64,
-                &idx as *const GpuIdxArgs as *const _,
-            );
-            dispatch_mv_indexed(enc, mat.ty, n_in, n_out, slots);
-        };
-
-        let resnorm = |enc: &metal::ComputeCommandEncoderRef, norm: &NormRef| {
-            enc.set_compute_pipeline_state(&resnorm_state);
-            enc.set_buffer(0, Some(y), e(x_at));
-            enc.set_buffer(1, Some(y), e(delta_at));
-            enc.set_buffer(2, Some(y), e(h_at));
-            enc.set_buffer(3, Some(&gpu.chunks[norm.chunk].buf), norm.off);
-            let n = hidden as u32;
-            enc.set_bytes(4, 4, &n as *const u32 as *const _);
-            enc.set_bytes(5, 4, &req.eps as *const f32 as *const _);
-            enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
-        };
-
-        let combine = |enc: &metal::ComputeCommandEncoderRef, slots: u32, sig_last: u32| {
-            enc.set_compute_pipeline_state(&combine_state);
-            enc.set_buffer(0, Some(y), e(downo_at));
-            enc.set_buffer(1, Some(y), e(wts_at));
-            enc.set_buffer(2, Some(y), e(delta_at));
-            let n = hidden as u32;
-            enc.set_bytes(3, 4, &n as *const u32 as *const _);
-            enc.set_bytes(4, 4, &slots as *const u32 as *const _);
-            enc.set_bytes(5, 4, &sig_last as *const u32 as *const _);
-            enc.dispatch_thread_groups(
-                MTLSize::new((hidden as u64).div_ceil(256), 1, 1),
-                MTLSize::new(256, 1, 1),
-            );
-        };
-
-        let combine_resnorm =
-            |enc: &metal::ComputeCommandEncoderRef, norm: &NormRef, slots: u32, sig_last: u32| {
-                enc.set_compute_pipeline_state(&combine_resnorm_state);
-                enc.set_buffer(0, Some(y), e(x_at));
-                enc.set_buffer(1, Some(y), e(delta_at));
-                enc.set_buffer(2, Some(y), e(h_at));
-                enc.set_buffer(3, Some(&gpu.chunks[norm.chunk].buf), norm.off);
-                let n = hidden as u32;
-                enc.set_bytes(4, 4, &n as *const u32 as *const _);
-                enc.set_bytes(5, 4, &req.eps as *const f32 as *const _);
-                enc.set_buffer(6, Some(y), e(downo_at));
-                enc.set_buffer(7, Some(y), e(wts_at));
-                enc.set_bytes(8, 4, &slots as *const u32 as *const _);
-                enc.set_bytes(9, 4, &sig_last as *const u32 as *const _);
-                enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(256, 1, 1));
-            };
-
-        for step in 0..n_more {
-            let pos = req.pos + step;
-            let n_pos = pos + 1;
-            let nsplit = forced_split
-                .unwrap_or_else(|| (n_pos / 128).clamp(1, 12))
-                .clamp(1, 16)
-                .min(n_pos);
-
-            enc.set_compute_pipeline_state(&embed_state);
-            enc.set_buffer(0, Some(&gpu.chunks[embd_chunk].buf), 0);
-            enc.set_buffer(1, Some(y), e(x_at));
-            let h_u = hidden as u32;
-            enc.set_bytes(2, 4, &h_u as *const u32 as *const _);
-            enc.set_bytes(3, 8, &embd_base as *const u64 as *const _);
-            let rb_u = rb as u32;
-            enc.set_bytes(4, 4, &rb_u as *const u32 as *const _);
-            enc.set_bytes(5, 4, &fmt as *const u32 as *const _);
-            enc.set_buffer(6, Some(&hist_buf), 0);
-            let tok_idx = step as u32;
-            enc.set_bytes(7, 4, &tok_idx as *const u32 as *const _);
-            let n_tg = crate::gpu::common::embed_row_groups(fmt, hidden) as u64;
-            enc.dispatch_thread_groups(MTLSize::new(n_tg, 1, 1), MTLSize::new(32, 1, 1));
-
-            enc.set_compute_pipeline_state(&zero_state);
-            enc.set_buffer(0, Some(y), e(delta_at));
-            let n_zero = hidden as u32;
-            enc.set_bytes(1, 4, &n_zero as *const u32 as *const _);
-            enc.dispatch_thread_groups(
-                MTLSize::new((hidden as u64).div_ceil(256), 1, 1),
-                MTLSize::new(256, 1, 1),
-            );
-
-            enc.memory_barrier_with_resources(&[y, &hist_buf]);
-
-            let rope_slice = if req.rope.len() >= (step + 1) * rp {
-                &req.rope[step * rp..(step + 1) * rp]
-            } else if rope_tables.len() >= (step + 1) * rp {
-                &rope_tables[step * rp..(step + 1) * rp]
-            } else {
-                &[]
-            };
-
-            let mut pending_combine: Option<(u32, u32)> = None;
-            for (l, refs) in req.layers.iter().zip(&*layers) {
-                let fused = match pending_combine.take() {
-                    Some((slots, sig_last)) => {
-                        combine_resnorm(&enc, &refs.attn_norm, slots, sig_last);
-                        bar_c(&enc);
-                        true
-                    }
-                    None => false,
-                };
-                if !fused {
-                    resnorm(&enc, &refs.attn_norm);
-                    bar_c(&enc);
-                }
-
-                let amats = refs.mats.as_ref().unwrap();
-                let astates = refs.mat_states.as_ref().unwrap();
-                matvec(&enc, &astates[0], &amats[0], hidden, l.wq.2, h_at, q_at);
-                matvec(&enc, &astates[1], &amats[1], hidden, kv, h_at, k_at);
-                matvec(&enc, &astates[2], &amats[2], hidden, kv, h_at, v_at);
-                bar_c(&enc);
-
-                if hd == 256 {
-                    enc.set_compute_pipeline_state(&qk_prep256_state);
-                    enc.set_buffer(0, Some(y), e(q_at));
-                    enc.set_buffer(1, Some(y), e(k_at));
-                    enc.set_buffer(2, Some(y), e(v_at));
-                    enc.set_buffer(3, Some(&req.cache.buf), 0);
-                    let args = QkPrep256Args {
-                        n_heads: req.n_heads as u32,
-                        n_kv_heads: req.n_kv_heads as u32,
-                        kv_dim: req.kv_dim as u32,
-                        eps: req.eps,
-                        pos: pos as u32,
-                        has_qk_norm: l.q_norm.is_some() as u32,
-                        rot_dim: req.rot_dim as u32,
-                        gate_in_q: l.gate_in_q as u32,
-                        k_base: l.k_off as u64,
-                        v_base: l.v_off as u64,
-                        rope_norm: req.rope_norm as u32,
-                        pad0: 0,
-                    };
-                    enc.set_bytes(
-                        4,
-                        std::mem::size_of::<QkPrep256Args>() as u64,
-                        &args as *const QkPrep256Args as *const _,
-                    );
-                    let ones = [1.0f32; 256];
-                    let qw = l.q_norm.unwrap_or(&ones);
-                    let kw = l.k_norm.unwrap_or(&ones);
-                    enc.set_bytes(5, (256 * 4) as u64, qw.as_ptr() as *const _);
-                    enc.set_bytes(6, (256 * 4) as u64, kw.as_ptr() as *const _);
-                    enc.set_bytes(
-                        7,
-                        (rope_slice.len() * 8) as u64,
-                        rope_slice.as_ptr() as *const _,
-                    );
-                    enc.set_buffer(8, Some(y), e(qn_at));
-                    enc.set_buffer(9, Some(y), e(qgate_at));
-                    enc.dispatch_thread_groups(
-                        MTLSize::new((req.n_heads + 2 * req.n_kv_heads) as u64, 1, 1),
-                        MTLSize::new(32, 1, 1),
-                    );
-                    enc.memory_barrier_with_resources(&[y, &req.cache.buf]);
-                    let group = (req.n_heads / req.n_kv_heads.max(1)) as u32;
-                    enc.set_buffer(0, Some(&req.cache.buf), 0);
-                    enc.set_buffer(1, Some(&req.cache.buf), 0);
-                    enc.set_buffer(2, Some(y), e(qn_at));
-                    for (index, value) in [
-                        (4u64, req.kv_dim as u32),
-                        (5, 256u32),
-                        (6, n_pos as u32),
-                        (7, group),
-                    ] {
-                        enc.set_bytes(index, 4, &value as *const u32 as *const _);
-                    }
-                    enc.set_bytes(8, 4, &req.scale as *const f32 as *const _);
-                    for (index, value) in [(9u64, l.k_off as u64), (10, l.v_off as u64)] {
-                        enc.set_bytes(index, 8, &value as *const u64 as *const _);
-                    }
-                    if nsplit > 1 {
-                        enc.set_compute_pipeline_state(&attend_split256_state);
-                        enc.set_buffer(3, Some(y), e(sp_acc_at));
-                        enc.set_buffer(11, Some(y), e(sp_md_at));
-                        enc.set_bytes(12, 4, &(nsplit as u32) as *const u32 as *const _);
-                        enc.dispatch_thread_groups(
-                            MTLSize::new((req.n_heads * nsplit) as u64, 1, 1),
-                            MTLSize::new(512, 1, 1),
-                        );
-                        enc.memory_barrier_with_resources(&[y]);
-                        enc.set_compute_pipeline_state(&attend_merge_state);
-                        enc.set_buffer(0, Some(y), e(sp_acc_at));
-                        enc.set_buffer(1, Some(y), e(sp_md_at));
-                        enc.set_buffer(2, Some(y), e(attn_at));
-                        enc.set_bytes(3, 4, &(nsplit as u32) as *const u32 as *const _);
-                        let hd_u = hd as u32;
-                        enc.set_bytes(4, 4, &hd_u as *const u32 as *const _);
-                        enc.dispatch_thread_groups(
-                            MTLSize::new(req.n_heads as u64, 1, 1),
-                            MTLSize::new(128, 1, 1),
-                        );
-                    } else {
-                        enc.set_compute_pipeline_state(&attend256_state);
-                        enc.set_buffer(3, Some(y), e(attn_at));
-                        enc.dispatch_thread_groups(
-                            MTLSize::new(req.n_heads as u64, 1, 1),
-                            MTLSize::new(512, 1, 1),
-                        );
-                    }
-                    if l.gate_in_q {
-                        enc.memory_barrier_with_resources(&[y]);
-                        enc.set_compute_pipeline_state(&gate_mul_state);
-                        enc.set_buffer(0, Some(y), e(attn_at));
-                        enc.set_buffer(1, Some(y), e(qgate_at));
-                        let n = q_dim as u32;
-                        enc.set_bytes(2, 4, &n as *const u32 as *const _);
-                        enc.dispatch_thread_groups(
-                            MTLSize::new((q_dim as u64).div_ceil(256), 1, 1),
-                            MTLSize::new(256, 1, 1),
-                        );
-                    }
-                } else {
-                    enc.set_compute_pipeline_state(&qk_prep_state);
-                    enc.set_buffer(0, Some(y), e(q_at));
-                    enc.set_buffer(1, Some(y), e(k_at));
-                    enc.set_buffer(2, Some(y), e(v_at));
-                    enc.set_buffer(3, Some(&req.cache.buf), 0);
-                    let args = QkPrepArgs {
-                        n_heads: req.n_heads as u32,
-                        n_kv_heads: req.n_kv_heads as u32,
-                        head_dim: hd as u32,
-                        kv_dim: req.kv_dim as u32,
-                        eps: req.eps,
-                        pos: pos as u32,
-                        has_qk_norm: l.q_norm.is_some() as u32,
-                        rot_dim: req.rot_dim as u32,
-                        k_base: l.k_off as u64,
-                        v_base: l.v_off as u64,
-                        has_bias: refs.q_bias.is_some() as u32,
-                        rope_norm: req.rope_norm as u32,
-                    };
-                    enc.set_bytes(
-                        4,
-                        std::mem::size_of::<QkPrepArgs>() as u64,
-                        &args as *const QkPrepArgs as *const _,
-                    );
-                    let ones = [1.0f32; ATTN_HEAD_DIM];
-                    let qw = l.q_norm.unwrap_or(&ones);
-                    let kw = l.k_norm.unwrap_or(&ones);
-                    enc.set_bytes(5, (hd * 4) as u64, qw.as_ptr() as *const _);
-                    enc.set_bytes(6, (hd * 4) as u64, kw.as_ptr() as *const _);
-                    enc.set_bytes(
-                        7,
-                        (rope_slice.len() * 8) as u64,
-                        rope_slice.as_ptr() as *const _,
-                    );
-                    let dummy = &gpu.chunks[refs.attn_norm.chunk].buf;
-                    for (index, b) in [(8u64, &refs.q_bias), (9, &refs.k_bias), (10, &refs.v_bias)]
-                    {
-                        match b {
-                            Some(rb) => {
-                                enc.set_buffer(index, Some(&gpu.chunks[rb.chunk].buf), rb.off)
-                            }
-                            None => enc.set_buffer(index, Some(dummy), 0),
-                        }
-                    }
-                    enc.dispatch_thread_groups(
-                        MTLSize::new((req.n_heads + 2 * req.n_kv_heads) as u64, 1, 1),
-                        MTLSize::new(32, 1, 1),
-                    );
-                    enc.memory_barrier_with_resources(&[y, &req.cache.buf]);
-                    let group = (req.n_heads / req.n_kv_heads.max(1)) as u32;
-                    enc.set_buffer(0, Some(&req.cache.buf), 0);
-                    enc.set_buffer(1, Some(&req.cache.buf), 0);
-                    enc.set_buffer(2, Some(y), e(q_at));
-                    for (index, value) in [
-                        (4u64, req.kv_dim as u32),
-                        (5, hd as u32),
-                        (6, n_pos as u32),
-                        (7, group),
-                    ] {
-                        enc.set_bytes(index, 4, &value as *const u32 as *const _);
-                    }
-                    enc.set_bytes(8, 4, &req.scale as *const f32 as *const _);
-                    for (index, value) in [(9u64, l.k_off as u64), (10, l.v_off as u64)] {
-                        enc.set_bytes(index, 8, &value as *const u64 as *const _);
-                    }
-                    if nsplit > 1 {
-                        enc.set_compute_pipeline_state(&attend_split_state);
-                        enc.set_buffer(3, Some(y), e(sp_acc_at));
-                        enc.set_buffer(11, Some(y), e(sp_md_at));
-                        enc.set_bytes(12, 4, &(nsplit as u32) as *const u32 as *const _);
-                        enc.dispatch_thread_groups(
-                            MTLSize::new((req.n_heads * nsplit) as u64, 1, 1),
-                            MTLSize::new(512, 1, 1),
-                        );
-                        enc.memory_barrier_with_resources(&[y]);
-                        enc.set_compute_pipeline_state(&attend_merge_state);
-                        enc.set_buffer(0, Some(y), e(sp_acc_at));
-                        enc.set_buffer(1, Some(y), e(sp_md_at));
-                        enc.set_buffer(2, Some(y), e(attn_at));
-                        enc.set_bytes(3, 4, &(nsplit as u32) as *const u32 as *const _);
-                        let hd_u = hd as u32;
-                        enc.set_bytes(4, 4, &hd_u as *const u32 as *const _);
-                        enc.dispatch_thread_groups(
-                            MTLSize::new(req.n_heads as u64, 1, 1),
-                            MTLSize::new(128, 1, 1),
-                        );
-                    } else {
-                        enc.set_compute_pipeline_state(&attend_state);
-                        enc.set_buffer(3, Some(y), e(attn_at));
-                        enc.dispatch_thread_groups(
-                            MTLSize::new(req.n_heads as u64, 1, 1),
-                            MTLSize::new(attend_tg(), 1, 1),
-                        );
-                    }
-                }
-                bar_c(&enc);
-
-                matvec(
-                    &enc,
-                    &astates[3],
-                    &amats[3],
-                    q_dim,
-                    hidden,
-                    attn_at,
-                    delta_at,
-                );
-                bar_c(&enc);
-
-                resnorm(&enc, &refs.ffn_norm);
-                bar_c(&enc);
-
-                match &refs.ffn {
-                    FfnRefs::Dense {
-                        mats,
-                        states,
-                        ffn_dim,
-                        sw_fused,
-                    } => {
-                        matvec(&enc, &states[0], &mats[0], hidden, *ffn_dim, h_at, gate_at);
-                        matvec(&enc, &states[1], &mats[1], hidden, *ffn_dim, h_at, up_at);
-                        bar_c(&enc);
-                        if !*sw_fused {
-                            enc.set_compute_pipeline_state(&swiglu_state);
-                            enc.set_buffer(0, Some(y), e(gate_at));
-                            enc.set_buffer(1, Some(y), e(up_at));
-                            let n = *ffn_dim as u32;
-                            enc.set_bytes(2, 4, &n as *const u32 as *const _);
-                            enc.dispatch_thread_groups(
-                                MTLSize::new((n as u64).div_ceil(256), 1, 1),
-                                MTLSize::new(256, 1, 1),
-                            );
-                            bar_c(&enc);
-                            matvec(
-                                &enc, &states[2], &mats[2], *ffn_dim, hidden, gate_at, delta_at,
-                            );
-                        } else {
-                            enc.set_buffer(8, Some(y), e(up_at));
-                            matvec(
-                                &enc, &states[2], &mats[2], *ffn_dim, hidden, gate_at, delta_at,
-                            );
-                        }
-                    }
-                    FfnRefs::Moe {
-                        router,
-                        router_state,
-                        router_bias,
-                        n_expert,
-                        mats,
-                        states,
-                        strides,
-                        expert_ffn,
-                        n_used,
-                        sw_fused,
-                        sigmoid,
-                        shared,
-                        shared_gate,
-                        gu_dual,
-                        down_tail,
-                        ..
-                    } => {
-                        let n_slots = *n_used + shared.is_some() as usize;
-                        let sig_last = if shared_gate.is_some() {
-                            1u32
-                        } else if shared.is_some() {
-                            2u32
-                        } else {
-                            0u32
-                        };
-                        if rtopk_fused() {
-                            enc.set_compute_pipeline_state(&rtopk_state);
-                            enc.set_buffer(0, Some(&gpu.chunks[router.chunk].buf), 0);
-                            enc.set_buffer(1, Some(y), e(h_at));
-                            enc.set_buffer(2, Some(y), e(ids_at));
-                            enc.set_buffer(3, Some(y), e(wts_at));
-                            let hd_u = hidden as u32;
-                            let n_u = *n_expert as u32;
-                            let k_u = *n_used as u32;
-                            enc.set_bytes(4, 4, &hd_u as *const u32 as *const _);
-                            enc.set_bytes(5, 4, &n_u as *const u32 as *const _);
-                            enc.set_bytes(6, 4, &k_u as *const u32 as *const _);
-                            enc.set_bytes(7, 8, &router.w_off as *const u64 as *const _);
-                            match router_bias {
-                                Some(rb) => {
-                                    enc.set_buffer(8, Some(&gpu.chunks[rb.chunk].buf), rb.off)
-                                }
-                                None => enc.set_buffer(8, Some(&gpu.chunks[router.chunk].buf), 0),
-                            }
-                            let sg_u = *sigmoid as u32;
-                            let hb_u = router_bias.is_some() as u32;
-                            enc.set_bytes(9, 4, &sg_u as *const u32 as *const _);
-                            enc.set_bytes(10, 4, &hb_u as *const u32 as *const _);
-                            enc.dispatch_thread_groups(
-                                MTLSize::new(1, 1, 1),
-                                MTLSize::new(256, 1, 1),
-                            );
-                        } else {
-                            matvec(
-                                &enc,
-                                router_state,
-                                router,
-                                hidden,
-                                *n_expert,
-                                h_at,
-                                logits_at,
-                            );
-                            bar(&enc);
-                            enc.set_compute_pipeline_state(&topk_state);
-                            enc.set_buffer(0, Some(y), e(logits_at));
-                            enc.set_buffer(1, Some(y), e(ids_at));
-                            enc.set_buffer(2, Some(y), e(wts_at));
-                            let n_u = *n_expert as u32;
-                            let k_u = *n_used as u32;
-                            enc.set_bytes(3, 4, &n_u as *const u32 as *const _);
-                            enc.set_bytes(4, 4, &k_u as *const u32 as *const _);
-                            match router_bias {
-                                Some(rb) => {
-                                    enc.set_buffer(5, Some(&gpu.chunks[rb.chunk].buf), rb.off);
-                                    let one = 1u32;
-                                    enc.set_bytes(6, 4, &one as *const u32 as *const _);
-                                }
-                                None => {
-                                    enc.set_buffer(5, Some(&gpu.chunks[router.chunk].buf), 0);
-                                    let zero = 0u32;
-                                    enc.set_bytes(6, 4, &zero as *const u32 as *const _);
-                                }
-                            }
-                            enc.dispatch_thread_groups(
-                                MTLSize::new(1, 1, 1),
-                                MTLSize::new(32, 1, 1),
-                            );
-                        }
-                        bar_c(&enc);
-
-                        if let Some((sg_mat, sg_state)) = shared_gate {
-                            matvec(&enc, sg_state, sg_mat, hidden, 1, h_at, wts_at + *n_used);
-                        }
-
-                        match gu_dual {
-                            Some(st) => {
-                                enc.set_compute_pipeline_state(st);
-                                enc.set_buffer(0, Some(&gpu.chunks[mats[0].chunk].buf), 0);
-                                enc.set_buffer(1, Some(y), e(h_at));
-                                enc.set_buffer(2, Some(y), e(gate_at));
-                                let a = hidden as u32;
-                                let b = *expert_ffn as u32;
-                                enc.set_bytes(3, 4, &a as *const u32 as *const _);
-                                enc.set_bytes(4, 4, &b as *const u32 as *const _);
-                                enc.set_bytes(5, 8, &mats[0].w_off as *const u64 as *const _);
-                                enc.set_buffer(6, Some(y), e(ids_at));
-                                let idx = GpuIdxArgs {
-                                    stride: strides[0],
-                                    slots: *n_used as u32,
-                                    x_stride: 0,
-                                    ids_stride: 0,
-                                    x_row_stride: 0,
-                                    y_row_stride: 0,
-                                    n_rows: 0,
-                                };
-                                enc.set_bytes(
-                                    7,
-                                    std::mem::size_of::<GpuIdxArgs>() as u64,
-                                    &idx as *const GpuIdxArgs as *const _,
-                                );
-                                enc.set_buffer(11, Some(&gpu.chunks[mats[1].chunk].buf), 0);
-                                enc.set_bytes(12, 8, &mats[1].w_off as *const u64 as *const _);
-                                enc.set_buffer(13, Some(y), e(up_at));
-                                let lpr = lanes_per_row(mats[0].ty, hidden) as u64;
-                                let tg = mv_tg();
-                                enc.dispatch_thread_groups(
-                                    MTLSize::new(
-                                        ((*expert_ffn * *n_used * 2) as u64 * lpr).div_ceil(tg),
-                                        1,
-                                        1,
-                                    ),
-                                    MTLSize::new(tg, 1, 1),
-                                );
-                            }
-                            None => {
-                                matvec_idx(
-                                    &enc,
-                                    &states[0],
-                                    &mats[0],
-                                    hidden,
-                                    *expert_ffn,
-                                    h_at,
-                                    gate_at,
-                                    strides[0],
-                                    *n_used,
-                                    0,
-                                );
-                                matvec_idx(
-                                    &enc,
-                                    &states[1],
-                                    &mats[1],
-                                    hidden,
-                                    *expert_ffn,
-                                    h_at,
-                                    up_at,
-                                    strides[1],
-                                    *n_used,
-                                    0,
-                                );
-                            }
-                        }
-                        if let Some((smats, sstates)) = shared {
-                            matvec(
-                                &enc,
-                                &sstates[0],
-                                &smats[0],
-                                hidden,
-                                *expert_ffn,
-                                h_at,
-                                gate_at + *n_used * *expert_ffn,
-                            );
-                            matvec(
-                                &enc,
-                                &sstates[1],
-                                &smats[1],
-                                hidden,
-                                *expert_ffn,
-                                h_at,
-                                up_at + *n_used * *expert_ffn,
-                            );
-                        }
-                        bar_c(&enc);
-
-                        if !*sw_fused {
-                            enc.set_compute_pipeline_state(&swiglu_state);
-                            enc.set_buffer(0, Some(y), e(gate_at));
-                            enc.set_buffer(1, Some(y), e(up_at));
-                            let n32 = (n_slots * *expert_ffn) as u32;
-                            enc.set_bytes(2, 4, &n32 as *const u32 as *const _);
-                            enc.dispatch_thread_groups(
-                                MTLSize::new((n32 as u64).div_ceil(256), 1, 1),
-                                MTLSize::new(256, 1, 1),
-                            );
-                            bar_c(&enc);
-                        } else {
-                            enc.set_buffer(8, Some(y), e(up_at));
-                        }
-
-                        match (down_tail, shared) {
-                            (Some(tail), Some((smats, _))) => {
-                                enc.set_compute_pipeline_state(tail);
-                                enc.set_buffer(0, Some(&gpu.chunks[mats[2].chunk].buf), 0);
-                                enc.set_buffer(1, Some(y), e(gate_at));
-                                enc.set_buffer(2, Some(y), e(downo_at));
-                                let a = *expert_ffn as u32;
-                                let b = hidden as u32;
-                                enc.set_bytes(3, 4, &a as *const u32 as *const _);
-                                enc.set_bytes(4, 4, &b as *const u32 as *const _);
-                                enc.set_bytes(5, 8, &mats[2].w_off as *const u64 as *const _);
-                                enc.set_buffer(6, Some(y), e(ids_at));
-                                let slots = (*n_used + 1) as u32;
-                                let idx = GpuIdxArgs {
-                                    stride: strides[2],
-                                    slots,
-                                    x_stride: *expert_ffn as u32,
-                                    ids_stride: 0,
-                                    x_row_stride: 0,
-                                    y_row_stride: 0,
-                                    n_rows: 0,
-                                };
-                                enc.set_bytes(
-                                    7,
-                                    std::mem::size_of::<GpuIdxArgs>() as u64,
-                                    &idx as *const GpuIdxArgs as *const _,
-                                );
-                                if *sw_fused {
-                                    enc.set_buffer(8, Some(y), e(up_at));
-                                }
-                                enc.set_buffer(11, Some(&gpu.chunks[smats[2].chunk].buf), 0);
-                                enc.set_bytes(12, 8, &smats[2].w_off as *const u64 as *const _);
-                                dispatch_mv_indexed(
-                                    &enc,
-                                    mats[2].ty,
-                                    *expert_ffn,
-                                    hidden,
-                                    *n_used + 1,
-                                );
-                            }
-                            _ => {
-                                matvec_idx(
-                                    &enc,
-                                    &states[2],
-                                    &mats[2],
-                                    *expert_ffn,
-                                    hidden,
-                                    gate_at,
-                                    downo_at,
-                                    strides[2],
-                                    *n_used,
-                                    *expert_ffn,
-                                );
-                                if let Some((smats, sstates)) = shared {
-                                    if *sw_fused {
-                                        enc.set_buffer(
-                                            8,
-                                            Some(y),
-                                            e(up_at + *n_used * *expert_ffn),
-                                        );
-                                    }
-                                    matvec(
-                                        &enc,
-                                        &sstates[2],
-                                        &smats[2],
-                                        *expert_ffn,
-                                        hidden,
-                                        gate_at + *n_used * *expert_ffn,
-                                        downo_at + *n_used * hidden,
-                                    );
-                                }
-                            }
-                        }
-                        bar_c(&enc);
-                        if cfuse() {
-                            pending_combine = Some((n_slots as u32, sig_last));
-                        } else {
-                            combine(&enc, n_slots as u32, sig_last);
-                        }
-                    }
-                }
-                if pending_combine.is_none() {
-                    bar(&enc);
-                }
-            }
-
-            match pending_combine.take() {
-                Some((slots, sig_last)) => combine_resnorm(&enc, &out_norm, slots, sig_last),
-                None => resnorm(&enc, &out_norm),
-            }
-            bar(&enc);
-            matvec(
-                &enc,
-                &out_state,
-                &out_mat,
-                hidden,
-                vocab,
-                h_at,
-                out_logits_at,
-            );
-            bar(&enc);
-
-            enc.set_compute_pipeline_state(&argmax_state);
-            enc.set_buffer(0, Some(y), e(out_logits_at));
-            let v32 = vocab as u32;
-            enc.set_bytes(1, 4, &v32 as *const u32 as *const _);
-            enc.set_buffer(2, Some(y), e(amax_at));
-            enc.dispatch_thread_groups(MTLSize::new(64, 1, 1), MTLSize::new(256, 1, 1));
-            bar(&enc);
-
-            enc.set_compute_pipeline_state(&argmax_final_state);
-            enc.set_buffer(0, Some(y), e(amax_at));
-            let np = 64u32;
-            enc.set_bytes(1, 4, &np as *const u32 as *const _);
-            enc.set_buffer(2, Some(y), e(amax_at + 64 * 2));
-            enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(32, 1, 1));
-            bar(&enc);
-
-            enc.set_compute_pipeline_state(&store_state);
-            enc.set_buffer(0, Some(&hist_buf), 0);
-            enc.set_buffer(1, Some(y), e(amax_at + 64 * 2));
-            let dst_idx = (step + 1) as u32;
-            enc.set_bytes(2, 4, &dst_idx as *const u32 as *const _);
-            enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(32, 1, 1));
-            enc.memory_barrier_with_resources(&[y, &hist_buf]);
-        }
-
-        enc.end_encoding();
-        ENCODE_NS.fetch_add(t_encode.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        let t_wait = std::time::Instant::now();
-        let cmd = cmd.commit_and_wait();
-        note_gpu_times(cmd);
-        WAIT_NS.fetch_add(t_wait.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        CALLS.fetch_add(1, Ordering::Relaxed);
-        DISPATCHES.fetch_add((n_more * (layers.len() * 8 + 4)) as u64, Ordering::Relaxed);
-        DECODE_ATTEMPTS.fetch_add(n_more as u64, Ordering::Relaxed);
-        if crate::command::command_failed(cmd) {
+/// Each query tile must fit within a single KV head. With fewer than 64
+/// heads, pairs leave more independent work for the GPU than quads do.
+pub(super) fn split_layout(
+    head_dim: usize,
+    heads: usize,
+    kv_heads: usize,
+) -> Option<(&'static str, usize)> {
+    let group = if heads == 0 && kv_heads == 0 {
+        // A recurrent-only model does not dispatch attention.
+        1
+    } else {
+        if heads == 0 || kv_heads == 0 || heads % kv_heads != 0 {
             return None;
         }
-        DECODE_SUCCESSES.fetch_add(n_more as u64, Ordering::Relaxed);
-
-        let mut results = vec![0u32; n_more];
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                (hist_buf.contents() as *const u32).add(1),
-                results.as_mut_ptr(),
-                n_more,
-            );
-        }
-        Some(results)
-    })
+        heads / kv_heads
+    };
+    match head_dim {
+        64 if group % 2 == 0 => Some(("attend_split_64_pair", 2)),
+        64 => Some(("attend_split_64", 1)),
+        128 if heads >= 64 && group % 4 == 0 => Some(("attend_split_quad", 4)),
+        128 if group % 2 == 0 => Some(("attend_split_pair", 2)),
+        128 => Some(("attend_split", 1)),
+        256 if group % 2 == 0 => Some(("attend_split_256_pair", 2)),
+        256 => Some(("attend_split_256", 1)),
+        _ => None,
+    }
 }

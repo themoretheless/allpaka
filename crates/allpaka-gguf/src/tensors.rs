@@ -169,6 +169,11 @@ impl GgufFile {
         self.header.tokens.as_deref()
     }
 
+    /// Merge scores for SentencePiece vocabularies.
+    pub fn vocab_scores(&self) -> Option<&[f32]> {
+        self.header.scores()
+    }
+
     /// BPE merge rules in rank order, when the file carries them.
     pub fn merges(&self) -> Option<&[String]> {
         self.header.merges.as_deref()
@@ -308,9 +313,45 @@ pub fn fingerprint(path: &Path) -> Result<String> {
     Ok(out)
 }
 
+/// Local identity for matching a running model to a file without publishing
+/// the user's absolute path. This is a file stamp, not a content checksum.
+pub fn local_file_key(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::time::UNIX_EPOCH;
+    let mut hash = Sha256::new();
+    hash.update(b"allpaka-local-file-v1");
+    for part in split_paths(path)? {
+        let path = part.canonicalize()?;
+        let meta = path.metadata()?;
+        if !meta.is_file() {
+            return Err(GgufError::Format("expected a file".into()));
+        }
+        hash.update(path.as_os_str().as_encoded_bytes());
+        hash.update([0]);
+        hash.update(meta.len().to_le_bytes());
+        let modified = meta
+            .modified()?
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        hash.update(modified.as_nanos().to_le_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            hash.update(meta.dev().to_le_bytes());
+            hash.update(meta.ino().to_le_bytes());
+        }
+    }
+    use std::fmt::Write;
+    let mut out = String::with_capacity(64);
+    for byte in hash.finalize() {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Ok(out)
+}
+
 /// Expand a possibly-split GGUF path (`name-00001-of-00002.gguf`) into every
 /// part's path, in order. A plain path yields just itself.
-fn split_paths(path: &Path) -> Result<Vec<std::path::PathBuf>> {
+pub fn split_paths(path: &Path) -> Result<Vec<std::path::PathBuf>> {
     let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
         return Ok(vec![path.to_path_buf()]);
     };
@@ -318,7 +359,9 @@ fn split_paths(path: &Path) -> Result<Vec<std::path::PathBuf>> {
     let Some(suffix_at) = stem.len().checked_sub(15) else {
         return Ok(vec![path.to_path_buf()]);
     };
-    let suffix = &stem[suffix_at..];
+    let Some(suffix) = stem.get(suffix_at..) else {
+        return Ok(vec![path.to_path_buf()]);
+    };
     let Some(body) = suffix.strip_prefix('-') else {
         return Ok(vec![path.to_path_buf()]);
     };
@@ -329,7 +372,7 @@ fn split_paths(path: &Path) -> Result<Vec<std::path::PathBuf>> {
     let (Ok(first), Ok(total)) = (a.parse::<u32>(), b.parse::<u32>()) else {
         return Ok(vec![path.to_path_buf()]);
     };
-    if total <= 1 || first != 1 {
+    if total <= 1 || first != 1 || a.len() != 5 || b.len() != 5 {
         return Ok(vec![path.to_path_buf()]);
     }
     let base = &stem[..suffix_at];

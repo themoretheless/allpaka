@@ -204,7 +204,9 @@ pub(crate) async fn get_public_share_api(
 ) -> ApiResult<Value> {
     let share = resolve_active_share(&app, &token)?;
     let shared = get_session(&app, &share.session_id)?;
-    let guard = shared.lock().unwrap();
+    let guard = shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     Ok(Json(sanitize_session_snapshot(&guard, &share)))
 }
 
@@ -215,7 +217,9 @@ pub(crate) async fn get_public_share_html(
     let share = resolve_active_share(&app, &token)?;
     let shared = get_session(&app, &share.session_id)?;
     let snap = {
-        let guard = shared.lock().unwrap();
+        let guard = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         sanitize_session_snapshot(&guard, &share)
     };
     let title = html_escape(

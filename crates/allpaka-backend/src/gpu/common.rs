@@ -42,7 +42,7 @@ pub fn gpu_time_stats() -> (u64, u64) {
 /// `embed_row_f32`, and `embed_row_f32_dtoken`).
 ///
 /// Both Metal (`shaders/kernels.metal`) and CUDA (`cuda/kernels.rs`) switch on
-/// these exact integer values (`0..=9`).
+/// these exact integer values (`0..=10`).
 #[inline]
 pub const fn dq_fmt(ty: GgmlType) -> Option<u32> {
     Some(match ty {
@@ -56,6 +56,7 @@ pub const fn dq_fmt(ty: GgmlType) -> Option<u32> {
         GgmlType::F16 => 7,
         GgmlType::F32 => 8,
         GgmlType::BF16 => 9,
+        GgmlType::Iq4Nl => 10,
         GgmlType::MlxQ4 | GgmlType::MlxQ8 | GgmlType::Other(_) => return None,
     })
 }
@@ -68,11 +69,11 @@ pub fn row_bytes(ty: GgmlType, n_in: usize) -> Option<usize> {
 }
 
 /// Number of 32-lane threadgroups/warps to launch for `embed_row_f32*` given
-/// unified `fmt` (`0..=9`) and `n_in` elements.
+/// unified `fmt` (`0..=10`) and `n_in` elements.
 ///
 /// Formats `0..=5` (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q2_K`, `Q3_K`) assign up to
-/// 256 elements per 32-lane group; formats `6..=9` (`Q5_0`, `F16`, `F32`,
-/// `BF16`) assign 32 elements per 32-lane group.
+/// 256 elements per 32-lane group; formats `6..=10` (`Q5_0`, `F16`, `F32`,
+/// `BF16`, `IQ4_NL`) assign 32 elements per 32-lane group.
 #[inline]
 pub const fn embed_row_groups(fmt: u32, n_in: usize) -> u32 {
     let g = if fmt <= 5 {
@@ -115,7 +116,7 @@ mod tests {
     }
 
     #[test]
-    fn dq_fmt_covers_all_ten_gguf_types_uniquely() {
+    fn dq_fmt_covers_all_supported_gguf_types_uniquely() {
         let cases = [
             (GgmlType::Q4K, 0),
             (GgmlType::Q5K, 1),
@@ -127,6 +128,7 @@ mod tests {
             (GgmlType::F16, 7),
             (GgmlType::F32, 8),
             (GgmlType::BF16, 9),
+            (GgmlType::Iq4Nl, 10),
         ];
         for (ty, code) in cases {
             assert_eq!(dq_fmt(ty), Some(code), "{ty:?}");
@@ -145,7 +147,7 @@ mod tests {
             assert_eq!(embed_row_groups(fmt, 512), 2);
             assert_eq!(embed_row_groups(fmt, 128), 1);
         }
-        for fmt in 6..=9 {
+        for fmt in 6..=10 {
             assert_eq!(embed_row_groups(fmt, 512), 16);
             assert_eq!(embed_row_groups(fmt, 128), 4);
         }

@@ -708,7 +708,11 @@ pub(crate) async fn session_api(
 ) -> ApiResult<Value> {
     let shared = get_session(&app, &id)?;
     let (_, _, project) = project_for_session(&app, &shared)?;
-    let working_dir = shared.lock().unwrap().working_dir.clone();
+    let working_dir = shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .working_dir
+        .clone();
     let focus_files: Vec<String> = shared
         .lock()
         .unwrap()

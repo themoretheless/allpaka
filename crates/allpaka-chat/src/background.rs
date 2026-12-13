@@ -84,7 +84,11 @@ impl Task {
             let record = Record {
                 schema_version: 1,
                 owner: self.owner.clone(),
-                snapshot: self.state.lock().unwrap().clone(),
+                snapshot: self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
             };
             if !std::fs::symlink_metadata(root.as_ref())?.is_dir() {
                 bail!("Invalid background storage");
@@ -116,13 +120,19 @@ impl Task {
         Ok(())
     }
     fn snapshot(&self) -> Value {
-        json!(*self.state.lock().unwrap())
+        json!(*self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
     }
     fn changed(&self) {
         self.events.send_modify(|v| *v = v.wrapping_add(1));
     }
     fn terminal(&self) -> bool {
-        let state = self.state.lock().unwrap();
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.status != TaskStatus::Running
             && (state.status == TaskStatus::Interrupted
                 || self
@@ -254,17 +264,21 @@ impl Manager {
             }
             let (events, _) = watch::channel(0);
             let id = record.snapshot.id.clone();
-            manager.0.lock().unwrap().insert(
-                id,
-                Arc::new(Task {
-                    storage: manager.1.clone(),
-                    started: Instant::now(),
-                    owner: record.owner,
-                    state: Mutex::new(record.snapshot),
-                    cancel: CancelToken::closed(),
-                    events,
-                }),
-            );
+            manager
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    id,
+                    Arc::new(Task {
+                        storage: manager.1.clone(),
+                        started: Instant::now(),
+                        owner: record.owner,
+                        state: Mutex::new(record.snapshot),
+                        cancel: CancelToken::closed(),
+                        events,
+                    }),
+                );
         }
         Ok(manager)
     }
@@ -278,7 +292,13 @@ impl Manager {
             .context("Background task not found in this conversation")
     }
     pub(crate) fn cancel_owned(&self, owner: &str) {
-        for task in self.0.lock().unwrap().values().filter(|t| t.owner == owner) {
+        for task in self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|t| t.owner == owner)
+        {
             let _ = task.cancel.cancel();
         }
     }
@@ -290,7 +310,7 @@ impl Manager {
             .values()
             .filter(|t| t.owner == owner)
             .map(|t| {
-                let state=t.state.lock().unwrap();
+                let state=t.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 json!({"id":state.id,"name":state.name,"status":state.status,"started_ms":state.started_ms,"finished_ms":state.finished_ms,"duration_ms":state.duration_ms,"exit_code":state.exit_code,"signal":state.signal,"stdout_bytes":state.stdout.len(),"stderr_bytes":state.stderr.len(),"stdout_truncated":state.stdout_truncated,"stderr_truncated":state.stderr_truncated,"error":state.error})
             })
             .collect();
@@ -335,10 +355,16 @@ impl Manager {
                     None => false,
                     Some(value) => value.as_bool().context("include_outputs must be boolean")?,
                 };
-                let tasks = self.0.lock().unwrap();
+                let tasks = self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let mut rows = Vec::new();
                 for task in tasks.values().filter(|task| task.owner == owner) {
-                    let state = task.state.lock().unwrap();
+                    let state = task
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let mut row = json!({"id":state.id,"name":state.name,"status":state.status,"started_ms":state.started_ms,"finished_ms":state.finished_ms,"duration_ms":state.duration_ms,"exit_code":state.exit_code,"signal":state.signal,"has_error":state.error.is_some(),"stdout_bytes":state.stdout.len(),"stderr_bytes":state.stderr.len(),"stdout_truncated":state.stdout_truncated,"stderr_truncated":state.stderr_truncated});
                     if include_outputs {
                         row["stdout"] = json!(state.stdout);
@@ -368,7 +394,10 @@ impl Manager {
                 Ok(json!({"cancel_requested":requested,"task":task.snapshot()}))
             }
             "cleanup" => {
-                let mut tasks = self.0.lock().unwrap();
+                let mut tasks = self
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let selected = args
                     .get("task_id")
                     .map(|value| value.as_str().context("task_id must be a string"))
@@ -443,7 +472,10 @@ impl Manager {
         }
         let timeout = integer(args, "timeout", 3600, 1, 86400)?;
         // Hold registry lock across admission + spawn so concurrent starts cannot exceed limits.
-        let mut tasks = self.0.lock().unwrap();
+        let mut tasks = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if tasks.len() >= 128
             || tasks
                 .values()
@@ -544,7 +576,10 @@ impl Manager {
                 }
             }
             {
-                let mut state = task.state.lock().unwrap();
+                let mut state = task
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 state.finished_ms = Some(timestamp_ms());
                 state.duration_ms =
                     Some(task.started.elapsed().as_millis().min(u64::MAX as u128) as u64);
@@ -567,7 +602,10 @@ impl Manager {
             }
             task.cancel.close();
             if task.persist("done").is_err() {
-                task.state.lock().unwrap().error = Some("receipt_storage_error".into());
+                task.state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .error = Some("receipt_storage_error".into());
             }
             task.changed();
         });
@@ -655,13 +693,19 @@ async fn drain(mut stream: impl AsyncRead + Unpin, task: Arc<Task>, stderr: bool
             Ok(0) => break,
             Ok(n) => n,
             Err(e) => {
-                task.state.lock().unwrap().error = Some(format!("Output read failed: {e}"));
+                task.state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .error = Some(format!("Output read failed: {e}"));
                 break;
             }
         };
         let take = n.min(OUTPUT_LIMIT - retained.len());
         if take == 0 {
-            let mut s = task.state.lock().unwrap();
+            let mut s = task
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if stderr {
                 s.stderr_truncated = true;
             } else {
@@ -671,7 +715,10 @@ async fn drain(mut stream: impl AsyncRead + Unpin, task: Arc<Task>, stderr: bool
         }
         retained.extend_from_slice(&buf[..take]);
         {
-            let mut s = task.state.lock().unwrap();
+            let mut s = task
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut text = String::from_utf8_lossy(&retained).into_owned();
             if text.len() > OUTPUT_LIMIT {
                 let mut end = OUTPUT_LIMIT;

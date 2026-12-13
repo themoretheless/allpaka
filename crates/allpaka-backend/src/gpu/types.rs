@@ -134,7 +134,7 @@ pub struct TokenLayer<'a> {
     /// Gemma 3: sandwich norms on the attention and FFN outputs (applied
     /// before each residual add), GeGLU instead of SwiGLU, and a local
     /// layer rotated with the second RoPE table (`set_rope_inv_freq_swa`).
-    /// Only the CUDA fused token path implements these; others decline.
+    /// Metal also accepts these on the single-token path with local RoPE.
     pub post_attn_norm: Option<&'a [f32]>,
     pub post_ffn_norm: Option<&'a [f32]>,
     pub gelu: bool,
@@ -180,6 +180,25 @@ pub enum TokenFfn<'a> {
     },
 }
 
+/// Outputs requested from a multi-token pass. The limit is determined
+/// by the accumulator and scratch sizes of the corresponding GPU kernels.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BatchHead {
+    /// Speculative arbitration needs a winner and normalized hidden state per row.
+    Verify,
+    /// Prompt prefill needs vocabulary logits for just the last row.
+    Last,
+}
+
+impl BatchHead {
+    pub const fn max_rows(self) -> usize {
+        match self {
+            Self::Verify => 8,
+            Self::Last => 16,
+        }
+    }
+}
+
 pub struct TokenReq<'a> {
     pub layers: &'a [TokenLayer<'a>],
     pub output_norm: &'a [u8],
@@ -191,10 +210,11 @@ pub struct TokenReq<'a> {
     pub embd: Option<(GgmlType, &'a [u8], usize)>,
     pub token_id: Option<u32>,
     /// The input row(s), `m * hidden` floats (`m == 1` for plain decode,
-    /// `m > 1` for MTP verification). Ignored when `embd` + `token_id` are used.
+    /// `m > 1` for verification or short prefill). Ignored for GPU embedding.
     pub x: &'a [f32],
     /// Number of consecutive tokens starting at `pos`. `1` is the single-token
-    /// decode path; `> 1` runs the speculative verify path.
+    /// decode path. Multi-row decode verifies drafts. On Metal,
+    /// `try_prompt_tokens` instead returns logits for the last row.
     pub m: usize,
     /// `(sin, cos)` pairs: `rot_dim / 2` entries per row, `m` rows back to back.
     pub rope: &'a [[f32; 2]],
@@ -237,9 +257,9 @@ pub enum TokenOut {
     },
 }
 
-/// A whole-token GPU request was rejected before submission. The checked API
-/// keeps this distinct from a successful GPU result so callers cannot silently
-/// mistake a CPU fallback for GPU execution.
+/// Compatibility diagnostic for a whole-token request. A `metal-command`
+/// failure can leave the cache partially updated. Use `try_decode_token`
+/// to distinguish execution failures from safe pre-submission declines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DecodeDecline {
     pub stage: &'static str,
@@ -284,8 +304,23 @@ pub fn reset_decode_path_stats() {
     DECODE_DECLINES.store(0, Relaxed);
 }
 
-/// Backend-neutral checked decode contract. New callers should use this
-/// rather than interpreting `None` from the compatibility API.
+/// Match the fallible Metal entry point on backends that currently
+/// expose only execution and pre-submission decline.
+#[cfg(not(target_os = "macos"))]
+pub fn try_decode_token(req: &TokenReq) -> Result<Option<TokenOut>, &'static str> {
+    match super::decode_token_checked(req) {
+        Ok(out) => Ok(Some(out)),
+        Err(reason) => {
+            if crate::runtime::get().tokenbuf_debug {
+                eprintln!("tokenbuf declined: {reason}");
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// Backend-neutral diagnostic for callers collecting execution statistics.
+/// For inference with a fallback use `try_decode_token`.
 pub fn decode_token_outcome(req: &TokenReq) -> crate::accel::AccelOutcome<TokenOut> {
     match super::decode_token_checked(req) {
         Ok(out) => crate::accel::AccelOutcome::Executed(out),
@@ -299,8 +334,9 @@ pub fn decode_token_outcome(req: &TokenReq) -> crate::accel::AccelOutcome<TokenO
 /// Extra weights for the fused prefill: with this present (and
 /// `prefill_begin` called for the chunk), the block reads the residual
 /// stream from GPU memory, norms on the GPU, folds the attention output
-/// back in, re-norms for the FFN and finishes with the router matmul -
-/// returning router logits instead of the projected rows.
+/// back in, re-norms for the FFN and finishes with the router matmul.
+/// An empty result leaves the logits on the device for the next grouped
+/// FFN. Otherwise the result is the host copy of the router logits.
 pub struct PrefillFusion<'a> {
     /// F32 raw norm weights, `hidden` floats each.
     pub attn_norm: &'a [u8],
@@ -464,4 +500,28 @@ pub struct GroupedFfnReq<'a> {
     pub shared: Option<GroupedShared<'a>>,
     /// Optional GPU-side routing (fused path).
     pub route: Option<GroupedRoute<'a>>,
+}
+
+#[cfg(any(test, target_os = "macos", feature = "cuda"))]
+/// The direct dense residual add is only equivalent to a gather and
+/// weighted combine for a single unit-weight hit at the same row.
+pub(super) fn dense_identity(req: &GroupedFfnReq<'_>) -> bool {
+    let Some(c) = &req.fused else {
+        return false;
+    };
+    let Ok(rows) = u32::try_from(c.m) else {
+        return false;
+    };
+    rows > 0
+        && req.n_expert == 1
+        && req.route.is_none()
+        && req.shared.is_none()
+        && req.x.is_empty()
+        && req.total_rows == c.m
+        && req.groups == [[0, 0, rows]]
+        && req.tok.iter().copied().eq(0..rows)
+        && c.tok_off.iter().copied().eq(0..=rows)
+        && c.hit_row == req.tok
+        && c.hit_w.len() == c.m
+        && c.hit_w.iter().all(|&w| w == 1.)
 }

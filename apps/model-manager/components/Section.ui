@@ -1,0 +1,22 @@
+#[use('./Palette.ui')]
+component Section {
+    width: 124;
+    height: 36;
+    text: '';
+    checked: false;
+    Rectangle {
+        radius: 8;
+        background: Brush {
+            color: props.checked ? (state.light ? tokens.light.selected : tokens.dark.selected) : (state.light ? tokens.light.canvas : tokens.dark.canvas);
+            hover: (state.light ? tokens.light.hover : tokens.dark.hover);
+            pressed: (state.light ? tokens.light.pressed : tokens.dark.pressed);
+            transition: 100ms;
+        };
+        Border {
+            width: 1;
+            background: Brush { color: props.checked ? (state.light ? tokens.light.accent : tokens.dark.accent) : (state.light ? tokens.light.canvas : tokens.dark.canvas); focus: (state.light ? tokens.light.focus : tokens.dark.focus); };
+        }
+        Text { text: props.text; color: props.checked ? (state.light ? tokens.light.accentText : tokens.dark.accentText) : (state.light ? tokens.light.muted : tokens.dark.muted); fontSize: 14; }
+        PointerArea { clicked -> events.clicked(); }
+    }
+}

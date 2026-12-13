@@ -290,7 +290,8 @@ fn gemm_every_dq_fmt_matches_cpu_dequant() {
     }
     let (n_in, n_out, m) = (256usize, 8usize, 32usize);
     // (type, block bytes, offsets of f16 scales inside a block)
-    let quant: [(GgmlType, usize, &[usize]); 7] = [
+    let quant: [(GgmlType, usize, &[usize]); 8] = [
+        (GgmlType::Iq4Nl, 18, &[0]),
         (GgmlType::Q4K, 144, &[0, 2]),
         (GgmlType::Q5K, 176, &[0, 2]),
         (GgmlType::Q6K, 210, &[208]),
@@ -315,7 +316,7 @@ fn gemm_every_dq_fmt_matches_cpu_dequant() {
     let mut cases: Vec<(GgmlType, usize, usize)> = Vec::new();
     for (i, &(ty, bb, scales)) in quant.iter().enumerate() {
         let off = i * slot;
-        let be = if bb == 34 || bb == 22 { 32 } else { 256 };
+        let be = ty.block_elements().unwrap() as usize;
         let rb = n_in / be * bb;
         let half = 0x211Fu16.to_le_bytes(); // ~0.01
         for blk in 0..n_out * n_in / be {

@@ -1029,7 +1029,13 @@ fn bad(e: impl ToString) -> crate::ApiError {
     error(StatusCode::BAD_REQUEST, e)
 }
 fn known_project(app: &App, id: &str) -> std::result::Result<(), crate::ApiError> {
-    if app.projects.lock().unwrap().iter().any(|p| p.id == id) {
+    if app
+        .projects
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|p| p.id == id)
+    {
         Ok(())
     } else {
         Err(error(StatusCode::NOT_FOUND, "Project not found"))

@@ -198,9 +198,13 @@ async fn run_stage_turn(
     }));
     s.messages.push(Message::text("user", prompt));
     let shared: SharedSession = Arc::new(Mutex::new(s));
-    let trace = app
-        .observability
-        .begin(&shared.lock().unwrap().id, &settings.project_id)?;
+    let trace = app.observability.begin(
+        &shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .id,
+        &settings.project_id,
+    )?;
     let mut span = trace.span("workflow", "stage", None);
     let outcome = nested_turn(app.clone(), shared.clone(), &trace, span.id()).await;
     span.finish(

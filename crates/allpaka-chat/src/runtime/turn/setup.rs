@@ -32,7 +32,10 @@ pub(crate) struct TurnContext {
 impl TurnContext {
     pub(crate) async fn prepare(app: &App, s: &SharedSession, settings: &Settings) -> Result<Self> {
         let (p, fallbacks, editor_route) = {
-            let providers = app.providers.lock().unwrap();
+            let providers = app
+                .providers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let p = providers
                 .iter()
                 .find(|p| p.id == settings.provider)
@@ -63,7 +66,11 @@ impl TurnContext {
             };
             (p, fallbacks, editor_route)
         };
-        let ephemeral = s.lock().unwrap().ephemeral.clone();
+        let ephemeral = s
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ephemeral
+            .clone();
         let project = match &ephemeral {
             Some(e) => e.project.clone(),
             None => app
@@ -98,7 +105,10 @@ impl TurnContext {
         tool_settings.allow_writes &= project.roots.iter().any(|r| r.writable);
         let cmd_enabled = plugins::tool_unlocked(&app.plugins, "run_command")
             && policy.commands != CommandExecution::Disabled;
-        let scheduled_origin = s.lock().unwrap().scheduled_origin;
+        let scheduled_origin = s
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .scheduled_origin;
         let mut schemas = tools::schemas(&tool_settings, cmd_enabled);
         schemas.push(conversation_search::schema());
         schemas.push(memory::schema());
@@ -214,7 +224,7 @@ impl TurnContext {
         };
         let rag_wakeup = if let Some(rag_id) = &rag_plugin_id {
             let is_first = {
-                let state = s.lock().unwrap();
+                let state = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 state.messages.len() == 1
             };
             if is_first {
@@ -233,9 +243,10 @@ impl TurnContext {
             system
         };
         let rag_context = if let Some(rag_id) = &rag_plugin_id {
-            let query = last_user_text(&s.lock().unwrap())
-                .unwrap_or_default()
-                .to_string();
+            let query =
+                last_user_text(&s.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+                    .unwrap_or_default()
+                    .to_string();
             if query.is_empty() {
                 None
             } else {
@@ -254,7 +265,7 @@ impl TurnContext {
             && matches!(settings.mode, Mode::Plan | Mode::Auto | Mode::Goal)
         {
             let (wd, focus) = {
-                let st = s.lock().unwrap();
+                let st = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 (
                     st.working_dir.clone(),
                     st.file_checkpoints

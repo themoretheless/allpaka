@@ -48,7 +48,12 @@ impl Turn<'_> {
 
         let mut cursor = 0usize;
         while cursor < calls.len() {
-            let steered_now = !self.s.lock().unwrap().steering.is_empty();
+            let steered_now = !self
+                .s
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .steering
+                .is_empty();
             let mut seen_sigs = std::collections::HashSet::new();
             let remaining_parallel = calls[cursor..]
                 .iter()
@@ -132,7 +137,12 @@ impl Turn<'_> {
                 Some(self.parent_span),
             );
             // A steering instruction invalidates the unexecuted remainder of this batch.
-            let steered = !self.s.lock().unwrap().steering.is_empty();
+            let steered = !self
+                .s
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .steering
+                .is_empty();
             let (result, batch_edits) = if steered {
                 (
                     Ok(
@@ -282,7 +292,11 @@ impl Turn<'_> {
             Vec::new()
         };
         let readable_roots: Vec<PathBuf> = project.roots.iter().map(|r| r.path.clone()).collect();
-        let session_id_owned = s.lock().unwrap().id.clone();
+        let session_id_owned = s
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .id
+            .clone();
         let exec_ctx = crate::ExecContext {
             data: Some(app.data.as_ref()),
             session_id: ctx.ephemeral.is_none().then_some(session_id_owned.as_str()),
@@ -353,7 +367,7 @@ impl Turn<'_> {
         } else if name == "memory_recall" {
             app.memory.recall(&settings.project_id, &args)
         } else if name == "conversation_search" {
-            let session = s.lock().unwrap();
+            let session = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             conversation_search::search(
                 &session.messages,
                 session.compaction.as_ref().map_or(0, |c| c.through),
@@ -365,7 +379,7 @@ impl Turn<'_> {
                     .get("base_revision")
                     .map(|value| value.as_u64().context("Invalid plan base_revision"))
                     .transpose()?;
-                let mut state = s.lock().unwrap();
+                let mut state = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let prev_plan = state.plan.clone();
                 let prev_rev = state.plan_revision;
                 plan::update(&mut state, steps, base, "agent", false)?;
@@ -502,7 +516,8 @@ impl Turn<'_> {
                             }))
                         {
                             checkpoint.tool = name.to_owned();
-                            let mut state = s.lock().unwrap();
+                            let mut state =
+                                s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                             state.file_checkpoints.push(checkpoint);
                             let excess = state
                                 .file_checkpoints

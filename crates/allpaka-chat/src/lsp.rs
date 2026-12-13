@@ -132,7 +132,12 @@ impl LspClient {
                         let _ = reader_client
                             .send_raw(&json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null }))
                             .await;
-                    } else if let Some(tx) = reader_client.pending.lock().unwrap().remove(&id) {
+                    } else if let Some(tx) = reader_client
+                        .pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&id)
+                    {
                         if let Some(err) = msg.get("error") {
                             let _ = tx.send(Err(anyhow::anyhow!("LSP error: {err}")));
                         } else {
@@ -216,7 +221,10 @@ impl LspClient {
     async fn request(&self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, tx);
         if let Err(err) = self
             .send_raw(&json!({
                 "jsonrpc": "2.0",
@@ -226,14 +234,20 @@ impl LspClient {
             }))
             .await
         {
-            self.pending.lock().unwrap().remove(&id);
+            self.pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&id);
             return Err(err);
         }
         match tokio::time::timeout(std::time::Duration::from_secs(15), rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => bail!("LSP server closed channel"),
             Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
+                self.pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&id);
                 bail!("LSP request `{method}` timed out after 15s")
             }
         }
@@ -249,7 +263,10 @@ impl LspClient {
             None,
         }
         let action = {
-            let mut map = self.opened_versions.lock().unwrap();
+            let mut map = self
+                .opened_versions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             match map.get_mut(&uri) {
                 None => {
                     map.insert(uri.clone(), (hash, 1));

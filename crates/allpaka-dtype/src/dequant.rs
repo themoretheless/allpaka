@@ -33,6 +33,11 @@ pub fn dequant_into(ty: GgmlType, data: &[u8], dst: &mut [f32]) -> Result<(), Dt
         GgmlType::F32 => f32_bytes_to_f32(data, dst),
         GgmlType::F16 => f16_bytes_to_f32(data, dst),
         GgmlType::BF16 => bf16_bytes_to_f32(data, dst),
+        GgmlType::Iq4Nl => {
+            for (block, out) in data.chunks_exact(18).zip(dst.chunks_exact_mut(32)) {
+                dequant_iq4_nl_block_slice(block, out);
+            }
+        }
         GgmlType::Q5_0 => {
             for (block, out) in data.chunks_exact(22).zip(dst.chunks_exact_mut(32)) {
                 dequant_q5_0_block_slice(block, out);
@@ -103,6 +108,20 @@ pub fn dequant_q8_0_block_slice(block: &[u8], out: &mut [f32]) {
     #[cfg(not(target_arch = "aarch64"))]
     for (&q, slot) in block[2..34].iter().zip(out.iter_mut()) {
         *slot = d * (q as i8) as f32;
+    }
+}
+
+/// GGML IQ4_NL codebook in nibble order.
+pub const IQ4_NL_VALUES: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
+/// Each byte holds two codes 16 positions apart. The half scale can be negative.
+pub fn dequant_iq4_nl_block_slice(block: &[u8], out: &mut [f32]) {
+    let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+    for (j, &packed) in block[2..18].iter().enumerate() {
+        out[j] = d * IQ4_NL_VALUES[(packed & 15) as usize] as f32;
+        out[j + 16] = d * IQ4_NL_VALUES[(packed >> 4) as usize] as f32;
     }
 }
 
@@ -270,6 +289,38 @@ mod tests {
         assert!(f16_to_f32(0x7c00).is_infinite());
         assert!(f16_to_f32(0x7c01).is_nan());
         assert!((f16_to_f32(0x0001) - 2f32.powi(-24)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn iq4_nl_uses_all_codes_in_both_halves_and_checks_block_geometry() {
+        let ty = GgmlType::from_id(20);
+        assert_eq!(ty, GgmlType::Iq4Nl);
+        assert_eq!(ty.expected_bytes(64), Ok(36));
+        let mut bytes = vec![0u8];
+        for scale in [1., -0.5] {
+            bytes.extend(f32_to_f16(scale).to_le_bytes());
+            bytes.extend((0u8..16).map(|i| i | ((15 - i) << 4)));
+        }
+        // ggml IQ4_NL to_float on 0xf0, 0xe1, ..., 0x0f at unit scale.
+        let expected = [
+            -127., -104., -83., -65., -49., -35., -22., -10., 1., 13., 25., 38., 53., 69., 89.,
+            113.,
+        ];
+        let out = dequant(ty, &bytes[1..], 64).unwrap();
+        for (i, x) in expected.into_iter().enumerate() {
+            assert_eq!(out[i], x);
+            assert_eq!(out[31 - i], x);
+            assert_eq!(out[32 + i], -0.5 * x);
+            assert_eq!(out[63 - i], -0.5 * x);
+        }
+        assert!(matches!(
+            dequant(ty, &bytes[2..], 64),
+            Err(DtypeError::ByteLengthMismatch { .. })
+        ));
+        assert!(matches!(
+            dequant(ty, &bytes[1..], 63),
+            Err(DtypeError::UnalignedElementCount { .. })
+        ));
     }
 
     #[test]

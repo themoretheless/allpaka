@@ -4,7 +4,14 @@
 use crate::*;
 
 pub(crate) fn routes(app: App) -> Router {
-    Router::new()
+    let router = Router::new();
+    #[cfg(feature = "desktop-models")]
+    let router = if app.ext.desktop_models.is_some() {
+        router.route("/api/desktop/models", post(desktop_models::action))
+    } else {
+        router
+    };
+    router
         .route(
             "/",
             get(|State(app): State<App>| async move {
@@ -63,7 +70,54 @@ pub(crate) fn routes(app: App) -> Router {
                 )
             }),
         )
-        .route("/api/worker/run", post(remote_worker::run))
+        .route(
+            "/coordinator.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../../web/coordinator.js"),
+                )
+            }),
+        )
+        .route(
+            "/swarm-teams.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../../web/swarm-teams.js"),
+                )
+            }),
+        )
+        .route(
+            "/studio-client.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../../web/studio-client.js"),
+                )
+            }),
+        )
+        .route("/api/swarm/probe", post(remote_worker::probe))
+        .route(
+            "/api/swarm/teams",
+            get(swarm_teams::list).post(swarm_teams::save),
+        )
+        .route("/api/swarm/teams/remove", post(swarm_teams::remove))
+        .route(
+            "/api/swarm/client",
+            get(remote_worker::client_status).post(remote_worker::client_action),
+        )
+        .route(
+            "/api/swarm/client/agents",
+            post(remote_worker::notify_agents),
+        )
+        .route("/api/swarm/discover", post(remote_worker::discover))
+        .route("/api/swarm/invite", post(remote_worker::invite))
+        .route("/api/swarm/invitations", post(remote_worker::invitations))
+        .route(
+            "/api/swarm/connections",
+            get(remote_worker::connections).post(remote_worker::decide),
+        )
         .route("/api/config", get(config))
         .route("/api/permission-presets", get(sandbox::presets_api))
         .route("/api/memory/notes", get(memory::list).post(memory::save))
@@ -544,6 +598,7 @@ pub(crate) fn routes(app: App) -> Router {
         .route("/api/sessions/:id/plan", get(read_plan).post(save_plan))
         .layer(DefaultBodyLimit::max(10_000_000))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
+        .merge(remote_worker::routes())
         .with_state(app)
 }
 pub(crate) async fn guard(
@@ -551,13 +606,6 @@ pub(crate) async fn guard(
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
-    if req.uri().path() == "/api/worker/run" {
-        if !remote_worker::authorized(req.headers()) {
-            return error(StatusCode::UNAUTHORIZED, "Worker authentication required")
-                .into_response();
-        }
-        return next.run(req).await;
-    }
     let path = req.uri().path();
     let is_webhook_trigger =
         path.starts_with("/api/webhooks/trigger/") && req.method() == axum::http::Method::POST;

@@ -1,0 +1,14 @@
+#[use('./Palette.ui')]
+component Caption {
+    text: '';
+    fontSize: 14;
+    color: (state.light ? tokens.light.text : tokens.dark.text);
+    height: 20;
+    Rectangle {
+        background: #00000000;
+        Frame {
+            columns: [auto, *];
+            Text { cell: 1 1; text: props.text; fontSize: props.fontSize; color: props.color; }
+        }
+    }
+}

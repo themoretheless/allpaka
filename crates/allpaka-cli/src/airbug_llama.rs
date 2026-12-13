@@ -2,6 +2,7 @@
 //! schema. Candidate = allpaka, baseline = llama-bench; AB/BA order is balanced
 //! across independent process pairs.
 
+use crate::benchmark_report::BenchmarkReport;
 use ::airbug::{
     analysis::{self, Decision},
     Availability, Case, Direction, Metric, Observation, Run, Status,
@@ -31,35 +32,60 @@ pub struct Options {
     pub out: PathBuf,
 }
 
-#[derive(Debug, Deserialize)]
-struct AllpakaReport {
-    measurements: Vec<AllpakaMeasurement>,
+// This is a throughput requirement for each phase. Airbug's paired
+// statistical decision uses its own configurable margin.
+const MIN_PREFILL: f64 = 1.01;
+const MIN_DECODE: f64 = 1.15;
+
+fn throughput_ratio(candidate: Option<f64>, baseline: Option<f64>) -> Option<f64> {
+    let (a, b) = (candidate?, baseline?);
+    let ratio = a / b;
+    (a > 0.0 && b > 0.0 && ratio.is_finite() && ratio > 0.0).then_some(ratio)
 }
 
-#[derive(Debug, Deserialize)]
-struct AllpakaMeasurement {
-    name: String,
-    summary: AllpakaSummary,
-    #[serde(default)]
-    fast_path: AllpakaFastPath,
-    /// Tokens in KV before the measured phase, as the bench reports it.
-    #[serde(default)]
-    context_tokens: Option<usize>,
+fn record_target(summary: &mut Value, comparisons: &[analysis::Comparison]) -> Vec<&'static str> {
+    let mut misses = Vec::new();
+    for (phase, minimum) in [("prefill", MIN_PREFILL), ("decode", MIN_DECODE)] {
+        let ratio = comparisons
+            .iter()
+            .find(|c| c.case == phase && c.metric == "tok_s")
+            .and_then(|c| throughput_ratio(c.candidate, c.baseline));
+        let passed = ratio.is_some_and(|r| r >= minimum);
+        summary[format!("{phase}_ratio")] = serde_json::json!(ratio);
+        summary[format!("{phase}_passed")] = passed.into();
+        if !passed {
+            misses.push(phase);
+        }
+    }
+    if comparisons
+        .iter()
+        .any(|c| c.decision == Decision::Regression)
+    {
+        misses.push("airbug regression");
+    }
+    summary["minimum_ratios"] = serde_json::json!({"prefill": MIN_PREFILL, "decode": MIN_DECODE});
+    summary["target_met"] = misses.is_empty().into();
+    misses
 }
 
-#[derive(Debug, Deserialize)]
-struct AllpakaSummary {
-    median: f64,
-}
+/// Each tool runs in a separate process. Check both phases, both
+/// engines and every repetition against the first reported accelerator.
+#[derive(Default)]
+struct BenchmarkDevice(Option<(String, String)>);
 
-#[derive(Debug, Default, Deserialize)]
-struct AllpakaFastPath {
-    #[serde(default)]
-    attempts: u64,
-    #[serde(default)]
-    successes: u64,
-    #[serde(default)]
-    declines: u64,
+impl BenchmarkDevice {
+    fn check(&mut self, backend: &str, name: &str) -> Result<()> {
+        anyhow::ensure!(
+            matches!(backend, "metal" | "cuda") && !name.trim().is_empty(),
+            "expected a named Metal or CUDA device"
+        );
+        let (expected, device) = self.0.get_or_insert_with(|| (backend.into(), name.into()));
+        anyhow::ensure!(
+            expected == backend && device == name,
+            "GPU mismatch: expected {expected} {device}, got {backend} {name}"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,8 +93,21 @@ struct LlamaRow {
     n_prompt: u32,
     n_gen: u32,
     n_depth: u32,
+    type_k: String,
+    type_v: String,
+    gpu_info: String,
+    backends: String,
+    n_gpu_layers: i32,
+    #[serde(default)]
+    n_cpu_moe: u32,
+    #[serde(default)]
+    no_kv_offload: bool,
     #[serde(default)]
     samples_ts: Vec<f64>,
+    /// llama-bench rounds samples_ts to a few significant digits. Use the
+    /// measured nanoseconds when available to decide close comparisons.
+    #[serde(default)]
+    samples_ns: Option<Vec<u64>>,
     /// Some builds expose a single avg_ts instead of samples_ts.
     #[serde(default)]
     avg_ts: Option<f64>,
@@ -156,8 +195,15 @@ fn allpaka_bench_env(cmd: &mut Command, opts: &Options, report_path: &Path) {
     }
 }
 
-fn run_allpaka(opts: &Options, pair: u32, work: &Path) -> Result<(f64, f64)> {
+fn run_allpaka(
+    opts: &Options,
+    pair: u32,
+    work: &Path,
+    device: &mut BenchmarkDevice,
+) -> Result<(f64, f64)> {
     let report_path = work.join(format!("allpaka-{pair}.json"));
+    // A prior run in the same output directory must not supply this sample.
+    std::fs::File::create(&report_path)?;
     let log_path = work.join(format!("allpaka-{pair}.log"));
     let mut cmd = Command::new(&opts.allpaka_bin);
     cmd.arg("bench").arg("--engine").arg(&opts.model);
@@ -177,27 +223,44 @@ fn run_allpaka(opts: &Options, pair: u32, work: &Path) -> Result<(f64, f64)> {
         "allpaka bench failed; see {}",
         log_path.display()
     );
-    let report: AllpakaReport = serde_json::from_slice(
+    let report: BenchmarkReport = serde_json::from_slice(
         &std::fs::read(&report_path)
             .with_context(|| format!("reading {}", report_path.display()))?,
     )?;
-    let prefill = report
-        .measurements
-        .iter()
-        .find(|m| m.name == "prefill")
-        .context("allpaka report missing prefill")?;
-    let decode = report
-        .measurements
-        .iter()
-        .find(|m| m.name == "decode")
-        .context("allpaka report missing decode")?;
     anyhow::ensure!(
-        decode.context_tokens == Some(DECODE_DEPTH as usize),
-        "allpaka decode is not a depth-{} workload (report says {:?}); the llama arm \
-         would be paired against a context allpaka is not measured in",
-        DECODE_DEPTH,
-        decode.context_tokens
+        report.metadata.kv_format.as_deref() == Some("f16"),
+        "expected allpaka with f16 KV"
     );
+    device.check(
+        &report.metadata.device,
+        report
+            .metadata
+            .device_name
+            .as_deref()
+            .context("missing allpaka GPU name")?,
+    )?;
+    let measurement = |name: &str| {
+        let mut rows = report.measurements.iter().filter(|m| m.name == name);
+        let row = rows
+            .next()
+            .with_context(|| format!("allpaka report missing {name}"))?;
+        anyhow::ensure!(
+            rows.next().is_none(),
+            "duplicate allpaka {name} measurement"
+        );
+        Ok::<_, anyhow::Error>(row)
+    };
+    let prefill = measurement("prefill")?;
+    let decode = measurement("decode")?;
+    for (phase, tokens, depth) in [(prefill, opts.pp, 0), (decode, opts.tg, DECODE_DEPTH)] {
+        anyhow::ensure!(
+            phase.tokens == tokens as usize
+                && phase.input_tokens.len() == phase.tokens
+                && phase.context_tokens == Some(depth as usize),
+            "expected {} workload of {tokens} tokens at depth {depth}",
+            phase.name
+        );
+    }
     anyhow::ensure!(
         decode.fast_path.attempts == opts.tg as u64
             && decode.fast_path.successes == opts.tg as u64
@@ -222,25 +285,59 @@ fn cooldown(opts: &Options) {
 /// charges it a prefix that the allpaka arm does not carry.
 const DECODE_DEPTH: u32 = 1;
 
-fn llama_rate(rows: &[LlamaRow], prompt: u32, gen: u32, depth: u32) -> Result<f64> {
-    let row = rows
+fn llama_rate(
+    rows: &[LlamaRow],
+    prompt: u32,
+    gen: u32,
+    depth: u32,
+    device: &mut BenchmarkDevice,
+) -> Result<f64> {
+    let mut matches = rows
         .iter()
-        .find(|r| r.n_prompt == prompt && r.n_gen == gen && r.n_depth == depth)
+        .filter(|r| r.n_prompt == prompt && r.n_gen == gen && r.n_depth == depth);
+    let row = matches
+        .next()
         .with_context(|| format!("llama-bench row missing pp={prompt} tg={gen} depth={depth}"))?;
-    if let Some(v) = row
-        .samples_ts
-        .iter()
-        .copied()
-        .find(|v| v.is_finite() && *v > 0.0)
-    {
-        return Ok(v);
+    anyhow::ensure!(matches.next().is_none(), "duplicate llama-bench row");
+    anyhow::ensure!(
+        row.type_k == "f16"
+            && row.type_v == "f16"
+            && row.n_cpu_moe == 0
+            && !row.no_kv_offload
+            && row.n_gpu_layers == 99,
+        "expected llama-bench with GPU offload and f16 KV"
+    );
+    let has = |name: &str| {
+        row.backends
+            .split(',')
+            .any(|b| b.trim().eq_ignore_ascii_case(name))
+    };
+    let backend = match (has("mtl") || has("metal"), has("cuda")) {
+        (true, false) => "metal",
+        (false, true) => "cuda",
+        _ => bail!("expected a single Metal or CUDA backend in llama-bench"),
+    };
+    device.check(backend, &row.gpu_info)?;
+    let reported = match row.samples_ts.as_slice() {
+        [v] => Some(*v),
+        [] => row.avg_ts,
+        _ => bail!("expected one llama-bench sample per process"),
     }
-    row.avg_ts
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .context("llama-bench row has no samples_ts/avg_ts")
+    .filter(|v| v.is_finite() && *v > 0.0)
+    .context("llama-bench row missing valid throughput")?;
+    match row.samples_ns.as_deref() {
+        Some([ns]) if *ns > 0 => Ok((f64::from(prompt) + f64::from(gen)) * 1e9 / *ns as f64),
+        Some(_) => bail!("expected one positive llama-bench duration per process"),
+        None => Ok(reported),
+    }
 }
 
-fn run_llama(opts: &Options, pair: u32, work: &Path) -> Result<(f64, f64)> {
+fn run_llama(
+    opts: &Options,
+    pair: u32,
+    work: &Path,
+    device: &mut BenchmarkDevice,
+) -> Result<(f64, f64)> {
     let pp_json = work.join(format!("llama-pp-{pair}.json"));
     let pp_log = work.join(format!("llama-pp-{pair}.log"));
     let tg_json = work.join(format!("llama-tg-{pair}.json"));
@@ -310,8 +407,8 @@ fn run_llama(opts: &Options, pair: u32, work: &Path) -> Result<(f64, f64)> {
     let pp_rows: Vec<LlamaRow> = parse_llama_json(&std::fs::read(&pp_json)?)?;
     let tg_rows: Vec<LlamaRow> = parse_llama_json(&std::fs::read(&tg_json)?)?;
     Ok((
-        llama_rate(&pp_rows, opts.pp, 0, 0)?,
-        llama_rate(&tg_rows, 0, opts.tg, DECODE_DEPTH)?,
+        llama_rate(&pp_rows, opts.pp, 0, 0, device)?,
+        llama_rate(&tg_rows, 0, opts.tg, DECODE_DEPTH, device)?,
     ))
 }
 
@@ -326,6 +423,21 @@ fn parse_llama_json(bytes: &[u8]) -> Result<Vec<LlamaRow>> {
 
 /// Run paired allpaka/llama throughput benches and write an airbug `Run`.
 pub fn run(opts: Options) -> Result<()> {
+    for key in [
+        "ALLPAKA_SKIP",
+        "ALLPAKA_PF_SKIP",
+        "ALLPAKA_NO_STAGE_BARRIER",
+        "ALLPAKA_NO_BARRIER",
+        "ALLPAKA_ATTN_ZERO",
+        "ALLPAKA_GDN_ZERO",
+        "ALLPAKA_MOE_ZERO",
+        "ALLPAKA_BENCH_TOKENS",
+    ] {
+        anyhow::ensure!(
+            std::env::var_os(key).is_none(),
+            "cannot compare the standard workload with {key} set"
+        );
+    }
     anyhow::ensure!((1..=32768).contains(&opts.pp), "pp must be in 1..=32768");
     anyhow::ensure!((1..=32768).contains(&opts.tg), "tg must be in 1..=32768");
     anyhow::ensure!(
@@ -406,12 +518,13 @@ pub fn run(opts: Options) -> Result<()> {
             .into(),
     );
 
+    let mut gpu = BenchmarkDevice::default();
     for w in 1..=opts.warmup {
         eprintln!("airbug warmup {w}/{} (discarded)", opts.warmup);
         let tag = 10_000 + w;
-        let _ = run_allpaka(&opts, tag, &work)?;
+        let _ = run_allpaka(&opts, tag, &work, &mut gpu)?;
         cooldown(&opts);
-        let _ = run_llama(&opts, tag, &work)?;
+        let _ = run_llama(&opts, tag, &work, &mut gpu)?;
         cooldown(&opts);
     }
 
@@ -424,14 +537,14 @@ pub fn run(opts: Options) -> Result<()> {
         eprintln!("airbug pair {pair}/{}", opts.repeats);
         let allpaka_first = pair % 2 == 1;
         let (ap, lp) = if allpaka_first {
-            let ap = run_allpaka(&opts, pair, &work)?;
+            let ap = run_allpaka(&opts, pair, &work, &mut gpu)?;
             cooldown(&opts);
-            let lp = run_llama(&opts, pair, &work)?;
+            let lp = run_llama(&opts, pair, &work, &mut gpu)?;
             (ap, lp)
         } else {
-            let lp = run_llama(&opts, pair, &work)?;
+            let lp = run_llama(&opts, pair, &work, &mut gpu)?;
             cooldown(&opts);
-            let ap = run_allpaka(&opts, pair, &work)?;
+            let ap = run_allpaka(&opts, pair, &work, &mut gpu)?;
             (ap, lp)
         };
         ap_pp.push(ap.0);
@@ -474,6 +587,7 @@ pub fn run(opts: Options) -> Result<()> {
             .reduce(f64::max)
     }
 
+    let (backend, device_name) = gpu.0.context("no device measurements")?;
     // Legacy-shaped summary for scripts/bench-matrix.sh consumers.
     let mut summary = serde_json::json!({
         "model": opts.model.display().to_string(),
@@ -482,14 +596,17 @@ pub fn run(opts: Options) -> Result<()> {
         "tg": opts.tg,
         "warmup": opts.warmup,
         "cooldown_ms": opts.cooldown_ms,
-        "comparison_validated": true,
+        "backend": backend,
+        "device_name": device_name,
+        "kv_format": "f16",
+        "comparison_validated": false,
         "schema": "airbug-llama-v1",
         "limitations": [
             "llama-bench generates its own token stream; MoE routing is not identical",
-            "KV precision must be verified against the allpaka capability report",
             "Machine thermal state dominates absolute tok/s; prefer Δ% / decision"
         ],
     });
+    let misses = record_target(&mut summary, &comparisons);
     for c in &comparisons {
         let key_a = format!("allpaka_{}", c.case);
         let key_l = format!("llama_{}", c.case);
@@ -515,18 +632,21 @@ pub fn run(opts: Options) -> Result<()> {
     println!("AIRBUG_RESULT={}", serde_json::to_string(&run)?);
     println!();
     println!(
-        "{:<10} {:>10} {:>10} {:>10} {:<16}",
-        "case", "llama", "allpaka", "Δ%", "decision"
+        "{:<10} {:>10} {:>10} {:>10} {:>10} {:<16}",
+        "case", "llama", "allpaka", "ratio", "paired Δ%", "decision"
     );
     for c in &comparisons {
         println!(
-            "{:<10} {:>10} {:>10} {:>10} {:<16}",
+            "{:<10} {:>10} {:>10} {:>10} {:>10} {:<16}",
             c.case,
             c.baseline
                 .map(|v| format!("{v:.2}"))
                 .unwrap_or_else(|| "-".into()),
             c.candidate
                 .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "-".into()),
+            throughput_ratio(c.candidate, c.baseline)
+                .map(|r| format!("{r:.4}x"))
                 .unwrap_or_else(|| "-".into()),
             c.change_percent
                 .map(|v| format!("{v:+.2}"))
@@ -539,20 +659,15 @@ pub fn run(opts: Options) -> Result<()> {
     println!("  run:         {}", run_path.display());
     println!("  comparison:  {}", cmp_path.display());
 
-    let failed = comparisons
-        .iter()
-        .any(|c| c.decision == Decision::Regression);
-    if failed && opts.check {
-        bail!(
-            "airbug reported a regression vs llama at ±{}%",
-            opts.threshold_percent
+    if !misses.is_empty() {
+        let message = format!(
+            "missed llama.cpp target (prefill >= {MIN_PREFILL}x, decode >= {MIN_DECODE}x): {}",
+            misses.join(", ")
         );
-    }
-    if failed {
-        eprintln!(
-            "note: regression vs llama at ±{}% (pass --check to fail the process)",
-            opts.threshold_percent
-        );
+        if opts.check {
+            bail!(message);
+        }
+        eprintln!("{message} (pass --check to fail the process)");
     }
     Ok(())
 }
@@ -595,4 +710,101 @@ pub fn resolve_llama_bench(explicit: Option<PathBuf>) -> PathBuf {
     explicit
         .or_else(|| std::env::var_os("LLAMA_BENCH").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("llama-bench"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_requires_both_phase_medians_even_when_statistics_are_inconclusive() {
+        let mut run = Run::new();
+        run.cases = cases(480, 32, Path::new("fixture.gguf"));
+        for (phase, rate) in [("prefill", 101.0), ("decode", 115.0)] {
+            push_obs(&mut run, phase, "baseline", 0, 1, 0, 100.0).unwrap();
+            push_obs(&mut run, phase, "candidate", 1, 1, 0, rate).unwrap();
+        }
+        run.status = Status::Complete;
+        let mut phases = analysis::compare(&run, None, 5.0, 0.05).unwrap();
+        let mut summary = serde_json::json!({});
+        assert!(record_target(&mut summary, &phases).is_empty());
+        assert_eq!(summary["target_met"], true);
+        assert_eq!(summary["minimum_ratios"]["prefill"], 1.01);
+        assert_eq!(summary["minimum_ratios"]["decode"], 1.15);
+        phases[0].candidate = Some(100.9999);
+        phases[1].candidate = Some(500.0);
+        assert_eq!(record_target(&mut summary, &phases), ["prefill"]);
+        phases[0].candidate = Some(500.0);
+        phases[1].candidate = Some(114.9999);
+        assert_eq!(record_target(&mut summary, &phases), ["decode"]);
+        assert_eq!(summary["target_met"], false);
+        assert_eq!(record_target(&mut summary, &phases[..1]), ["decode"]);
+        assert!(summary["decode_ratio"].is_null());
+    }
+
+    #[test]
+    fn llama_sample_requires_a_unique_matching_gpu_workload() {
+        let mut row = serde_json::json!({
+            "n_prompt": 0, "n_gen": 32, "n_depth": 1, "n_gpu_layers": 99,
+            "gpu_info": "test", "backends": "BLAS,MTL", "type_k": "f16", "type_v": "f16", "avg_ts": 200.0
+        });
+        let rate = |json: &Value| {
+            llama_rate(
+                &parse_llama_json(&serde_json::to_vec(json).unwrap()).unwrap(),
+                0,
+                32,
+                1,
+                &mut BenchmarkDevice::default(),
+            )
+        };
+        assert_eq!(rate(&row).unwrap(), 200.0);
+        assert!(rate(&serde_json::json!([row, row])).is_err());
+        row["samples_ts"] = serde_json::json!([201.0]);
+        assert_eq!(rate(&row).unwrap(), 201.0);
+        row["samples_ns"] = serde_json::json!([159203980]);
+        assert_eq!(rate(&row).unwrap(), 32e9 / 159203980.0);
+        for (key, value) in [
+            ("samples_ns", serde_json::json!([])),
+            ("samples_ns", serde_json::json!([0])),
+            ("samples_ns", serde_json::json!([1, 2])),
+            ("samples_ts", serde_json::json!([0.0])),
+            ("samples_ts", serde_json::json!([1.0, 200.0])),
+            ("n_depth", 480.into()),
+            ("n_gpu_layers", 0.into()),
+            ("n_cpu_moe", 1.into()),
+            ("no_kv_offload", true.into()),
+            ("type_v", "q8_0".into()),
+            ("gpu_info", "".into()),
+            ("backends", "BLAS".into()),
+            ("backends", "MTL,CUDA".into()),
+        ] {
+            let mut bad = row.clone();
+            bad[key] = value;
+            assert!(rate(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn every_phase_and_pair_must_use_the_same_gpu() {
+        let mut gpu = BenchmarkDevice::default();
+        gpu.check("metal", "GPU A").unwrap();
+        gpu.check("metal", "GPU A").unwrap();
+        assert!(gpu.check("metal", "GPU B").is_err());
+        assert!(gpu.check("cuda", "GPU A").is_err());
+        assert!(gpu.check("metal", "  ").is_err());
+    }
+
+    #[test]
+    fn invalid_measurements_cannot_pass() {
+        for bad in [
+            None,
+            Some(0.0),
+            Some(-1.0),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+        ] {
+            assert_eq!(throughput_ratio(Some(120.0), bad), None);
+            assert_eq!(throughput_ratio(bad, Some(100.0)), None);
+        }
+    }
 }

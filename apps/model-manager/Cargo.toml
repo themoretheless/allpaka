@@ -1,0 +1,44 @@
+[package]
+name = "allpaka-model-manager"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.96"
+publish = false
+
+# The inference workspace stays usable without a windowing stack or Forma's MSRV.
+[workspace]
+
+[features]
+default = ["native"]
+native = ["forma/native", "dep:arboard", "dep:open", "dep:winit"]
+
+[dependencies]
+allpaka-model-hub = { path = "../../crates/allpaka-model-hub" }
+anyhow = "1"
+arboard = { version = "3", default-features = false, optional = true }
+open = { version = "5", optional = true }
+winit = { version = "0.30", default-features = false, optional = true }
+clap = { version = "4", features = ["derive"] }
+forma = { git = "https://github.com/themoretheless/forma", rev = "c873c4c25cba6706c42ff6baea0bf9c4b323273c" }
+fs2 = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+getrandom = "0.4"
+tokio = { version = "1", features = ["macros", "rt", "time", "sync", "process"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
+
+[build-dependencies]
+forma-build = { git = "https://github.com/themoretheless/forma", rev = "c873c4c25cba6706c42ff6baea0bf9c4b323273c" }
+
+[dev-dependencies]
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+png = "0.18"
+tempfile = "3"
+
+[profile.dev]
+debug = 0

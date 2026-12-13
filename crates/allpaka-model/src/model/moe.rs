@@ -5,7 +5,6 @@ use crate::config::Gating;
 use crate::profile;
 use allpaka_backend::{ops, quantmat::QuantMat};
 use anyhow::Result;
-use std::borrow::Cow;
 
 /// The always-on shared expert of GLM-style MoE: a dense FFN of
 /// `expert_ffn * n_shared` width, added to the routed output unweighted.
@@ -120,12 +119,14 @@ impl Ffn<'_> {
                 let mut gu = QuantMat::matmul_many(&[(w_gate, hs), (w_up, hs)])?;
                 let up = gu.pop().expect("up");
                 let mut gate = gu.pop().expect("gate");
-                if *gelu {
+                if *gelu && super::arm_cpu() {
+                    ops::geglu_tanh_f16(&mut gate, &up);
+                } else if *gelu {
                     ops::geglu_tanh(&mut gate, &up);
                 } else {
                     ops::swiglu(&mut gate, &up);
                 }
-                w_down.matmul(&gate, m)
+                w_down.project_rows(&gate, m)
             }
             Ffn::Moe { .. } => {
                 let mut out = vec![0f32; m * hidden];
@@ -516,7 +517,7 @@ impl Ffn<'_> {
 /// The output buffer is sized by `k` (top-k), not by this count.
 const STACK_EXPERTS: usize = 256;
 
-/// Zero-heap-allocation top-k router writing directly into `dst` (length `k`).
+/// Write the top-k picks directly into `dst` (length `k`).
 /// Uses stack buffers for `n_expert <= STACK_EXPERTS` (all Qwen3-MoE, GLM,
 /// DeepSeek models) and the heap above that.
 #[inline]
@@ -529,67 +530,14 @@ pub(crate) fn route_gated_into_slice(
     bias: Option<&[f32]>,
     dst: &mut [(usize, f32)],
 ) {
-    let n = logits.len();
-    let k = k.min(n).min(dst.len());
-    if k == 0 {
-        return;
+    allpaka_backend::gpu::GroupedRoute {
+        n_used: k,
+        norm,
+        scale,
+        bias,
+        sigmoid: matches!(gating, Gating::Sigmoid),
     }
-
-    let mut scores_stack = [0.0f32; STACK_EXPERTS];
-    let mut scores_vec;
-    let scores: &mut [f32] = if n <= scores_stack.len() {
-        scores_stack[..n].copy_from_slice(logits);
-        &mut scores_stack[..n]
-    } else {
-        scores_vec = logits.to_vec();
-        &mut scores_vec
-    };
-
-    match gating {
-        Gating::Softmax => ops::softmax(scores),
-        Gating::Sigmoid => ops::sigmoid(scores),
-    }
-
-    let mut sel_stack = [0.0f32; STACK_EXPERTS];
-    let selection: Cow<'_, [f32]> = match bias {
-        Some(b) if n <= sel_stack.len() => {
-            for i in 0..n {
-                sel_stack[i] = scores[i] + b[i];
-            }
-            Cow::Borrowed(&sel_stack[..n])
-        }
-        Some(b) => Cow::Owned(scores.iter().zip(b).map(|(s, b)| s + b).collect()),
-        None => Cow::Borrowed(scores),
-    };
-
-    let mut order_buf = [0usize; STACK_EXPERTS];
-    let mut order_vec;
-    let order: &mut [usize] = if n <= order_buf.len() {
-        for (i, slot) in order_buf[..n].iter_mut().enumerate() {
-            *slot = i;
-        }
-        &mut order_buf[..n]
-    } else {
-        order_vec = (0..n).collect::<Vec<usize>>();
-        &mut order_vec
-    };
-
-    if k < order.len() {
-        order.select_nth_unstable_by(k - 1, |&a, &b| selection[b].total_cmp(&selection[a]));
-    }
-    let top_k = &mut order[..k];
-    top_k.sort_by(|&a, &b| selection[b].total_cmp(&selection[a]));
-    let total: f32 = top_k.iter().map(|&e| scores[e]).sum();
-    for (slot, &e) in dst[..k].iter_mut().zip(top_k.iter()) {
-        let w = if norm && total > 0.0 {
-            scores[e] / total
-        } else if norm {
-            1.0 / k as f32
-        } else {
-            scores[e]
-        };
-        *slot = (e, w * scale);
-    }
+    .pick_into(logits, dst);
 }
 
 /// Turn raw router logits into the top `k` (expert, weight) picks under the

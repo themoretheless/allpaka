@@ -7,8 +7,9 @@ use allpaka_dtype::dequant;
 ///
 /// This is llama.cpp's Q8 trick: the weight side is already integers, so
 /// quantising the activation side once per matvec turns every inner product
-/// into i8×i8 integer math. `sum[b]` keeps the exact f32 block sum so the
-/// Q4_K min term loses nothing to the activation quantisation.
+/// into i8×i8 integer math. Ordinary blocks keep the original FP32
+/// sums for affine weights. Q8_K repeats its scale over eight adjacent
+/// groups and stores sums of the integer codes for the minimum terms.
 pub(super) struct Q8Acts {
     pub(super) d: Vec<f32>,
     pub(super) sum: Vec<f32>,
@@ -23,7 +24,52 @@ pub(super) struct Q8ActsSlice<'a> {
 }
 
 impl Q8Acts {
+    /// Q8_K uses the sign of the first absolute maximum in each 256
+    /// elements. Round with the original inverse scale, then save its
+    /// reciprocal. See ggml's quantize_row_q8_K_ref (third_party).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn for_k(x: &[f32]) -> Self {
+        use std::arch::aarch64::*;
+        debug_assert_eq!(x.len() % 256, 0);
+        let mut d = vec![0.; x.len() / 32];
+        let mut sum = vec![0.; d.len()];
+        let mut q = vec![0i8; x.len()];
+        for (b, values) in x.chunks_exact(256).enumerate() {
+            let max = signed_peak_k(values);
+            if max == 0. || !max.is_finite() {
+                continue;
+            }
+            let inv = -127. / max;
+            if !inv.is_finite() {
+                continue;
+            }
+            d[b * 8..b * 8 + 8].fill(1. / inv);
+            for (j, sub) in values.chunks_exact(32).enumerate() {
+                let i = b * 8 + j;
+                // SAFETY: sub and the corresponding q span each
+                // contain exactly 32 elements, read as two halves.
+                unsafe {
+                    let dst = q.as_mut_ptr().add(i * 32);
+                    super::dot_neon::quantize_q8_block::<true>(sub, inv, dst);
+                    sum[i] =
+                        f32::from(vaddlvq_s8(vld1q_s8(dst)) + vaddlvq_s8(vld1q_s8(dst.add(16))));
+                }
+            }
+        }
+        Self { d, sum, q }
+    }
+
     pub(super) fn from_f32(x: &[f32]) -> Self {
+        Self::quantize::<false>(x)
+    }
+
+    /// Q8_0 stores a binary16 scale. Compute the inverse before narrowing
+    /// and round the integer codes to nearest, ties to even.
+    pub(super) fn for_q8_0(x: &[f32]) -> Self {
+        Self::quantize::<true>(x)
+    }
+
+    fn quantize<const Q8_0: bool>(x: &[f32]) -> Self {
         debug_assert_eq!(x.len() % 32, 0);
         let blocks = x.len() / 32;
         let mut d = vec![0f32; blocks];
@@ -50,13 +96,23 @@ impl Q8Acts {
             // and the kernel's 32 i8 stores at `q[b * 32..]` are in bounds; `xs` is 32
             // floats.
             unsafe {
-                super::dot_neon::quantize_q8_block(xs, id, q.as_mut_ptr().add(b * 32));
+                super::dot_neon::quantize_q8_block::<Q8_0>(xs, id, q.as_mut_ptr().add(b * 32));
             }
             #[cfg(not(target_arch = "aarch64"))]
             for (slot, v) in q[b * 32..b * 32 + 32].iter_mut().zip(xs) {
-                *slot = (v * id).round() as i8;
+                let y = v * id;
+                *slot = if Q8_0 { y.round_ties_even() } else { y.round() } as i8;
             }
-            d[b] = db;
+            d[b] = if Q8_0 {
+                let scale = crate::ops::f16::to_f32(crate::ops::f16::scalar_from_f32(db));
+                if scale.is_finite() {
+                    scale
+                } else {
+                    db
+                }
+            } else {
+                db
+            };
             sum[b] = block_sum;
         }
         Self { d, sum, q }
@@ -84,13 +140,36 @@ impl Q8ActsSlice<'_> {
 /// Q8_0 × Q8 activations: `Σ_blocks d_w * d_x * Σ q_w · q_x`.
 #[inline(always)]
 pub(super) fn dot_q8_0_i8(row: &[u8], acts: &Q8ActsSlice<'_>) -> f32 {
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "macos", target_feature = "dotprod")
+    ))]
+    if row.len() % (4 * 34) == 0 {
+        // SAFETY: SDOT is available. All four blocks and their activation
+        // slices are checked before the 16-byte loads.
+        return unsafe { super::dot_neon::dot_q5_q8_quads::<false, false>(row, acts) };
+    }
+    dot_q8_0_scalar(row, acts)
+}
+
+#[inline(always)]
+pub(super) fn dot_q8_0_scalar(row: &[u8], acts: &Q8ActsSlice<'_>) -> f32 {
     let mut total = 0f32;
     for (bi, block) in row.chunks_exact(34).enumerate() {
         let d = dequant::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
         // SAFETY: i8 and u8 share size and alignment; construct a 32-element i8 slice from pointer.
         let qw: &[i8] =
             unsafe { std::slice::from_raw_parts(block[2..34].as_ptr() as *const i8, 32) };
-        total += d * acts.d[bi] * dot_i8(qw, acts.block(bi)) as f32;
+        let factor = d * acts.d[bi];
+        let dot = dot_i8(qw, acts.block(bi)) as f32;
+        #[cfg(target_arch = "aarch64")]
+        {
+            total = factor.mul_add(dot, total);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            total += factor * dot;
+        }
     }
     total
 }
@@ -98,6 +177,20 @@ pub(super) fn dot_q8_0_i8(row: &[u8], acts: &Q8ActsSlice<'_>) -> f32 {
 /// Q5_0 × Q8 activations: 32 5-bit signed values (`q - 16`) per 22-byte block.
 #[inline(always)]
 pub(super) fn dot_q5_0_i8(row: &[u8], acts: &Q8ActsSlice<'_>) -> f32 {
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "macos", target_feature = "dotprod")
+    ))]
+    if row.len() % (4 * 22) == 0 {
+        // SAFETY: SDOT is available. All four blocks and their activation
+        // slices are checked before the 16-byte loads.
+        return unsafe { super::dot_neon::dot_q5_q8_quads::<true, false>(row, acts) };
+    }
+    dot_q5_0_scalar(row, acts)
+}
+
+#[inline(always)]
+pub(super) fn dot_q5_0_scalar(row: &[u8], acts: &Q8ActsSlice<'_>) -> f32 {
     let mut total = 0f32;
     for (bi, block) in row.chunks_exact(22).enumerate() {
         let d = dequant::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
@@ -132,6 +225,7 @@ pub(super) fn dot_q2_k_i8(row: &[u8], acts: &Q8ActsSlice<'_>) -> f32 {
         let d = dequant::f16_to_f32(u16::from_le_bytes([block[80], block[81]]));
         let dmin = dequant::f16_to_f32(u16::from_le_bytes([block[82], block[83]]));
 
+        #[cfg(not(target_arch = "aarch64"))]
         let mut is = 0;
         for half in 0..2 {
             let q = &qs[half * 32..half * 32 + 32];
@@ -139,8 +233,7 @@ pub(super) fn dot_q2_k_i8(row: &[u8], acts: &Q8ActsSlice<'_>) -> f32 {
             // SAFETY: `q` is 32 bytes (the kernel's two 16-byte loads). The kernel indexes
             // `scales` and `acts` with bounds checks, so their lengths need no unsafe proof.
             unsafe {
-                total +=
-                    super::dot_neon::dot_q2_k_half_i8(q, scales, d, dmin, bi, half, &mut is, acts);
+                total += super::dot_neon::dot_q2_k_half_i8(q, scales, d, dmin, bi, half, acts);
             }
             #[cfg(not(target_arch = "aarch64"))]
             for (s_idx, shift) in [0u8, 2, 4, 6].into_iter().enumerate() {
@@ -177,6 +270,30 @@ pub(super) fn dot_q2_k_i8(row: &[u8], acts: &Q8ActsSlice<'_>) -> f32 {
 /// Q3_K × Q8 activations: 256 signed 3-bit weights per 110-byte super-block.
 #[inline(always)]
 pub(super) fn dot_q3_k_i8(row: &[u8], acts: &Q8ActsSlice<'_>) -> f32 {
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "macos", target_feature = "dotprod")
+    ))]
+    // SAFETY: SDOT is available on Apple Silicon or is enabled at compile time.
+    unsafe {
+        super::dot_neon::dot_q3_q6_k_i8::<true, false>(row, acts)
+    }
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        any(target_os = "macos", target_feature = "dotprod")
+    )))]
+    dot_q3_k_scalar(row, acts)
+}
+
+#[cfg(any(
+    test,
+    not(all(
+        target_arch = "aarch64",
+        any(target_os = "macos", target_feature = "dotprod")
+    ))
+))]
+#[inline(always)]
+pub(super) fn dot_q3_k_scalar(row: &[u8], acts: &Q8ActsSlice<'_>) -> f32 {
     let mut total = 0f32;
     for (bi, block) in row.chunks_exact(110).enumerate() {
         let hmask = &block[0..32];
@@ -218,76 +335,81 @@ pub(super) fn dot_q3_k_i8(row: &[u8], acts: &Q8ActsSlice<'_>) -> f32 {
     total
 }
 
-/// Q5_K × Q8 activations: 256 5-bit weights per 176-byte super-block.
+/// Q4_K and Q5_K have the same scale and minimum layout. Q5_K inserts
+/// a 32-byte high-bit plane before the four pairs of nibble groups.
 #[inline(always)]
 pub(super) fn dot_q5_k_i8(row: &[u8], acts: &Q8ActsSlice<'_>) -> f32 {
-    let mut total = 0f32;
-    for (bi, block) in row.chunks_exact(176).enumerate() {
-        let d = dequant::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
-        let dmin = dequant::f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
-        let packed = &block[4..16];
-        let qh = &block[16..48];
-        let qs = &block[48..176];
-
-        for pair in 0..4 {
-            let q = &qs[pair * 32..pair * 32 + 32];
-            let (sc1, mn1) = dequant::scale_min_k4(pair * 2, packed);
-            let (sc2, mn2) = dequant::scale_min_k4(pair * 2 + 1, packed);
-            let bit_shift1 = (pair * 2) as u8;
-            let bit_shift2 = (pair * 2 + 1) as u8;
-            let mut lo = [0i8; 32];
-            let mut hi = [0i8; 32];
-            #[cfg(target_arch = "aarch64")]
-            // SAFETY: `q` and `qh` are 32 bytes each (two 16-byte loads apiece); `lo` and
-            // `hi` are 32-element arrays.
-            unsafe {
-                super::dot_neon::unpack_q5_k_i8(q, qh, bit_shift1, bit_shift2, &mut lo, &mut hi);
-            }
-            #[cfg(not(target_arch = "aarch64"))]
-            for l in 0..32 {
-                let h1 = ((qh[l] >> bit_shift1) & 1) << 4;
-                let h2 = ((qh[l] >> bit_shift2) & 1) << 4;
-                lo[l] = ((q[l] & 0x0f) | h1) as i8;
-                hi[l] = ((q[l] >> 4) | h2) as i8;
-            }
-            let b_lo = bi * 8 + pair * 2;
-            let b_hi = b_lo + 1;
-            let dot_lo = dot_i8(&lo, acts.block(b_lo)) as f32 * acts.d[b_lo];
-            let dot_hi = dot_i8(&hi, acts.block(b_hi)) as f32 * acts.d[b_hi];
-            total += d * sc1 * dot_lo - dmin * mn1 * acts.sum[b_lo];
-            total += d * sc2 * dot_hi - dmin * mn2 * acts.sum[b_hi];
-        }
-    }
-    total
+    dot_q4_q5_k_i8::<true>(row, acts)
 }
 
-/// Q4_K × Q8 activations, same sub-block walk as `dot_q4_k` with the q·x
-/// reduction done in integers and the min term taken off the exact block sum.
 #[inline(always)]
 pub(super) fn dot_q4_k_i8(row: &[u8], acts: &Q8ActsSlice<'_>) -> f32 {
+    dot_q4_q5_k_i8::<false>(row, acts)
+}
+
+#[inline(always)]
+fn dot_q4_q5_k_i8<const Q5: bool>(row: &[u8], acts: &Q8ActsSlice<'_>) -> f32 {
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "macos", target_feature = "dotprod")
+    ))]
+    // SAFETY: Apple Silicon provides SDOT. Other ARM64 targets require
+    // the feature at compile time, as in dot_i8_neon.
+    unsafe {
+        super::dot_neon::dot_q4_q5_k_i8::<Q5, false>(row, acts)
+    }
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        any(target_os = "macos", target_feature = "dotprod")
+    )))]
+    dot_q4_q5_k_scalar::<Q5>(row, acts)
+}
+
+#[cfg(any(
+    test,
+    not(all(
+        target_arch = "aarch64",
+        any(target_os = "macos", target_feature = "dotprod")
+    ))
+))]
+#[inline(always)]
+pub(super) fn dot_q4_q5_k_scalar<const Q5: bool>(row: &[u8], acts: &Q8ActsSlice<'_>) -> f32 {
     let mut total = 0f32;
-    for (bi, block) in row.chunks_exact(144).enumerate() {
+    let start = if Q5 { 48 } else { 16 };
+    for (bi, block) in row.chunks_exact(start + 128).enumerate() {
         let d = dequant::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
         let dmin = dequant::f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
         let packed = &block[4..16];
-        let qs = &block[16..144];
-
+        let qs = &block[start..];
         for pair in 0..4 {
             let q = &qs[pair * 32..pair * 32 + 32];
             let (sc1, mn1) = dequant::scale_min_k4(pair * 2, packed);
             let (sc2, mn2) = dequant::scale_min_k4(pair * 2 + 1, packed);
-
             let mut lo = [0i8; 32];
             let mut hi = [0i8; 32];
             #[cfg(target_arch = "aarch64")]
-            // SAFETY: `q` is 32 bytes (two 16-byte loads); `lo`/`hi` are 32-element arrays.
+            // SAFETY: q and the optional high-bit plane each have 32 bytes
+            // and both destinations hold the 32 unpacked values.
             unsafe {
-                super::dot_neon::unpack_q4_k_i8(q, &mut lo, &mut hi);
+                if Q5 {
+                    let shift = (pair * 2) as u8;
+                    super::dot_neon::unpack_q5_k_i8(
+                        q,
+                        &block[16..48],
+                        shift,
+                        shift + 1,
+                        &mut lo,
+                        &mut hi,
+                    );
+                } else {
+                    super::dot_neon::unpack_q4_k_i8(q, &mut lo, &mut hi);
+                }
             }
             #[cfg(not(target_arch = "aarch64"))]
             for l in 0..32 {
-                lo[l] = (q[l] & 0xf) as i8;
-                hi[l] = (q[l] >> 4) as i8;
+                let high = if Q5 { block[16 + l] >> (pair * 2) } else { 0 };
+                lo[l] = ((q[l] & 15) | ((high & 1) << 4)) as i8;
+                hi[l] = ((q[l] >> 4) | ((high & 2) << 3)) as i8;
             }
             let b_lo = bi * 8 + pair * 2;
             let b_hi = b_lo + 1;
@@ -305,6 +427,30 @@ pub(super) fn dot_q4_k_i8(row: &[u8], acts: &Q8ActsSlice<'_>) -> f32 {
 /// one activation block.
 #[inline(always)]
 pub(super) fn dot_q6_k_i8(row: &[u8], acts: &Q8ActsSlice<'_>) -> f32 {
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "macos", target_feature = "dotprod")
+    ))]
+    // SAFETY: SDOT is available on Apple Silicon or is enabled at compile time.
+    unsafe {
+        super::dot_neon::dot_q3_q6_k_i8::<false, false>(row, acts)
+    }
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        any(target_os = "macos", target_feature = "dotprod")
+    )))]
+    dot_q6_k_scalar(row, acts)
+}
+
+#[cfg(any(
+    test,
+    not(all(
+        target_arch = "aarch64",
+        any(target_os = "macos", target_feature = "dotprod")
+    ))
+))]
+#[inline(always)]
+pub(super) fn dot_q6_k_scalar(row: &[u8], acts: &Q8ActsSlice<'_>) -> f32 {
     let mut total = 0f32;
     for (bi, block) in row.chunks_exact(210).enumerate() {
         let ql = &block[0..128];
@@ -362,4 +508,36 @@ pub(super) fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
     }
     #[cfg(not(target_arch = "aarch64"))]
     a.iter().zip(b).map(|(&p, &q)| p as i32 * q as i32).sum()
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[inline]
+fn signed_peak_k(x: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+    debug_assert_eq!(x.len(), 256);
+    // SAFETY: load four vectors per full 16-element chunk.
+    let (min, max) = unsafe {
+        let mut low = [vdupq_n_f32(0.); 4];
+        let mut high = low;
+        for group in x.chunks_exact(16) {
+            for lane in 0..4 {
+                let a = vld1q_f32(group.as_ptr().add(4 * lane));
+                low[lane] = vminnmq_f32(low[lane], a);
+                high[lane] = vmaxnmq_f32(high[lane], a);
+            }
+        }
+        let [a, b, c, d] = low;
+        let min = vminvq_f32(vminq_f32(vminq_f32(a, b), vminq_f32(c, d)));
+        let [a, b, c, d] = high;
+        let max = vmaxvq_f32(vmaxq_f32(vmaxq_f32(a, b), vmaxq_f32(c, d)));
+        (min, max)
+    };
+    if -min > max {
+        min
+    } else if -min < max || max == 0. {
+        max
+    } else {
+        // Opposite signs can tie. Preserve the first sign in input order.
+        x.iter().copied().find(|v| v.abs() == max).unwrap_or(0.)
+    }
 }

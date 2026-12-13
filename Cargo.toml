@@ -5,6 +5,7 @@ members = [
     "crates/allpaka-chat",
     "crates/allpaka-cli",
     "crates/allpaka-gguf",
+    "crates/allpaka-model-hub",
     "crates/allpaka-backend",
     "crates/allpaka-model",
     "crates/allpaka-mlx",
@@ -31,6 +32,7 @@ allpaka-chat = { path = "crates/allpaka-chat" }
 allpaka-backend = { path = "crates/allpaka-backend" }
 allpaka-model = { path = "crates/allpaka-model" }
 allpaka-gguf = { path = "crates/allpaka-gguf" }
+allpaka-model-hub = { path = "crates/allpaka-model-hub" }
 anyhow = "1"
 memmap2 = "0.9"
 clap = { version = "4", features = ["derive"] }

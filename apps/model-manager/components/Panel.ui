@@ -1,0 +1,4 @@
+#[use('./Palette.ui')]
+component Panel {
+    Rectangle { background: (state.light ? tokens.light.surface : tokens.dark.surface); radius: 12; }
+}

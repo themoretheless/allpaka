@@ -141,7 +141,7 @@ pub(crate) async fn judge_inner(
                 if sample.contexts.iter().map(String::len).sum::<usize>()>16000 {bail!("Judge contexts exceed 16000 bytes");}
                 (json!({"dataset_id":dataset.id,"dataset_version":dataset.version,"dataset_sha256":dataset.sha256,"sample_id":sample.id}),sample.contexts.clone())
             }else{(Value::Null,Vec::new())};
-            let provider=app.providers.lock().unwrap().iter().find(|p|p.id==request.settings.provider).cloned().context("Provider not found")?;
+            let provider=app.providers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|p|p.id==request.settings.provider).cloned().context("Provider not found")?;
             let data=json!({"rubric":request.rubric,"input":request.input,"answer":request.output,"reference":request.reference,"contexts":contexts});
             Ok((provider,serde_json::to_string(&data)?,source))
         })();

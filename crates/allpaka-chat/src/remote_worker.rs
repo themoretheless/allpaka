@@ -6,16 +6,58 @@ use crate::{
 };
 use anyhow::{bail, Context, Result};
 use axum::{
-    extract::State,
+    extract::{DefaultBodyLimit, MatchedPath, Request, State},
     http::{HeaderMap, StatusCode},
-    Json,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::post,
+    Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{sync::OnceLock, time::Duration};
 
+mod discovery;
+mod links;
+mod server;
+pub(crate) use discovery::discover;
+pub(crate) use links::{
+    client_action, client_status, connections, decide, invitations, invite, join, notify_agents,
+    Connections,
+};
+pub(crate) use server::{serve, validate_server};
+
+const DIALOGUE: &str = "/api/worker/dialogue";
+const RESEARCH: &str = "/api/worker/run";
+const INFO: &str = "/api/worker/info";
+
+/// These are the only routes served by a network worker. The dedicated
+/// authentication layer is also used when mounted inside loopback Studio.
+pub(crate) fn routes() -> Router<App> {
+    Router::new()
+        .route(RESEARCH, post(run))
+        .route(DIALOGUE, post(run))
+        .route(INFO, post(info))
+        .layer(DefaultBodyLimit::max(1_500_000))
+        // The worker is merged into Studio. Its credentials apply to these
+        // three routes only, including when a desktop-only URL is absent.
+        .route_layer(middleware::from_fn(authenticate))
+}
+
+async fn authenticate(req: Request, next: Next) -> Response {
+    if !authorized(req.headers()) {
+        return crate::error(StatusCode::UNAUTHORIZED, "Worker authentication required")
+            .into_response();
+    }
+    next.run(req).await
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Task {
+    #[serde(default)]
+    agent: String,
+    #[serde(default)]
+    phase: String,
     settings: Settings,
     system: String,
     prompt: String,
@@ -30,8 +72,8 @@ pub(crate) struct Report {
 fn key() -> Result<String> {
     let key = std::env::var("ALLPAKA_CLUSTER_KEY")
         .context("ALLPAKA_CLUSTER_KEY is required for remote agents")?;
-    if key.len() < 16 {
-        bail!("cluster key must contain at least 16 bytes");
+    if key.len() < 16 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+        bail!("cluster key must contain at least 16 printable ASCII characters without spaces");
     }
     Ok(key)
 }
@@ -68,31 +110,108 @@ pub(crate) fn validate_url(value: &str) -> Result<reqwest::Url> {
     Ok(url)
 }
 pub(crate) async fn dispatch(
-    client: &reqwest::Client,
+    app: &App,
     member: &SwarmMember,
     settings: &Settings,
     system: &str,
     prompt: &str,
 ) -> Result<Report> {
-    let endpoint = validate_url(&member.worker)?.join("api/worker/run")?;
+    let route = if member.inference_only() {
+        DIALOGUE
+    } else {
+        RESEARCH
+    };
+    dispatch_to(app, member, settings, system, prompt, route, "report").await
+}
+
+pub(crate) async fn dispatch_dialogue(
+    app: &App,
+    member: &SwarmMember,
+    settings: &Settings,
+    system: &str,
+    prompt: &str,
+    phase: &str,
+) -> Result<Report> {
+    // Old workers must reject this operation instead of silently exposing tools.
+    dispatch_to(app, member, settings, system, prompt, DIALOGUE, phase).await
+}
+
+async fn dispatch_to(
+    app: &App,
+    member: &SwarmMember,
+    settings: &Settings,
+    system: &str,
+    prompt: &str,
+    route: &str,
+    phase: &str,
+) -> Result<Report> {
+    let project = if route == DIALOGUE {
+        "default"
+    } else if member.worker_project.is_empty() {
+        &settings.project_id
+    } else {
+        &member.worker_project
+    };
+    // Do not forward the roster, worker URLs, verification commands or
+    // fallback routes to other machines.
     let task = Task {
-        settings: settings.clone(),
+        agent: member.label.clone(),
+        phase: phase.to_owned(),
+        settings: serde_json::from_value(json!({
+            "provider": member.provider, "model":member.model, "project_id":project,
+            "max_steps": settings.max_steps, "max_output_tokens":settings.max_output_tokens,
+            "reasoning_effort":settings.reasoning_effort, "verbosity":settings.verbosity,
+            "swarm":{"report_bytes":settings.swarm.report_bytes}
+        }))?,
         system: system.into(),
         prompt: prompt.into(),
-        project: if member.worker_project.is_empty() {
-            settings.project_id.clone()
-        } else {
-            member.worker_project.clone()
-        },
+        project: project.to_owned(),
+    };
+    let value = request(app, &member.worker, route, &task, 300).await?;
+    if let Some(error) = value.get("error").and_then(Value::as_str) {
+        bail!("remote worker: {error}");
+    }
+    Ok(serde_json::from_value(value)?)
+}
+
+async fn request(
+    app: &App,
+    worker: &str,
+    route: &str,
+    body: &impl Serialize,
+    seconds: u64,
+) -> Result<Value> {
+    let endpoint = validate_url(worker)?.join(route)?;
+    if links::is_link(&endpoint) {
+        return app
+            .ext
+            .connections
+            .request(&endpoint, route, serde_json::to_vec(body)?, seconds)
+            .await;
+    }
+    let client = if discovery::is_lan(&endpoint) {
+        discovery::client(&endpoint).await?
+    } else {
+        server::client(&app.client)?
     };
     let response = client
         .post(endpoint)
         .bearer_auth(key()?)
-        .timeout(Duration::from_secs(300))
-        .json(&task)
+        .timeout(Duration::from_secs(seconds))
+        .json(body)
         .send()
-        .await?
-        .error_for_status()?;
+        .await?;
+    match response.status() {
+        StatusCode::UNAUTHORIZED => {
+            bail!("Узел отклонил ключ. Проверьте ALLPAKA_CLUSTER_KEY на обеих машинах.")
+        }
+        StatusCode::NOT_FOUND => {
+            bail!("Узел не поддерживает этот запрос. Проверьте адрес и версию Allpaka.")
+        }
+        StatusCode::TOO_MANY_REQUESTS => bail!("Удалённый узел занят"),
+        status if !status.is_success() => bail!("Удалённый узел вернул HTTP {status}"),
+        _ => {}
+    }
     if response.content_length().is_some_and(|n| n > 100_000) {
         bail!("worker response too large");
     }
@@ -106,14 +225,100 @@ pub(crate) async fn dispatch(
         }
         bytes.extend_from_slice(&chunk);
     }
-    let value: Value = serde_json::from_slice(&bytes)?;
-    if let Some(error) = value.get("error").and_then(Value::as_str) {
-        bail!("remote worker: {error}");
-    }
-    Ok(serde_json::from_value(value)?)
+    Ok(serde_json::from_slice(&bytes)?)
 }
-pub(crate) async fn run(
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Probe {
+    #[serde(default)]
+    worker: String,
+    #[serde(default)]
+    provider: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Inventory {
+    projects: Vec<String>,
+    providers: Vec<String>,
+    models: Vec<String>,
+    catalog_available: bool,
+    dialogue: bool,
+}
+
+async fn inventory(app: &App, provider_id: &str) -> Inventory {
+    // Never serialize a Provider or Project here. They contain secrets,
+    // local paths and project instructions that are private to this host.
+    let projects = app
+        .projects
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|p| p.id.clone())
+        .take(128)
+        .collect();
+    let (providers, selected) = {
+        let list = app
+            .providers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let configured = list.iter().filter(|p| p.public().configured);
+        (
+            configured.clone().map(|p| p.id.clone()).take(128).collect(),
+            configured
+                .into_iter()
+                .find(|p| p.id == provider_id)
+                .cloned(),
+        )
+    };
+    let catalog = if let Some(p) = selected {
+        tokio::time::timeout(Duration::from_secs(8), provider::models(&app.client, &p))
+            .await
+            .ok()
+            .and_then(Result::ok)
+    } else {
+        None
+    };
+    let catalog_available = catalog.is_some();
+    let models = catalog
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|m| m["id"].as_str().map(str::to_owned))
+        .filter(|id| !id.is_empty() && id.len() <= 200 && !id.chars().any(char::is_control))
+        .take(256)
+        .collect();
+    Inventory {
+        projects,
+        providers,
+        models,
+        catalog_available,
+        dialogue: true,
+    }
+}
+
+async fn info(State(app): State<App>, Json(input): Json<Probe>) -> Json<Inventory> {
+    Json(inventory(&app, &input.provider).await)
+}
+
+/// Browser requests always use the coordinator. The cluster credential is
+/// read by the server and never copied to the browser or conversation.
+pub(crate) async fn probe(
     State(app): State<App>,
+    Json(input): Json<Probe>,
+) -> crate::ApiResult<Inventory> {
+    if input.worker.is_empty() {
+        return Ok(Json(inventory(&app, &input.provider).await));
+    }
+    let body = json!({"provider":input.provider});
+    request(&app, &input.worker, INFO, &body, 15)
+        .await
+        .and_then(|v| Ok(serde_json::from_value::<Inventory>(v)?))
+        .map(Json)
+        .map_err(|err| crate::error(StatusCode::BAD_GATEWAY, format!("{err:#}")))
+}
+
+async fn run(
+    State(app): State<App>,
+    path: MatchedPath,
     Json(mut task): Json<Task>,
 ) -> std::result::Result<axum::response::Response, crate::ApiError> {
     static LIMIT: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
@@ -126,18 +331,23 @@ pub(crate) async fn run(
     task.settings.max_steps = task.settings.max_steps.clamp(1, 8);
     task.settings.max_output_tokens = task.settings.max_output_tokens.clamp(1, 8192);
     task.settings.json_mode = false;
+    let dialogue = path.as_str() == DIALOGUE;
+    if dialogue {
+        task.settings.max_steps = 1;
+    }
     if task.prompt.len() > 100_000 || task.system.len() > 100_000 {
         return Err(crate::error(
             StatusCode::BAD_REQUEST,
             "worker prompt too large",
         ));
     }
-    if !app
-        .projects
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|p| p.id == task.project)
+    if (!dialogue
+        && !app
+            .projects
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.id == task.project))
         || !app
             .providers
             .lock()
@@ -154,7 +364,8 @@ pub(crate) async fn run(
     // disconnect, cancelling model I/O and releasing admission immediately.
     let body = axum::body::Body::from_stream(futures_util::stream::once(async move {
         let _permit = _permit;
-        let result = tokio::time::timeout(Duration::from_secs(290), execute(&app, task)).await;
+        let result =
+            tokio::time::timeout(Duration::from_secs(290), execute(&app, task, dialogue)).await;
         let value = match result {
             Ok(Ok(report)) => serde_json::to_value(report).unwrap(),
             Ok(Err(error)) => json!({"error":error.to_string()}),
@@ -167,18 +378,25 @@ pub(crate) async fn run(
         .body(body)
         .unwrap())
 }
-async fn execute(app: &App, task: Task) -> Result<Report> {
+async fn execute(app: &App, task: Task, dialogue: bool) -> Result<Report> {
     if task.prompt.len() > 100_000 || task.system.len() > 100_000 {
         bail!("worker prompt too large");
     }
-    let project = app
-        .projects
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|p| p.id == task.project)
-        .cloned()
-        .context("unknown worker project")?;
+    // A text-only connection must work even when the two installations
+    // have no project in common. Never resolve a workspace for it.
+    let project = if dialogue {
+        None
+    } else {
+        Some(
+            app.projects
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|p| p.id == task.project)
+                .cloned()
+                .context("unknown worker project")?,
+        )
+    };
     let provider = app
         .providers
         .lock()
@@ -187,22 +405,34 @@ async fn execute(app: &App, task: Task) -> Result<Report> {
         .find(|p| p.id == task.settings.provider)
         .cloned()
         .context("unknown worker provider")?;
-    let schemas = tools::schemas(&task.settings, false);
-    let budget = task.settings.swarm.report_bytes.clamp(1000, 24_000);
+    let schemas = if dialogue {
+        Vec::new()
+    } else {
+        tools::schemas(&task.settings, false)
+    };
+    let budget = if dialogue {
+        24_000
+    } else {
+        task.settings.swarm.report_bytes.clamp(1000, 24_000)
+    };
     let mut history = vec![Message::text("user", task.prompt)];
     let mut report = Report {
         content: String::new(),
         usage: Value::Null,
         truncated: false,
     };
-    for step in 0..task.settings.max_steps {
+    for step in 0..=task.settings.max_steps {
+        let finalizing = step == task.settings.max_steps;
+        if finalizing {
+            history.push(Message::text("user", "Лимит исследования исчерпан. Дай итоговый отчёт по имеющимся данным. Инструменты отключены."));
+        }
         let (message, usage) = provider::generate(
             &app.client,
             &provider,
             &task.settings,
             &task.system,
             &history,
-            &schemas,
+            if finalizing { &[] } else { &schemas },
             |_, _| {},
         )
         .await?;
@@ -221,13 +451,18 @@ async fn execute(app: &App, task: Task) -> Result<Report> {
         if message.tool_calls.is_empty() || message.truncated {
             break;
         }
-        if step + 1 == task.settings.max_steps {
+        if finalizing || dialogue {
             report.truncated = true;
             break;
         }
         history.push(message.clone());
         for call in &message.tool_calls {
-            let result = swarm::run_tool(app, &project, &task.settings, call);
+            let result = swarm::run_tool(
+                app,
+                project.as_ref().context("worker tools disabled")?,
+                &task.settings,
+                call,
+            );
             history.push(Message {
                 role: "tool".into(),
                 content: result.to_string(),
@@ -374,7 +609,7 @@ mod tests {
         };
         let settings: Settings = serde_json::from_value(json!({"provider":"fixture","model":"tiny","max_steps":2,"allow_writes":true,"mode":"chat"})).unwrap();
         let report = dispatch(
-            &client,
+            &coordinator,
             &member,
             &settings,
             "inspect files",
@@ -388,10 +623,15 @@ mod tests {
         let mut bad_project = member.clone();
         bad_project.worker_project = "unknown-project".into();
         assert!(
-            dispatch(&client, &bad_project, &settings, "inspect", "read")
+            dispatch(&coordinator, &bad_project, &settings, "inspect", "read")
                 .await
                 .is_err()
         );
+        bad_project.model_only = true;
+        let text = dispatch(&coordinator, &bad_project, &settings, "text only", "hello")
+            .await
+            .unwrap();
+        assert_eq!(text.content, "merged remote evidence");
         let mut roster = vec![member.clone(), member.clone()];
         roster[0].label = "one".into();
         roster[1].label = "two".into();
@@ -461,11 +701,18 @@ mod tests {
         );
         let mut pending = Vec::new();
         for _ in 0..3 {
-            let client = client.clone();
+            let coordinator = coordinator.clone();
             let member = member.clone();
             let settings = settings.clone();
             pending.push(tokio::spawn(async move {
-                dispatch(&client, &member, &settings, "inspect", "WAIT_FOR_CANCEL").await
+                dispatch(
+                    &coordinator,
+                    &member,
+                    &settings,
+                    "inspect",
+                    "WAIT_FOR_CANCEL",
+                )
+                .await
             }));
         }
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -476,7 +723,7 @@ mod tests {
         .await
         .expect("three remote model requests must start");
         assert!(
-            dispatch(&client, &member, &settings, "inspect", "read")
+            dispatch(&coordinator, &member, &settings, "inspect", "read")
                 .await
                 .is_err(),
             "worker must enforce admission"
@@ -493,7 +740,7 @@ mod tests {
         .await
         .expect("disconnect must cancel upstream model requests");
         assert_eq!(
-            dispatch(&client, &member, &settings, "inspect", "read")
+            dispatch(&coordinator, &member, &settings, "inspect", "read")
                 .await
                 .unwrap()
                 .content,

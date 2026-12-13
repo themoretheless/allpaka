@@ -1,0 +1,24 @@
+#[use('./Palette.ui')]
+component Filter {
+    height: 40;
+    value: '';
+    label: 'Поиск моделей';
+    placeholder: 'Поиск по модели, квантизации или автор/репозиторий';
+    Rectangle {
+        radius: 8;
+        background: (state.light ? tokens.light.surface : tokens.dark.surface);
+        Border { width: 1; background: Brush { color: (state.light ? tokens.light.border : tokens.dark.border); focus: (state.light ? tokens.light.focus : tokens.dark.focus); }; }
+        Frame {
+            padding: 0 12;
+            TextInput {
+                value: props.value;
+                label: props.label;
+                placeholder: props.placeholder;
+                placeholderColor: (state.light ? tokens.light.muted : tokens.dark.muted);
+                color: (state.light ? tokens.light.text : tokens.dark.text);
+                fontSize: 14;
+            }
+        }
+        PointerArea { clicked -> events.clicked(); }
+    }
+}

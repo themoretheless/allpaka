@@ -85,7 +85,7 @@ pub(super) fn prefill_prompt(
         chat.tokens.truncate(common);
     }
 
-    let prefill_chunk = allpaka_model::Model::prefill_chunk();
+    let prefill_chunk = model.prompt_chunk_size();
     let t0 = std::time::Instant::now();
     crate::airbug::span("prefill", || -> Result<()> {
         if !skip_prefill {
@@ -96,7 +96,7 @@ pub(super) fn prefill_prompt(
                 if is_last && need_logits {
                     logits = model.forward_batch(chunk, &mut chat.session)?;
                 } else {
-                    let _ = model.forward_batch_hidden(chunk, &mut chat.session)?;
+                    model.forward_batch_kv_only(chunk, &mut chat.session)?;
                 }
                 chat.tokens.extend_from_slice(chunk);
                 if let Some(interrupt) = context.interrupt {
@@ -173,7 +173,7 @@ pub(super) fn emit_incremental_sse(
 ) -> Result<()> {
     append_valid_utf8(raw_bytes, decoded_bytes, complete_buf, 0);
     let complete = if parse_tools {
-        &complete_buf[..stream_safe_len(complete_buf)]
+        &complete_buf[..stream_safe_len(complete_buf, *emitted_len)]
     } else {
         complete_buf.as_str()
     };
@@ -188,6 +188,13 @@ pub(super) fn emit_incremental_sse(
         *emitted_len = complete.len();
     }
     Ok(())
+}
+
+/// Emit the first token immediately. Then estimate how many steps fit
+/// between two streaming updates and scheduler polls, aiming for 20 ms.
+fn greedy_window(done: usize, remaining: usize, elapsed: std::time::Duration) -> usize {
+    let estimate = (20_000 * done as u128) / elapsed.as_micros().max(1);
+    (estimate.clamp(1, 6) as usize).min(remaining)
 }
 
 pub(super) fn run_inference(
@@ -270,6 +277,8 @@ pub(super) fn run_inference(
         .filter(|_| parse_tools && std::env::var("ALLPAKA_TOOL_GRAMMAR").as_deref() != Ok("0"))
         .map(|tools| ToolGrammar::new(tools, tool_choice));
     let mut token_bytes: Vec<u8> = Vec::new();
+    // Workspace for the constrained token scan, kept warm across steps.
+    let mut scan = Scan::default();
     let interrupt = context.interrupt;
     crate::airbug::span("decode", || -> Result<()> {
         while generated.len() < max_tokens {
@@ -312,12 +321,16 @@ pub(super) fn run_inference(
                             if fits(picked) {
                                 picked
                             } else {
-                                // The most likely token the call allows.
-                                let mut ranked: Vec<u32> = (0..slice.len() as u32).collect();
-                                ranked.sort_unstable_by(|a, b| {
-                                    slice[*b as usize].total_cmp(&slice[*a as usize])
-                                });
-                                match ranked.into_iter().find(|&token| fits(token)) {
+                                // The most likely token the call allows, found
+                                // without ranking the whole vocabulary.
+                                match rules.best_fitting(
+                                    slice,
+                                    tok.prefix(),
+                                    tok.first_bytes(),
+                                    tok.piece_table(),
+                                    &stops,
+                                    &mut scan,
+                                ) {
                                     Some(token) => token,
                                     None => {
                                         // No token continues the call: leave it
@@ -346,7 +359,7 @@ pub(super) fn run_inference(
             if use_pld && k == 0 {
                 adapt.record(0, 0);
             }
-            if use_pld && k > 0 {
+            let round = if use_pld && k > 0 {
                 super::interleave::pass_turn();
                 let mut spec = allpaka_model::speculate::PromptLookupSpeculator {
                     model,
@@ -368,6 +381,19 @@ pub(super) fn run_inference(
                     r
                 };
                 adapt.record(round.drafted, round.accepted);
+                Some(round)
+            } else if cfg!(target_os = "macos")
+                && greedy
+                && !use_pld
+                && grammar.is_none()
+                && super::interleave::current().is_none()
+            {
+                let count = greedy_window(generated.len(), remaining, t1.elapsed());
+                model.try_greedy_round(next, &mut chat.session, count)?
+            } else {
+                None
+            };
+            if let Some(round) = round {
                 let mut hit_stop = false;
                 let mut accepted_before_stop = 0usize;
                 for &emitted_tok in &round.emitted {
@@ -451,6 +477,28 @@ pub(super) fn run_inference(
     })?;
     let decode_secs = t1.elapsed().as_secs_f64();
 
+    // The loopback context benchmark replays the exact templated IDs on
+    // llama-server. Capture one request outside both timers. The path is
+    // process-local, never read from HTTP or included in a client response.
+    if let Some(path) = std::env::var_os("ALLPAKA_BENCH_SERVE_TRACE") {
+        if let Ok(file) = std::fs::File::create_new(path) {
+            serde_json::to_writer(
+                file,
+                &json!({
+                    "prompt": prompt,
+                    "tokens": generated,
+                    "gpu": allpaka_backend::gpu::is_attached(),
+                    "accelerator": {
+                        "backend": if cfg!(target_os = "macos") { "metal" } else { "cuda" },
+                        "device_name": allpaka_backend::gpu::device_name(),
+                        "kv_format": allpaka_model::KvCache::FORMAT,
+                    },
+                    "greedy": greedy && !use_pld,
+                }),
+            )?;
+        }
+    }
+
     let text = format!("{think_prefix}{}", String::from_utf8_lossy(&raw_bytes));
     let (content, tool_calls, tool_rejections) = if parse_tools {
         parse_tool_calls_checked(&text, tool_specs)
@@ -506,19 +554,15 @@ pub(super) fn run_inference(
         // would never reach the client.
         let body = &content[think_prefix.len().min(content.len())..];
         let sent = &complete_buf[..emitted_len];
-        if let Some(delta) = body
-            .strip_prefix(sent)
-            .or_else(|| body.strip_prefix(sent.trim_start()))
-        {
-            if !delta.is_empty() {
-                write_sse_event(
-                    stream.as_mut().unwrap(),
-                    &json!({
-                        "object": "chat.completion.chunk",
-                        "choices": [{"index": 0, "delta": {"content": delta}}],
-                    }),
-                )?;
-            }
+        let delta = unseen_content(body, sent);
+        if !delta.is_empty() {
+            write_sse_event(
+                stream.as_mut().unwrap(),
+                &json!({
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {"content": delta}}],
+                }),
+            )?;
         }
         if !tool_calls.is_empty() {
             let calls_delta: Vec<Value> = tool_calls
@@ -631,6 +675,17 @@ pub(super) fn emit_stream_completion(
 #[cfg(test)]
 mod prefix_tests {
     use super::*;
+
+    #[test]
+    fn greedy_window_keeps_the_first_delta_and_limits_following_rounds() {
+        use std::time::Duration;
+        assert_eq!(greedy_window(0, 64, Duration::ZERO), 1);
+        assert_eq!(greedy_window(1, 64, Duration::ZERO), 6);
+        assert_eq!(greedy_window(4, 64, Duration::from_millis(20)), 4);
+        assert_eq!(greedy_window(4, 2, Duration::from_millis(20)), 2);
+        assert_eq!(greedy_window(4, 64, Duration::from_millis(66)), 1);
+        assert_eq!(greedy_window(4, 0, Duration::from_millis(20)), 0);
+    }
 
     #[test]
     #[ignore = "requires ALLPAKA_TEST_HYBRID_MODEL pointing to a hybrid GGUF"]

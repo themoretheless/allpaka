@@ -129,3 +129,7 @@ pub(super) struct GdnStepBatchArgs {
     pub(super) eps: f32,
     pub(super) state_off: u64,
 }
+
+// gdn_step_batch uses four SIMD groups, each holding eight 128-column
+// state rows. Both prefill and speculative verification use this grid.
+pub(super) const GDN_ROWS_PER_GROUP: u32 = 4 * 8;

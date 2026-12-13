@@ -1045,3 +1045,217 @@ fn trace_tree_persists_status_and_whitelisted_usage_and_drop_interrupts() {
     );
     std::fs::remove_dir_all(data).unwrap();
 }
+
+/// What the live trace costs a turn, measured the way a turn runs it: inside a
+/// runtime, with a root span that ends the trace. Two numbers matter - what the
+/// turn thread waits on, and whether the file is whole once the turn ends.
+///
+/// ```sh
+/// cargo test -p allpaka-chat --lib --locked --release trace_flush -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "CPU cost of the per-span trace rewrite"]
+fn trace_flush_grows_with_the_trace() {
+    let base = std::env::temp_dir().join(format!("allpaka-tracebench-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    let base = base.canonicalize().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let store = Store::new(&base).unwrap();
+        for spans in [50usize, 200, 800, 8_000] {
+            let trace = store.begin("ses-bench", "proj").unwrap();
+            let t = std::time::Instant::now();
+            let mut root = trace.span("turn", "turn", None);
+            for i in 0..spans {
+                let mut guard =
+                    trace.span("tool", &format!("tool_number_{i}"), Some(0));
+                guard.finish("completed", &serde_json::json!({"total_tokens": 1234}));
+            }
+            root.finish("completed", &serde_json::json!({}));
+            let turn = t.elapsed().as_secs_f64();
+            let id = trace.id();
+            let file = base
+                .join("observability/traces")
+                .join(format!("{id}.json"));
+            let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+            // A long turn must stay readable through the same API Studio uses.
+            let read = store.trace_record_json(&id);
+            assert!(read.is_ok(), "long trace is not readable by the API");
+            let written = read
+                .as_ref()
+                .ok()
+                .and_then(|r| r["spans"].as_array())
+                .map_or(0, |v| v.len());
+            println!(
+                "{spans} spans: turn thread waited {:.1} ms ({:.2} ms/span), file {} KiB, read by the API: {}, spans on disk {written}",
+                turn * 1e3,
+                turn * 1e3 / spans as f64,
+                size / 1024,
+                read.is_ok()
+            );
+        }
+    });
+    std::fs::remove_dir_all(&base).ok();
+}
+/// Splitting the per-span cost: the record clone, the serialization, the file
+/// swap, and the cache insert that clones the record a second time. Decides
+/// whether the fix is to write less often or to copy less per write.
+#[test]
+#[ignore = "stage split of one trace flush"]
+fn trace_flush_breakdown() {
+    let base = std::env::temp_dir().join(format!("allpaka-traceparts-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    let base = base.canonicalize().unwrap();
+    let store = Store::new(&base).unwrap();
+    let trace = store.begin("ses-parts", "proj").unwrap();
+    for i in 0..200 {
+        let mut guard = trace.span("tool", &format!("tool_number_{i}"), (i > 0).then_some(0));
+        guard.set_provider("openai");
+        guard.finish("completed", &serde_json::json!({"total_tokens": 1234}));
+    }
+    let path = base
+        .join("observability/traces")
+        .join(format!("{}.json", trace.id()));
+    let rounds = 30;
+    let mut clone = f64::MAX;
+    let mut ser = f64::MAX;
+    let mut swap = f64::MAX;
+    let mut cache = f64::MAX;
+    for _ in 0..rounds {
+        let t = std::time::Instant::now();
+        let record = trace.record.lock().unwrap().clone();
+        clone = clone.min(t.elapsed().as_secs_f64());
+        let t = std::time::Instant::now();
+        let bytes = serde_json::to_vec(&record).unwrap();
+        ser = ser.min(t.elapsed().as_secs_f64());
+        std::hint::black_box(bytes.len());
+        let t = std::time::Instant::now();
+        super::atomic_write(&path, &record).unwrap();
+        swap = swap.min(t.elapsed().as_secs_f64());
+        let t = std::time::Instant::now();
+        super::update_cache(&store.cache, &path, &record);
+        cache = cache.min(t.elapsed().as_secs_f64());
+    }
+    println!(
+        "200-span record: clone {:.2} ms, serialize {:.2} ms, file swap {:.2} ms, cache insert {:.2} ms",
+        clone * 1e3,
+        ser * 1e3,
+        swap * 1e3,
+        cache * 1e3
+    );
+    std::fs::remove_dir_all(&base).ok();
+}
+
+/// Coalescing must not lose spans: a burst of child spans followed by the root
+/// finish leaves every one of them in the file. Runs inside a runtime, because
+/// that is the path where flushes move off the calling thread.
+#[test]
+fn coalesced_flushes_still_persist_every_span() {
+    let base = std::env::temp_dir().join(format!("allpaka-tracecoalesce-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    let base = base.canonicalize().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let store = Store::new(&base).unwrap();
+        let trace = store.begin("ses-coalesce", "proj").unwrap();
+        let mut root = trace.span("turn", "turn", None);
+        for i in 0..20 {
+            let mut guard = trace.span("tool", &format!("tool_{i}"), Some(0));
+            guard.finish("completed", &serde_json::json!({}));
+        }
+        root.finish("completed", &serde_json::json!({}));
+        let record = store.trace_record_json(&trace.id()).unwrap();
+        let spans = record["spans"].as_array().unwrap();
+        assert_eq!(spans.len(), 21, "root plus twenty children");
+        assert_eq!(record["status"], "completed");
+        assert!(
+            spans[1..].iter().all(|s| s["status"] == "completed"),
+            "a coalesced write lost a finished span"
+        );
+    });
+    std::fs::remove_dir_all(&base).ok();
+}
+
+/// A long turn can grow its trace past a megabyte. The writer happily wrote
+/// such a record while the reader refused it, so Studio showed nothing for that
+/// turn; both sides now share [`MAX_TRACE_BYTES`] and this keeps them aligned.
+#[test]
+fn a_long_trace_larger_than_a_megabyte_is_still_readable() {
+    let base = std::env::temp_dir().join(format!("allpaka-tracelarge-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    let base = base.canonicalize().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let store = Store::new(&base).unwrap();
+        let trace = store.begin("ses-large", "proj").unwrap();
+        let mut root = trace.span("turn", "turn", None);
+        for i in 0..9_000 {
+            let mut guard = trace.span("tool", &format!("tool_number_{i}"), Some(0));
+            guard.finish("completed", &serde_json::json!({"total_tokens": 1234}));
+        }
+        root.finish("completed", &serde_json::json!({}));
+        let id = trace.id();
+        let size = std::fs::metadata(base.join("observability/traces").join(format!("{id}.json")))
+            .unwrap()
+            .len();
+        assert!(
+            size > 1 << 20,
+            "the fixture must exceed the old one-megabyte limit, got {size} bytes"
+        );
+        let record = store.trace_record_json(&id).unwrap();
+        assert_eq!(record["spans"].as_array().unwrap().len(), 9_001);
+        let rows = store.scan(&Search::default()).unwrap();
+        assert!(rows.iter().any(|row| row.id == id));
+    });
+    std::fs::remove_dir_all(&base).ok();
+}
+
+/// What listing traces costs once the directory is full: every record is stat
+/// several times, validated against the removed marker directory, read (or
+/// cloned out of the cache) and then pushed. Studio polls this endpoint.
+///
+/// ```sh
+/// cargo test -p allpaka-chat --lib --locked --release trace_scan -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "CPU cost of the trace listing scan"]
+fn trace_scan_stage() {
+    let base = std::env::temp_dir().join(format!("allpaka-scanbench-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    let base = base.canonicalize().unwrap();
+    let store = Store::new(&base).unwrap();
+    for count in [200usize, 2_000] {
+        for i in 0..count {
+            let trace = store.begin(&format!("ses-{i}"), "proj").unwrap();
+            let mut root = trace.span("turn", "turn", None);
+            for j in 0..6 {
+                let mut guard = trace.span("tool", &format!("tool_{j}"), Some(0));
+                guard.finish("completed", &serde_json::json!({}));
+            }
+            root.finish("completed", &serde_json::json!({}));
+        }
+        let query = serde_json::from_value::<super::Search>(serde_json::json!({})).unwrap();
+        let mut best = f64::MAX;
+        let mut rows = 0usize;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            rows = store.scan(&query).unwrap().len();
+            best = best.min(t.elapsed().as_secs_f64());
+        }
+        println!(
+            "{count} traces on disk ({rows} returned): scan {:.2} ms, {:.1} us per trace",
+            best * 1e3,
+            best * 1e6 / count as f64
+        );
+    }
+    std::fs::remove_dir_all(&base).ok();
+}

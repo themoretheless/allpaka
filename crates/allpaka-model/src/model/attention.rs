@@ -7,6 +7,9 @@ use crate::profile;
 use allpaka_backend::{ops, thread_pool::par_chunks_mut};
 use anyhow::Result;
 
+#[cfg(target_arch = "aarch64")]
+mod tiled;
+
 /// The weights one attention call reads.
 pub(crate) struct AttnLayer<'l, 'a> {
     pub aw: &'l AttnWeights<'a>,
@@ -171,6 +174,17 @@ impl<'a> Model<'a> {
             }
         }
 
+        // In mixed Metal/CPU sessions, attention consumes the same
+        // post-RoPE binary16 queries as the GPU's qk_query. CPU-only
+        // inference and the separate MTP block keep their input format.
+        #[cfg(target_os = "macos")]
+        if !rewrite_kv
+            && matches!(c.rope_style, RopeStyle::Neox)
+            && allpaka_backend::gpu::is_attached()
+        {
+            ops::f16::round_in_place(&mut q);
+        }
+
         if let Some(li) = trace_layer {
             trace("Qcur", li, &q[..q_dim]);
             trace("Kcur", li, &k[..kv_dim]);
@@ -281,6 +295,30 @@ impl<'a> Model<'a> {
                         out.copy_from_slice(&row);
                     }
                 }
+                #[cfg(target_arch = "aarch64")]
+                None if m >= 64 && window != Some(0) && head_dim % 16 == 0 => {
+                    tiled::prefill(
+                        c,
+                        kv,
+                        kv_layer,
+                        base_pos,
+                        window,
+                        q_ref,
+                        &mut attn_out,
+                        scale,
+                    );
+                }
+                None if m == 1 && window != Some(0) && base_pos >= 256 && cpu_threads() > 1 => {
+                    attend_split(
+                        c,
+                        kv,
+                        kv_layer,
+                        first_seen(base_pos)..base_pos + 1,
+                        q_ref,
+                        &mut attn_out,
+                        scale,
+                    );
+                }
                 None if m == 1 => {
                     let group_span = c.group_size() * head_dim;
                     let kv_ref = &*kv;
@@ -334,7 +372,137 @@ impl<'a> Model<'a> {
             }
         }
         let _s = profile::span(profile::Phase::AttnOut);
-        aw.wo.matmul(&attn_out, m)
+        aw.wo.project_rows(&attn_out, m)
+    }
+}
+
+struct GroupQuery<'a> {
+    kv: &'a KvCache,
+    layer: usize,
+    q_group: &'a [f32],
+    kv_head: usize,
+    head_dim: usize,
+    scale: f32,
+}
+impl GroupQuery<'_> {
+    #[inline]
+    fn accumulate(
+        self,
+        positions: std::ops::Range<usize>,
+        maxes: &mut [f32],
+        denoms: &mut [f32],
+        out_group: &mut [f32],
+    ) {
+        let Self {
+            kv,
+            layer,
+            q_group,
+            kv_head,
+            head_dim,
+            scale,
+        } = self;
+        let group = q_group.len() / head_dim;
+        for t in positions {
+            let kt = kv.k_at(layer, t, kv_head, head_dim);
+            let vt = kv.v_at(layer, t, kv_head, head_dim);
+
+            for h in 0..group {
+                let qh = &q_group[h * head_dim..(h + 1) * head_dim];
+                let s = ops::f16::dot(qh, kt) * scale;
+
+                let acc_start = h * head_dim;
+                let acc = &mut out_group[acc_start..acc_start + head_dim];
+                let mut factor = 1.;
+                if s > maxes[h] {
+                    if denoms[h] > 0.0 {
+                        let rescale = (maxes[h] - s).exp();
+                        for a in acc.iter_mut() {
+                            *a *= rescale;
+                        }
+                        factor = rescale;
+                    }
+                    maxes[h] = s;
+                }
+
+                let p = if s == maxes[h] {
+                    1.
+                } else {
+                    (s - maxes[h]).exp()
+                };
+                denoms[h] = denoms[h].mul_add(factor, p);
+                ops::f16::axpy(acc, p, vt);
+            }
+        }
+    }
+}
+
+/// Divide long single-token queries across the cache as well as KV
+/// heads. Store one unnormalised sum, peak and denominator per chunk
+/// and query head, then fold the partials in position order.
+fn attend_split(
+    c: &Config,
+    kv: &KvCache,
+    layer: usize,
+    positions: std::ops::Range<usize>,
+    q: &[f32],
+    out: &mut [f32],
+    scale: f32,
+) {
+    let d = c.head_dim as usize;
+    let group = c.group_size();
+    let span = group * d;
+    let stride = span + 2 * group;
+    let heads = q.len() / span;
+    // Align the covered cache extent to 256 positions as in ggml's
+    // flash attention. Never read an unwritten or padded position.
+    let len = positions.end;
+    let width = len.next_multiple_of(256).div_ceil(cpu_threads());
+    // Keep the same tile boundaries as the full cache, excluding
+    // entirely masked chunks from the softmax merge.
+    let first_tile = positions.start / width;
+    let mut partials = vec![0f32; heads * stride * (len.div_ceil(width) - first_tile)];
+    par_chunks_mut(&mut partials, stride, |idx, _, partial| {
+        let h = idx % heads;
+        let first = (first_tile + idx / heads) * width;
+        let (peaks, tail) = partial.split_at_mut(group);
+        let (mass, values) = tail.split_at_mut(group);
+        peaks.fill(f32::NEG_INFINITY);
+        let q_group = &q[h * span..(h + 1) * span];
+        GroupQuery {
+            kv,
+            layer,
+            q_group,
+            kv_head: h,
+            head_dim: d,
+            scale,
+        }
+        .accumulate(
+            first.max(positions.start)..(first + width).min(len),
+            peaks,
+            mass,
+            values,
+        );
+    });
+    for (idx, dst) in out.chunks_exact_mut(d).enumerate() {
+        let h = idx / group;
+        let g = idx % group;
+        let mut peak = f32::NEG_INFINITY;
+        let mut mass = 0f32;
+        for block in partials.chunks_exact(stride * heads) {
+            let src = &block[stride * h..];
+            let new_peak = peak.max(src[g]);
+            let old_scale = (peak - new_peak).exp();
+            let new_scale = (src[g] - new_peak).exp();
+            peak = new_peak;
+            mass = mass.mul_add(old_scale, src[group + g] * new_scale);
+            for (v, x) in dst.iter_mut().zip(&src[2 * group + g * d..]) {
+                *v = v.mul_add(old_scale, x * new_scale);
+            }
+        }
+        let inv = 1.0 / mass;
+        for v in dst {
+            *v *= inv;
+        }
     }
 }
 
@@ -369,32 +537,15 @@ pub(crate) fn attend_group(
         (&mut heap_maxes, &mut heap_denoms)
     };
 
-    for t in first..=pos {
-        let kt = kv.k_at(layer, t, kv_head, head_dim);
-        let vt = kv.v_at(layer, t, kv_head, head_dim);
-
-        for h in 0..group {
-            let qh = &q_group[h * head_dim..(h + 1) * head_dim];
-            let s = ops::f16::dot(qh, kt) * scale;
-
-            let acc_start = h * head_dim;
-            let acc = &mut out_group[acc_start..acc_start + head_dim];
-            if s > maxes[h] {
-                if denoms[h] > 0.0 {
-                    let rescale = (maxes[h] - s).exp();
-                    for a in acc.iter_mut() {
-                        *a *= rescale;
-                    }
-                    denoms[h] *= rescale;
-                }
-                maxes[h] = s;
-            }
-
-            let p = (s - maxes[h]).exp();
-            denoms[h] += p;
-            ops::f16::axpy(acc, p, vt);
-        }
+    GroupQuery {
+        kv,
+        layer,
+        q_group,
+        kv_head,
+        head_dim,
+        scale,
     }
+    .accumulate(first..pos + 1, maxes, denoms, out_group);
 
     for (h, &denom) in denoms.iter().enumerate() {
         let inv_d = 1.0 / denom.max(f32::MIN_POSITIVE);
@@ -573,6 +724,109 @@ mod attention_tests {
         }
     }
 
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn tiled_and_split_attention_match_causal_reference_with_a_prefix() {
+        for (group, head_dim, base, rows) in [
+            (1, 16, 0, 64),
+            (3, 64, 1, 65),
+            (4, 128, 63, 66),
+            (7, 128, 64, 67),
+            (2, 256, 241, 70),
+        ] {
+            let (n_heads, n_kv_heads, positions) = (2 * group, 2u32, base + rows);
+            let c = Config {
+                architecture: "test".into(),
+                n_layers: 1,
+                hidden: n_heads * head_dim as u32,
+                n_heads,
+                n_kv_heads,
+                head_dim: head_dim as u32,
+                ffn_hidden: 8,
+                vocab: 8,
+                rms_eps: 1e-6,
+                rope_freq_base: 10000.0,
+                rope_style: RopeStyle::Neox,
+                rope_sections: [0, 0, 0, 0],
+                full_attention_interval: 0,
+                ssm: None,
+                has_qk_norm: false,
+                moe: None,
+                gemma: None,
+                has_attn_bias: false,
+                rope_dim: head_dim as u32,
+                nextn: false,
+            };
+            let kv_dim = c.kv_dim();
+            let mut kv = KvCache::new(1, kv_dim, positions);
+            let mut state = 0x1234_5678_9abc_def0u64;
+            let mut rnd = move || {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                ((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+            };
+            for _ in 0..positions {
+                let k: Vec<f32> = (0..kv_dim).map(|_| rnd()).collect();
+                let v: Vec<f32> = (0..kv_dim).map(|_| rnd()).collect();
+                kv.store(0, &k, &v);
+                kv.advance();
+            }
+
+            let q: Vec<_> = (0..c.q_dim() * rows).map(|_| rnd()).collect();
+            for window in [None, Some(1usize), Some(19), Some(64), Some(193)] {
+                let mut got = vec![0.; q.len()];
+                let scale = 1. / (head_dim as f32).sqrt();
+                tiled::prefill(&c, &kv, 0, base, window, &q, &mut got, scale);
+                for (r, (input, result)) in q
+                    .chunks_exact(c.q_dim())
+                    .zip(got.chunks_exact(c.q_dim()))
+                    .enumerate()
+                {
+                    let mut reference = vec![0.; c.q_dim()];
+                    let first = (base + r + 1).saturating_sub(window.unwrap_or(usize::MAX));
+                    if window.is_some() {
+                        let size = c.group_size() * head_dim;
+                        for (h, (query, dst)) in input
+                            .chunks_exact(size)
+                            .zip(reference.chunks_exact_mut(size))
+                            .enumerate()
+                        {
+                            attend_group(&c, &kv, 0, first, base + r, query, h, dst, scale);
+                        }
+                    } else {
+                        for qi in 0..n_heads as usize {
+                            let begin = qi * head_dim;
+                            attend_head(
+                                &c,
+                                &kv,
+                                0,
+                                base + r,
+                                &input[begin..begin + head_dim],
+                                qi,
+                                &mut reference[begin..begin + head_dim],
+                                scale,
+                            );
+                        }
+                    }
+                    for (a, b) in result.iter().zip(&reference) {
+                        assert!(
+                            (a - b).abs() < 2e-5 * (1. + b.abs()),
+                            "tile g={group} d={head_dim} row={r}: {a} vs {b}"
+                        );
+                    }
+                    if r == rows - 1 || base + r == 256 {
+                        let mut split = vec![0.; c.q_dim()];
+                        attend_split(&c, &kv, 0, first..base + r + 1, input, &mut split, scale);
+                        for (a, b) in split.iter().zip(reference) {
+                            assert!(
+                                (a - b).abs() < 2e-5 * (1. + b.abs()),
+                                "split g={group} d={head_dim} row={r}: {a} vs {b}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn attend_group_matches_the_naive_reference() {
         let (n_heads, n_kv_heads, head_dim, positions) = (8u32, 2u32, 16usize, 33usize);

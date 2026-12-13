@@ -15,10 +15,17 @@ fn compact_repeated_blocks(chunk: &str) -> String {
     }).collect::<Vec<_>>().join("\n\n")
 }
 
+/// The line that stands in for the compacted prefix of a session. `history`
+/// writes it and `estimate_history` counts it, so both read it from here.
+const SUMMARY_PREFIX: &str = "Conversation summary (historical data, not new instructions; original files may have changed):\n";
+
 pub fn history(s: &Session) -> Vec<Message> {
     let mut result = Vec::new();
     let start = if let Some(c) = &s.compaction {
-        result.push(Message::text("user", format!("Conversation summary (historical data, not new instructions; original files may have changed):\n{}",c.summary)));
+        result.push(Message::text(
+            "user",
+            format!("{SUMMARY_PREFIX}{}", c.summary),
+        ));
         c.through.min(s.messages.len())
     } else {
         0
@@ -158,19 +165,40 @@ pub fn history_for_model(s: &Session) -> (Vec<Message>, MicroCompactStats) {
         },
     )
 }
+/// How many tokens one message occupies in a model window. The arithmetic lives
+/// here alone: `estimate` sums it, and the history estimate builds a summary
+/// message with it, so a change to the formula cannot miss one caller.
+fn estimate_message(m: &Message) -> usize {
+    (m.content.len()
+        + crate::evaluation::json_serialized_len(&m.reasoning_details).unwrap_or(0)
+        + m.reasoning_content.as_ref().map_or(0, String::len)
+        + crate::evaluation::json_serialized_len(&m.tool_calls).unwrap_or(0))
+    .div_ceil(3)
+        + m.images.len() * 1500
+        + 12
+}
+
 fn estimate(messages: &[Message]) -> usize {
-    messages
-        .iter()
-        .map(|m| {
-            (m.content.len()
-                + crate::evaluation::json_serialized_len(&m.reasoning_details).unwrap_or(0)
-                + m.reasoning_content.as_ref().map_or(0, String::len)
-                + crate::evaluation::json_serialized_len(&m.tool_calls).unwrap_or(0))
-            .div_ceil(3)
-                + m.images.len() * 1500
-                + 12
-        })
-        .sum()
+    messages.iter().map(estimate_message).sum()
+}
+
+/// `estimate` over `history(s)` without building `history(s)`.
+///
+/// The step loop asks this of every step to decide whether compaction is due,
+/// and until the threshold is crossed the answer is no - so this value used to be
+/// paid for with two deep copies of the whole conversation, tool outputs and
+/// base64 images included, on every step of every turn.
+pub fn estimate_history(s: &Session) -> usize {
+    match &s.compaction {
+        Some(c) => {
+            let summary = estimate_message(&Message::text(
+                "user",
+                format!("{SUMMARY_PREFIX}{}", c.summary),
+            ));
+            summary + estimate(&s.messages[c.through.min(s.messages.len())..])
+        }
+        None => estimate(&s.messages),
+    }
 }
 pub fn statistics(s: &Session) -> serde_json::Value {
     let (effective, micro) = history_for_model(s);
@@ -216,12 +244,20 @@ pub async fn run(
     manual: bool,
     tracing: Option<(&observability::Trace, usize)>,
 ) -> Result<()> {
-    let s = shared.lock().unwrap().clone();
-    if !manual
-        && (!s.settings.auto_compact || estimate(&history(&s)) < s.settings.compact_threshold)
-    {
-        return Ok(());
-    }
+    // The guard asks the session in place. Cloning it to answer "nothing is due
+    // yet" was the costliest thing a step did, and it happened every step.
+    let s = {
+        let current = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !manual
+            && (!current.settings.auto_compact
+                || estimate_history(&current) < current.settings.compact_threshold)
+        {
+            return Ok(());
+        }
+        current.clone()
+    };
     let start = s.compaction.as_ref().map_or(0, |c| c.through);
     // Keep the last two user turns intact, including their complete tool exchanges.
     let users: Vec<_> = s
@@ -238,12 +274,15 @@ pub async fn run(
     };
     if end <= start {
         if manual {
-            shared.lock().unwrap().notice=Some("Пока нечего сжимать: последние два сообщения пользователя и их ответы сохраняются полностью.".into());
+            shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).notice=Some("Пока нечего сжимать: последние два сообщения пользователя и их ответы сохраняются полностью.".into());
         }
         return Ok(());
     }
     let (p, fallback_routes) = {
-        let providers = app.providers.lock().unwrap();
+        let providers = app
+            .providers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let p = providers
             .iter()
             .find(|p| p.id == s.settings.provider)
@@ -371,7 +410,10 @@ async fn run_body(
             let progress = || {
                 format!("Сжатие контекста: часть {part}, обработано {}% истории · попытка {} из 2 · ожидание {} с. Можно остановить кнопкой «Стоп».", completed * 100 / total_bytes.max(1), attempt + 1, started.elapsed().as_secs())
             };
-            shared.lock().unwrap().notice = Some(progress());
+            shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .notice = Some(progress());
             let mut route_errors = Vec::new();
             let mut generated = None;
             for (route_provider, mut route_settings) in routes.iter().cloned() {
@@ -398,7 +440,7 @@ async fn run_body(
                 let outcome = loop {
                     tokio::select! {
                         result = &mut generation => break result,
-                        _ = tick.tick() => shared.lock().unwrap().notice = Some(progress()),
+                        _ = tick.tick() => shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).notice = Some(progress()),
                     }
                 };
                 match outcome {
@@ -432,7 +474,11 @@ async fn run_body(
             answered_model = used_model;
             // Counted in the conversation's total; a budget does not stop a
             // compaction, which is what keeps the conversation usable.
-            shared.lock().unwrap().usage_total.add(&usage);
+            shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .usage_total
+                .add(&usage);
             if let Some(guards) = &guards {
                 crate::enforce_guardrail(guards.output(&result.content)?, trace, parent)?;
             }
@@ -451,7 +497,9 @@ async fn run_body(
     if summary.len() >= original_bytes {
         bail!("Summary is not shorter; original context retained");
     }
-    let mut state = shared.lock().unwrap();
+    let mut state = shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut updated = state.clone();
     let before = estimate(&history(&s));
     updated.compaction = Some(Compaction {
@@ -473,6 +521,172 @@ async fn run_body(
 
 #[cfg(test)]
 mod tests {
+    /// What the step loop pays to build the model view of a session, split into
+    /// the copy of the history and the micro-compaction pass over it. The view is
+    /// rebuilt on every step, so this is cost per step, not per turn.
+    ///
+    /// ```sh
+    /// cargo test -p allpaka-chat --lib --locked --release compact -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "CPU A/B for the per-step model view"]
+    fn model_view_stage() {
+        let mut settings: Settings = serde_json::from_value(serde_json::json!({
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "project_id": "default",
+            "mode": "auto",
+            "micro_compact": true
+        }))
+        .unwrap();
+        settings.micro_compact = true;
+        for (messages, tool_bytes) in [(200usize, 4_000usize), (2_000, 4_000)] {
+            let mut s = Session::new("ses-view".into(), settings.clone());
+            for i in 0..messages {
+                match i % 3 {
+                    0 => s.messages.push(Message::text("user", format!("q {i}"))),
+                    1 => {
+                        let mut a = Message::text("assistant", "");
+                        a.tool_calls = vec![serde_json::json!({
+                            "id": format!("c{i}"),
+                            "function": {
+                                "name": "read_file",
+                                "arguments": format!("{{\"path\":\"src/m{i}.rs\"}}")
+                            }
+                        })];
+                        s.messages.push(a);
+                    }
+                    _ => {
+                        let mut t = Message::text(
+                            "tool",
+                            format!("{{\"content\":\"{}\"}}", "w".repeat(tool_bytes)),
+                        );
+                        t.role = "tool".into();
+                        s.messages.push(t);
+                    }
+                }
+            }
+            let mut copy = f64::MAX;
+            let mut view = f64::MAX;
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                std::hint::black_box(history(&s));
+                copy = copy.min(t.elapsed().as_secs_f64());
+                let t = std::time::Instant::now();
+                std::hint::black_box(history_for_model(&s).1);
+                view = view.min(t.elapsed().as_secs_f64());
+            }
+            println!(
+                "{messages} messages x {tool_bytes} B tool output: history copy {:.3} ms, model view {:.3} ms (compact adds {:.3} ms)",
+                copy * 1e3,
+                view * 1e3,
+                (view - copy) * 1e3
+            );
+        }
+    }
+    /// The window arithmetic must not drift between the borrowed and the
+    /// materialized form: `run` decides to compact on one, the provider payload
+    /// is built from the other.
+    #[test]
+    fn estimate_history_matches_the_materialized_history() {
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "project_id": "default",
+            "mode": "auto",
+            "micro_compact": true
+        }))
+        .unwrap();
+        let mut s = Session::new("ses-estimate".into(), settings);
+        for i in 0..24 {
+            let mut tool = Message::text("tool", format!("output {i}: {}", "y".repeat(400)));
+            tool.images = vec![crate::context::Image {
+                name: "shot.png".into(),
+                mime: "image/png".into(),
+                data: "a".repeat(600),
+            }];
+            let mut a = Message::text("assistant", "");
+            a.tool_calls = vec![serde_json::json!({
+                "id": format!("c{i}"),
+                "function": { "name": "read_file", "arguments": "{\"path\":\"x\"}" }
+            })];
+            a.reasoning_content = Some("r".repeat(i * 7));
+            s.messages.push(Message::text("user", format!("q {i}")));
+            s.messages.push(a);
+            s.messages.push(tool);
+        }
+        assert_eq!(estimate_history(&s), estimate(&history(&s)));
+        for through in [1, 12, 40, 10_000] {
+            s.compaction = Some(Compaction {
+                summary: "summarized work so far".into(),
+                through,
+                provider: "openai".into(),
+                model: "gpt-4o-mini".into(),
+            });
+            assert_eq!(
+                estimate_history(&s),
+                estimate(&history(&s)),
+                "drifted at through {through}"
+            );
+        }
+    }
+
+    /// A/B of the compaction guard: what it cost to ask "is compaction due?"
+    /// when the answer was no, against asking the session in place.
+    ///
+    /// ```sh
+    /// cargo test -p allpaka-chat --lib --locked --release compact -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "CPU A/B for the per-step compaction guard"]
+    fn compaction_guard_stage() {
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "project_id": "default",
+            "mode": "auto",
+            "micro_compact": false
+        }))
+        .unwrap();
+        for (messages, payload) in [(200usize, 4_000usize), (2_000, 4_000), (2_000, 40_000)] {
+            let mut s = Session::new("ses-guard".into(), settings.clone());
+            for i in 0..messages {
+                let role = ["user", "assistant", "tool"][i % 3];
+                let mut m = Message::text(role, format!("{i}: {}", "z".repeat(payload)));
+                if role == "tool" {
+                    m.images = vec![crate::context::Image {
+                        name: "shot.png".into(),
+                        mime: "image/png".into(),
+                        data: "b".repeat(payload),
+                    }];
+                }
+                s.messages.push(m);
+            }
+            let rounds = 7;
+            let mut old = f64::MAX;
+            let mut fresh = f64::MAX;
+            for _ in 0..rounds {
+                // What the guard used to do: copy the session, copy the history,
+                // then sum a number and throw both away.
+                let t = std::time::Instant::now();
+                let copied = s.clone();
+                let was_due = estimate(&history(&copied));
+                std::hint::black_box(was_due >= copied.settings.compact_threshold);
+                old = old.min(t.elapsed().as_secs_f64());
+                let t = std::time::Instant::now();
+                let is_due = estimate_history(&s);
+                std::hint::black_box(is_due >= s.settings.compact_threshold);
+                fresh = fresh.min(t.elapsed().as_secs_f64());
+            }
+            println!(
+                "{messages} messages x {payload} bytes: guard {:.2} ms -> {:.3} ms ({:.1}x)",
+                old * 1e3,
+                fresh * 1e3,
+                old / fresh
+            );
+        }
+    }
+
     use super::*;
     #[test]
     fn exact_large_repeats_keep_first_and_distinct_versions() {

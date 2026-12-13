@@ -19,7 +19,7 @@ pub mod vision;
 
 pub use error::{GgufError, Result};
 pub use metadata::{read, GgufInfo};
-pub use tensors::{fingerprint, GgmlType, GgufFile, TensorInfo};
+pub use tensors::{fingerprint, local_file_key, split_paths, GgmlType, GgufFile, TensorInfo};
 pub use vision::VisionCensus;
 
 #[cfg(test)]

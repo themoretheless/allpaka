@@ -60,6 +60,7 @@ impl<'a> Model<'a> {
         trace("alpha_raw", li, &alpha);
 
         let st = s.ssm.as_mut().expect("gdn session without ssm cache");
+        anyhow::ensure!(st.slots_fit(m), "batch exceeds armed rollback slots");
         let n_conv = (st.d_conv - 1) * st.conv_channels;
         let n_state = st.dt_rank * st.d_state * st.d_state;
         // MTP rollback slots: when armed, every row's window and state are

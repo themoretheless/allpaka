@@ -146,11 +146,15 @@ pub(super) fn attend_mm() -> bool {
 /// llama's `fa_f16` (QK two dim-blocks in flight, PV four V loads in flight).
 /// Bit-identical by accumulate order; default OFF until a quiet-machine A/B
 /// decides.
-pub(super) fn attend_mm_kernel() -> &'static str {
+pub(super) fn attend_mm_kernel(rows: usize) -> (&'static str, u64) {
     if crate::runtime::get().fa_db {
-        "attend_mm_db"
+        ("attend_mm_db", 8)
+    } else if rows >= 64 {
+        // Amortize each K/V load over twice as many queries. Keep the
+        // smaller grid tile for short prompts with few parallel groups.
+        ("attend_mm16", 16)
     } else {
-        "attend_mm"
+        ("attend_mm", 8)
     }
 }
 
@@ -183,7 +187,10 @@ pub(super) fn attend_rows_kernel() -> &'static str {
 /// The llama-structure decode attention. Default ON: four-position-in-flight
 /// flash-attn vec path. `ALLPAKA_ATTN_MV=0` reverts to the position-per-step
 /// kernel.
-pub(super) fn attend_kernel() -> &'static str {
+pub(super) fn attend_kernel(hd: usize) -> &'static str {
+    if hd == 64 {
+        return "attend_mv64";
+    }
     let p = crate::runtime::get();
     if p.attn_mv {
         return "attend_mv";
@@ -197,8 +204,9 @@ pub(super) fn attend_kernel() -> &'static str {
 }
 
 /// Threads per attend threadgroup, matching the kernel's simdgroup count.
-pub(super) fn attend_tg() -> u64 {
-    match attend_kernel() {
+pub(super) fn attend_tg(hd: usize) -> u64 {
+    match attend_kernel(hd) {
+        "attend_mv64" => 256,
         "attend_s32" => 1024,
         "attend_s16" => 512,
         "attend_s8" => 256,
@@ -385,13 +393,39 @@ pub(super) fn serial_dispatch() -> metal::MTLDispatchType {
     }
 }
 
-/// Use specialized BN=16 grouped MoE tile when average rows per active expert
-/// <= 24 (or forced via `ALLPAKA_MMID_BN16=1`, disabled via `=0`).
+/// The pipelined 32-row grid selects 8, 16 or 32 rows per descriptor.
+/// Keep the 16-row grid for small groups on the unpipelined fallback
+/// and for explicit `ALLPAKA_MMID_BN16=1` comparisons.
 pub(super) fn mmid_use_bn16(avg_rows: usize) -> bool {
     match crate::runtime::get().mmid_bn16 {
         Some(b) => b,
-        None => mm_ll() && !(mm_k64() || mmid_k64()) && avg_rows <= 24,
+        None => mm_ll() && !mm_pipe() && !(mm_k64() || mmid_k64()) && avg_rows <= 24,
     }
+}
+
+/// Pipelined grouped projections producing a single SwiGLU tile. The
+/// matching plain down kernel must not apply the nonlinearity a second time.
+pub(super) fn routed_gate_up(
+    gate: GgmlType,
+    down: GgmlType,
+) -> Option<(&'static str, &'static str)> {
+    use GgmlType::*;
+    let gate = match gate {
+        Q2K => "mmllp_gate_up_id_q2_k",
+        Q4K => "mmllp_gate_up_id_q4_k",
+        _ => return None,
+    };
+    let down = match down {
+        Q3K => "mmllp_id_q3_k",
+        Q4K => "mmllp_id_q4_k",
+        Q5K => "mmllp_id_q5_k",
+        Q6K => "mmllp_id_q6_k",
+        Q5_0 => "mmllp_id_q5_0",
+        Iq4Nl => "mmllp_id_iq4_nl",
+        Q8_0 => "mmllp_id_q8_0",
+        _ => return None,
+    };
+    Some((gate, down))
 }
 
 /// Down-projection kernel with swiglu folded into B staging: gate and up
@@ -512,6 +546,7 @@ pub(super) fn mmid_kernel_for(
                 (GgmlType::Q5K, false) => "mmll_id_q5_k_bn16",
                 (GgmlType::Q6K, false) => "mmll_id_q6_k_bn16",
                 (GgmlType::Q5_0, false) => "mmll_id_q5_0_bn16",
+                (GgmlType::Iq4Nl, false) => "mmll_id_iq4_nl_bn16",
                 (GgmlType::Q8_0, true) => {
                     if pipe {
                         "mmllpg_id_q8_0_bn16"
@@ -555,6 +590,7 @@ pub(super) fn mmid_kernel_for(
                     }
                 }
                 (GgmlType::Q5_0, true) => "mmllg_id_q5_0_bn16",
+                (GgmlType::Iq4Nl, true) => "mmllg_id_iq4_nl_bn16",
                 _ => return None,
             };
             return Some((name, 64));
@@ -566,7 +602,10 @@ pub(super) fn mmid_kernel_for(
             (GgmlType::Q4K, false, false) => "mmll_id_q4_k",
             (GgmlType::Q5K, false, false) => "mmll_id_q5_k",
             (GgmlType::Q6K, false, false) => "mmll_id_q6_k",
+            (GgmlType::Q5_0, false, false) if pipe => "mmllp_id_q5_0",
+            (GgmlType::Iq4Nl, false, false) if pipe => "mmllp_id_iq4_nl",
             (GgmlType::Q5_0, false, false) => "mmll_id_q5_0",
+            (GgmlType::Iq4Nl, false, false) => "mmll_id_iq4_nl",
             (GgmlType::Q8_0, true, false) => {
                 if pipe {
                     "mmllpg_id_q8_0"
@@ -610,6 +649,7 @@ pub(super) fn mmid_kernel_for(
                 }
             }
             (GgmlType::Q5_0, true, false) => "mmllg_id_q5_0",
+            (GgmlType::Iq4Nl, true, false) => "mmllg_id_iq4_nl",
             (GgmlType::Q8_0, false, true) => "mm64ll_id_q8_0",
             (GgmlType::Q2K, false, true) => "mm64ll_id_q2_k",
             (GgmlType::Q3K, false, true) => "mm64ll_id_q3_k",
@@ -617,6 +657,7 @@ pub(super) fn mmid_kernel_for(
             (GgmlType::Q5K, false, true) => "mm64ll_id_q5_k",
             (GgmlType::Q6K, false, true) => "mm64ll_id_q6_k",
             (GgmlType::Q5_0, false, true) => "mm64ll_id_q5_0",
+            (GgmlType::Iq4Nl, false, true) => "mm64ll_id_iq4_nl",
             (GgmlType::Q8_0, true, true) => "mm64llg_id_q8_0",
             (GgmlType::Q2K, true, true) => "mm64llg_id_q2_k",
             (GgmlType::Q3K, true, true) => "mm64llg_id_q3_k",
@@ -624,6 +665,7 @@ pub(super) fn mmid_kernel_for(
             (GgmlType::Q5K, true, true) => "mm64llg_id_q5_k",
             (GgmlType::Q6K, true, true) => "mm64llg_id_q6_k",
             (GgmlType::Q5_0, true, true) => "mm64llg_id_q5_0",
+            (GgmlType::Iq4Nl, true, true) => "mm64llg_id_iq4_nl",
             _ => return None,
         };
         return Some((name, 64));

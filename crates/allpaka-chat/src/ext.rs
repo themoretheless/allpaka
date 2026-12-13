@@ -10,27 +10,14 @@ use crate::{
     attach, bad_request, not_found, save, storage, ApiError, App, Session, Settings, SharedSession,
 };
 use anyhow::{bail, Context, Result};
-use std::io::Read as _;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+use ring::rand::SecureRandom;
 
 /// Generate a cryptographically random hex string of `2 * byte_len` hex characters.
 pub(crate) fn random_hex_token(byte_len: usize) -> String {
     let mut buf = vec![0u8; byte_len];
-    let filled = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut buf))
-        .is_ok();
-    if !filled {
-        let seed = format!(
-            "{}:{}:{}",
-            storage::now_ms(),
-            std::process::id(),
-            TOKEN_SEQ.fetch_add(1, Ordering::Relaxed)
-        );
-        let h = storage::hex_sha256(seed.as_bytes());
-        return h.chars().cycle().take(byte_len * 2).collect();
-    }
+    ring::rand::SystemRandom::new()
+        .fill(&mut buf)
+        .expect("Studio requires an operating system random number generator");
     let mut hex = String::with_capacity(byte_len * 2);
     for b in buf {
         use std::fmt::Write as _;
@@ -68,7 +55,12 @@ impl FileReadTracker {
             return Ok(());
         }
         let key = Self::key(session_id, path);
-        let expected = self.seen.lock().unwrap().get(&key).cloned();
+        let expected = self
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned();
         let Some(expected_sha) = expected else {
             return Ok(());
         };
@@ -99,6 +91,9 @@ impl FileReadTracker {
 /// Consolidated extension state mounted at `App.ext`.
 #[derive(Clone, Default)]
 pub(crate) struct RuntimeExt {
+    #[cfg(feature = "desktop-models")]
+    pub(crate) desktop_models: Option<crate::desktop_models::Manager>,
+    pub(crate) connections: crate::remote_worker::Connections,
     pub(crate) checkpoints: CheckpointManager,
     pub(crate) terminals: TerminalManager,
     pub(crate) lsp: LspManager,
@@ -111,7 +106,12 @@ pub(crate) fn get_session(app: &App, id: &str) -> std::result::Result<SharedSess
     if !storage::valid_id(id) {
         return Err(bad_request("Invalid session ID"));
     }
-    if let Some((shared, _)) = app.sessions.lock().unwrap().get(id) {
+    if let Some((shared, _)) = app
+        .sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(id)
+    {
         return Ok(shared.clone());
     }
     let path = app.data.join(format!("{id}.json"));
@@ -121,7 +121,12 @@ pub(crate) fn get_session(app: &App, id: &str) -> std::result::Result<SharedSess
         let session: Session =
             serde_json::from_slice(&bytes).map_err(|_| not_found("Conversation not found"))?;
         attach(app, session);
-        if let Some((shared, _)) = app.sessions.lock().unwrap().get(id) {
+        if let Some((shared, _)) = app
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+        {
             return Ok(shared.clone());
         }
     }
@@ -134,7 +139,9 @@ pub(crate) fn project_for_session(
     shared: &SharedSession,
 ) -> std::result::Result<(String, Settings, Project), ApiError> {
     let (id, settings) = {
-        let s = shared.lock().unwrap();
+        let s = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         (s.id.clone(), s.settings.clone())
     };
     let project = app
@@ -182,7 +189,10 @@ pub(crate) fn resolve_project_root<'a>(
 
 pub(crate) fn default_settings(app: &App, project_id: &str) -> Settings {
     let provider = {
-        let ps = app.providers.lock().unwrap();
+        let ps = app
+            .providers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         ps.iter()
             .find(|p| !p.key.is_empty())
             .or_else(|| ps.first())
@@ -331,7 +341,11 @@ pub(crate) async fn execute_workspace_session_tool(
     use serde_json::json;
     match name {
         "list_workspaces" => {
-            let projects = app.projects.lock().unwrap().clone();
+            let projects = app
+                .projects
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
             let list: Vec<_> = projects
                 .into_iter()
                 .map(|p| {
@@ -363,7 +377,9 @@ pub(crate) async fn execute_workspace_session_tool(
                 .collect();
             let mut rows = Vec::new();
             for shared in sessions {
-                let s = shared.lock().unwrap();
+                let s = shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if s.ephemeral.is_some() || s.folder != crate::types::HistoryFolder::Active {
                     continue;
                 }
@@ -403,13 +419,18 @@ pub(crate) async fn execute_workspace_session_tool(
                 bail!("Cross-session message must be <= 24000 bytes");
             }
             let (target_shared, tx) = {
-                let reg = app.sessions.lock().unwrap();
+                let reg = app
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 reg.get(target_id)
                     .cloned()
                     .with_context(|| format!("Target session `{target_id}` not found"))?
             };
             let target_settings = {
-                let ts = target_shared.lock().unwrap();
+                let ts = target_shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if ts.ephemeral.is_some() || ts.folder != crate::types::HistoryFolder::Active {
                     bail!("Target session `{target_id}` is not active");
                 }

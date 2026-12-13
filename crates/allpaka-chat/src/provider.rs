@@ -295,7 +295,9 @@ pub async fn models(client: &reqwest::Client, p: &Provider) -> Result<Vec<Value>
     }
     catalog.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     if p.anthropic {
-        *p.model_limits.lock().unwrap() = catalog
+        *p.model_limits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = catalog
             .iter()
             .filter_map(|m| {
                 let limit = u32::try_from(m["max_output_tokens"].as_u64()?).ok()?;
@@ -467,7 +469,7 @@ pub fn body_with_effort(
         if !tools.is_empty() {
             body["tools"] = json!(tools);
         }
-        if matches!(p.id.as_str(), "deepseek" | "local") {
+        if matches!(p.id.as_str(), "deepseek" | "local" | "openai") {
             body["stream_options"] = json!({"include_usage": true});
         }
         if let Some(effort) = effort {
@@ -694,6 +696,76 @@ fn append(target: &mut Value, delta: &Value) {
     }
 }
 
+#[derive(Debug)]
+struct LocalToolsUnsupported;
+
+impl std::fmt::Display for LocalToolsUnsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This local model cannot call tools. Select a model with a ChatML or GLM template for tool use.")
+    }
+}
+impl std::error::Error for LocalToolsUnsupported {}
+
+// Only a known, pre-generation rejection is eligible. A local endpoint can
+// also be a proxy, so never display its arbitrary response body to the user.
+async fn local_bad_request(mut response: reqwest::Response) -> anyhow::Error {
+    let mut bytes = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        if bytes.len() + chunk.len() > 4096 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let body = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
+    if body["error"] == "tools require a ChatML or GLM template"
+        || body["code"] == "tools_unsupported"
+    {
+        return LocalToolsUnsupported.into();
+    }
+    if body["code"] == "images_unsupported" {
+        return anyhow::anyhow!(
+            "This local model cannot read images. Send text or select a vision model."
+        );
+    }
+    anyhow::anyhow!("Local model: HTTP 400 Bad Request. Check the selected model, input and generation settings.")
+}
+
+/// Ordinary Chat can answer without optional read tools. Plans, agents,
+/// explicit tool checks and jobs must never silently lose capabilities.
+pub(crate) async fn generate_turn<F>(
+    client: &reqwest::Client,
+    provider: &Provider,
+    settings: &Settings,
+    system: &str,
+    messages: &[Message],
+    tools: &[Value],
+    mut delta: F,
+) -> Result<(Message, Value)>
+where
+    F: FnMut(String, String) + Send,
+{
+    let result = generate(
+        client, provider, settings, system, messages, tools, &mut delta,
+    )
+    .await;
+    if settings.mode != crate::types::Mode::Chat
+        || tools.is_empty()
+        || !matches!(&result, Err(e) if e.is::<LocalToolsUnsupported>())
+    {
+        return result;
+    }
+    let plain = format!("{system}\nFor this reply no tools, web access, or live data are available. Respond directly in the user's language. If current facts are required, explain the limitation. Never invent a forecast, search result or tool action.");
+    let (message, mut usage) =
+        generate(client, provider, settings, &plain, messages, &[], delta).await?;
+    if !message.tool_calls.is_empty() {
+        bail!("Unexpected tool call from a text-only local model");
+    }
+    if usage.is_object() {
+        usage["tools_unavailable"] = json!(true);
+    }
+    Ok((message, usage))
+}
+
 pub async fn generate<F>(
     client: &reqwest::Client,
     provider: &Provider,
@@ -717,7 +789,12 @@ where
         {
             models(client, provider).await?;
         }
-        if let Some(limit) = provider.model_limits.lock().unwrap().get(&settings.model) {
+        if let Some(limit) = provider
+            .model_limits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&settings.model)
+        {
             max_output_tokens = max_output_tokens.min(*limit);
         }
     }
@@ -747,6 +824,9 @@ where
         .await
         .context("Provider connection failed")?;
     if !response.status().is_success() {
+        if provider.id == "local" && response.status() == reqwest::StatusCode::BAD_REQUEST {
+            return Err(local_bad_request(response).await);
+        }
         // Do not echo upstream bodies: a proxy may reflect credentials or request content.
         bail!(
             "{}: HTTP {}. Check API key, model access, quota and provider limits.",
@@ -887,7 +967,13 @@ pub(crate) async fn set_key(
             return Err(error(StatusCode::BAD_REQUEST, "No current key to save"));
         }
     }
-    if !app.providers.lock().unwrap().iter().any(|p| p.id == id) {
+    if !app
+        .providers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|p| p.id == id)
+    {
         return Err(error(StatusCode::NOT_FOUND, "Unknown provider"));
     }
     if key.persist && !credentials::AVAILABLE {
@@ -898,6 +984,25 @@ pub(crate) async fn set_key(
     }
     if let Some(workspace) = &key.workspace_id {
         save_workspace_id(&app.data, workspace).map_err(crate::internal)?;
+        if key.use_current {
+            let mut providers = app
+                .providers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let p = providers.iter_mut().find(|p| p.id == id).unwrap();
+            if p.saved == key.persist {
+                // Workspace-only changes retain the key source. Never copy an
+                // environment secret into the system store during this edit.
+                p.workspace_id.clone_from(workspace);
+                p.model_limits
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clear();
+                return Ok(Json(
+                    json!({"configured":p.public().configured,"saved":p.saved,"key_source":p.key_source}),
+                ));
+            }
+        }
     }
     let data = app.data.clone();
     let account = id.clone();
@@ -914,7 +1019,10 @@ pub(crate) async fn set_key(
         )
     })?
     .map_err(crate::internal)?;
-    let mut providers = app.providers.lock().unwrap();
+    let mut providers = app
+        .providers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let p = providers.iter_mut().find(|p| p.id == id).unwrap();
     p.saved = key.persist && !key.key.is_empty();
     p.key_source = if key.key.is_empty() {
@@ -926,7 +1034,10 @@ pub(crate) async fn set_key(
     }
     .into();
     p.key = key.key;
-    p.model_limits.lock().unwrap().clear();
+    p.model_limits
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
     p.key_error = None;
     if let Some(workspace) = key.workspace_id {
         p.workspace_id = workspace;
@@ -1116,7 +1227,10 @@ pub(crate) async fn save_provider(
             "This provider ID is reserved",
         ));
     }
-    let mut providers = app.providers.lock().unwrap();
+    let mut providers = app
+        .providers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // Hold the provider lock across the file update so concurrent edits
     // serialize in the same order on disk and in memory.
     update_custom_providers(app.data.as_path(), |list| {
@@ -1152,7 +1266,10 @@ pub(crate) async fn delete_provider(
             "Built-in providers cannot be removed",
         ));
     }
-    let mut providers = app.providers.lock().unwrap();
+    let mut providers = app
+        .providers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let found = update_custom_providers(app.data.as_path(), |list| {
         let before = list.len();
         list.retain(|p| p.id != id);
@@ -1656,6 +1773,93 @@ mod tests {
     fn provider(id: &str) -> Provider {
         defaults().into_iter().find(|p| p.id == id).unwrap()
     }
+
+    #[tokio::test]
+    async fn only_unsupported_chat_tools_get_one_text_retry() {
+        use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
+        use std::sync::{Arc, Mutex};
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let log = calls.clone();
+        let router=Router::new().route("/v1/chat/completions",post(move |Json(body):Json<Value>| {
+            let log=log.clone();
+            async move {
+                log.lock().unwrap().push(body.clone());
+                if body["model"]=="bad" {
+                    return (StatusCode::BAD_REQUEST,Json(json!({"error":"sensitive upstream message"}))).into_response();
+                }
+                if body.get("tools").is_some() {
+                    return (StatusCode::BAD_REQUEST,Json(json!({"error":"tools require a ChatML or GLM template"}))).into_response();
+                }
+                let event=json!({"choices":[{"delta":{"content":"60"},"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":1}});
+                ([("content-type","text/event-stream")],format!("data: {event}\n\ndata: [DONE]\n\n")).into_response()
+            }
+        }));
+        let (fixture, task) = claude_fixture(router).await;
+        let mut local = provider("local");
+        local.base = fixture.base;
+        local.key.clear();
+        let client = client().unwrap();
+        let tools = [json!({"type":"function","function":{"name":"list_files"}})];
+        let messages = [Message::text("user", "37+23")];
+        let mut settings: Settings =
+            serde_json::from_value(json!({"provider":"local","model":"plain","mode":"chat"}))
+                .unwrap();
+        let mut streamed = String::new();
+        let (message, usage) = generate_turn(
+            &client,
+            &local,
+            &settings,
+            "test",
+            &messages,
+            &tools,
+            |s, _| streamed.push_str(&s),
+        )
+        .await
+        .unwrap();
+        assert_eq!(message.content, "60");
+        assert_eq!(streamed, "60");
+        assert_eq!(usage["tools_unavailable"], true);
+        assert_eq!(usage["completion_tokens"], 1);
+        {
+            let log = calls.lock().unwrap();
+            assert_eq!(log.len(), 2);
+            assert!(log[0]["tools"].is_array());
+            assert!(log[1].get("tools").is_none());
+            assert_eq!(log[1]["messages"][1], log[0]["messages"][1]);
+        }
+        settings.mode = crate::types::Mode::Auto;
+        assert!(generate_turn(
+            &client,
+            &local,
+            &settings,
+            "test",
+            &messages,
+            &tools,
+            |_, _| {}
+        )
+        .await
+        .unwrap_err()
+        .is::<LocalToolsUnsupported>());
+        settings.mode = crate::types::Mode::Chat;
+        settings.model = "bad".into();
+        let error = generate_turn(
+            &client,
+            &local,
+            &settings,
+            "test",
+            &messages,
+            &tools,
+            |_, _| {},
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("400") && !error.contains("sensitive") && !error.contains("API key")
+        );
+        assert_eq!(calls.lock().unwrap().len(), 4);
+        task.abort();
+    }
     #[test]
     fn no_effort_keeps_request_body_unchanged() {
         for p in defaults() {
@@ -1742,5 +1946,106 @@ mod tests {
         // Anthropic thinking blocks never leak into OpenAI-compatible requests.
         let router = body(&provider("openrouter"), "claude-x", "s", &msgs, &[], 16384);
         assert!(router["messages"][1].get("reasoning_details").is_none());
+    }
+}
+
+#[cfg(test)]
+mod request_body_bench {
+    use super::*;
+    use crate::types::Message;
+
+    fn provider(id: &str, anthropic: bool) -> Provider {
+        Provider {
+            id: id.into(),
+            name: id.into(),
+            base: "https://example.invalid".into(),
+            key: "k".into(),
+            env: String::new(),
+            anthropic,
+            custom: false,
+            key_source: "test".into(),
+            key_error: None,
+            saved: true,
+            workspace_id: "w".into(),
+            model_limits: Default::default(),
+        }
+    }
+
+    /// What one model request costs in harness CPU before the socket opens:
+    /// building the wire tree from the history, then serializing that tree.
+    /// Both walk the whole conversation, so this is per step, and both allocate
+    /// a copy of every byte of it.
+    ///
+    /// ```sh
+    /// cargo test -p allpaka-chat --lib --locked --release request_body_bench -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "CPU cost of building one model request body"]
+    fn request_body_stage() {
+        let mut messages: Vec<Message> = Vec::new();
+        for i in 0..2_000 {
+            match i % 3 {
+                0 => messages.push(Message::text("user", format!("question {i}"))),
+                1 => {
+                    let mut a = Message::text("assistant", "");
+                    a.tool_calls = vec![serde_json::json!({
+                        "id": format!("c{i}"),
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": format!("{{\"path\":\"src/m{i}.rs\",\"limit\":120}}")
+                        }
+                    })];
+                    messages.push(a);
+                }
+                _ => messages.push(Message::text(
+                    "tool",
+                    format!("{{\"content\":\"{}\"}}", "q".repeat(4_000)),
+                )),
+            }
+        }
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "read a file",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+            }
+        })];
+        for (label, p) in [
+            ("openai", provider("openai", false)),
+            ("anthropic", provider("anthropic", true)),
+        ] {
+            let mut build = f64::MAX;
+            let mut ser = f64::MAX;
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                let body =
+                    body_with_effort(&p, "m", "system prompt", &messages, &tools, 1024, None);
+                build = build.min(t.elapsed().as_secs_f64());
+                let t = std::time::Instant::now();
+                let bytes = serde_json::to_vec(&body).unwrap();
+                ser = ser.min(t.elapsed().as_secs_f64());
+                std::hint::black_box(bytes.len());
+            }
+            let bytes = serde_json::to_vec(&body_with_effort(
+                &p,
+                "m",
+                "system prompt",
+                &messages,
+                &tools,
+                1024,
+                None,
+            ))
+            .unwrap();
+            println!(
+                "{label}: {} messages, wire {} KiB - tree build {:.2} ms, serialize {:.2} ms, total {:.2} ms per request",
+                messages.len(),
+                bytes.len() / 1024,
+                build * 1e3,
+                ser * 1e3,
+                (build + ser) * 1e3
+            );
+        }
     }
 }

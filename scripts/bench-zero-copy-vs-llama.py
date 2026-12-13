@@ -12,6 +12,20 @@ import statistics
 import subprocess
 import time
 
+from llama_target import (PHASES, bench_rates, check_environment, file_digest,
+                          model_parts, target, valid_rate)
+
+
+def require(condition, message):
+    if not condition:
+        raise SystemExit(message)
+
+
+def confirm_device(device):
+    require(isinstance(device, str) and device.strip(), 'missing GPU name')
+    require(meta.setdefault('device', device) == device, 'GPU changed during comparison')
+
+
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('allpaka', type=Path, help='shared_activation_bench release example')
 p.add_argument('llama', type=Path)
@@ -23,14 +37,11 @@ p.add_argument('--order-offset', type=int, default=0)
 p.add_argument('--rounds', type=int, default=3)
 p.add_argument('--threads', type=int, default=os.cpu_count())
 a = p.parse_args()
-assert a.blocks >= 1 and a.rounds >= 1 and a.threads > 0 and all(0 < n <= 32768 for n in a.pp)
+check_environment()
+if min(a.blocks, a.rounds, a.threads) < 1 or not all(0 < n <= 32768 for n in a.pp):
+    p.error('expected positive blocks, rounds, threads and prompt lengths of 1..32768')
 a.output.mkdir(parents=True, exist_ok=False)
 ap, llama, model = (v.resolve() for v in [a.allpaka, a.llama, a.model])
-def sha(path):
-    h = hashlib.sha256()
-    with path.open('rb') as f:
-        while data := f.read(16 << 20): h.update(data)
-    return h.hexdigest()
 
 def run(cmd, stem, env=None):
     started = time.time()
@@ -43,8 +54,10 @@ def run(cmd, stem, env=None):
 
 version = subprocess.run([str(llama), '--version'], text=True, capture_output=True)
 (a.output / 'llama-version.txt').write_text(version.stdout + version.stderr)
-meta = {'allpaka_binary': str(ap), 'allpaka_sha256': sha(ap), 'llama_binary': str(llama),
-        'llama_sha256': sha(llama), 'model': str(model), 'model_sha256': sha(model),
+files = [{'name': part.name, 'sha256': file_digest(part)} for part in model_parts(model)]
+meta = {'allpaka_binary': str(ap), 'allpaka_sha256': file_digest(ap), 'llama_binary': str(llama),
+        'llama_sha256': file_digest(llama), 'model': str(model), 'model_sha256': files[0]['sha256'],
+        'model_files': files, 'backend': 'metal',
         'cpu': subprocess.check_output(['sysctl', '-n', 'machdep.cpu.brand_string'], text=True).strip(),
         'git_head': subprocess.check_output(['git','rev-parse','HEAD'], text=True).strip(),
         'dirty': bool(subprocess.check_output(['git','status','--porcelain'], text=True).strip()),
@@ -70,23 +83,35 @@ for pp in a.pp:
             stem = f'pp{pp}-block{block+1}-{arm}'
             if arm in ['copy','shared']:
                 env = os.environ.copy()
+                env['ALLPAKA_PREFILL_CHUNK'] = '512'
                 env['ALLPAKA_PREFILL_ZERO_COPY'] = '1' if arm=='shared' else '0'
                 text = run([str(ap),str(model),str(pp),str(a.rounds),'greedy'],stem,env)
                 s = json.loads(next(line for line in reversed(text.splitlines()) if line.startswith('{')))
+                confirm_device(s.get('device'))
+                require(s['backend'] == 'metal' and s['pp'] == pp and s['prefill_chunk'] == 512
+                        and s['rounds'] == a.rounds and s['warmup_rounds'] == 1,
+                        f'{stem} ran a different prefill workload')
                 logits = s.pop('prefill_logits')
                 if reference is None: reference = logits
-                assert len(logits)==len(reference)
+                require(logits and len(logits) == len(reference) and all(map(math.isfinite, logits)),
+                        f'{stem} returned invalid logits')
                 s['max_logit_difference'] = max(abs(x-y) for x,y in zip(logits,reference))
-                assert s['max_logit_difference'] < 1e-4
+                require(s['max_logit_difference'] < 1e-4, f'{stem} changed prefill logits')
                 s['logit_sha256'] = hashlib.sha256(json.dumps(logits,separators=(',',':')).encode()).hexdigest()
                 if reference_tokens is None: reference_tokens = s['generated']
-                assert s['generated']==reference_tokens
-                assert all(len(s[k])==a.rounds and all(math.isfinite(x) and x>0 for x in s[k]) for k in ['prefill_tokens_per_second','decode_tokens_per_second'])
-                assert s['decode_kind']=='forward_greedy_n' and s['decode_context_tokens']==1
-                assert s['kv_format']=='f16' and s['decode_tokens']==32
-                assert all(r['attempts']==32 and r['successes']==32 and r['declines']==0 for r in s['decode_fast_path'])
-                assert (s['shared_outputs']>0)==(arm=='shared')
-                assert (s['projection_bytes_avoided']>0)==(arm=='shared')
+                require(len(s['generated']) == 32 and s['generated'] == reference_tokens,
+                        f'{stem} changed generated tokens')
+                require(all(len(rates) == a.rounds and all(map(valid_rate, rates))
+                            for rates in (s[phase + '_tokens_per_second'] for phase in PHASES)),
+                        f'{stem} returned invalid rates')
+                require(s['decode_kind'] == 'forward_greedy_n' and s['decode_context_tokens'] == 1
+                        and s['kv_format'] == 'f16' and s['decode_tokens'] == 32
+                        and len(s['decode_fast_path']) == a.rounds + 1
+                        and all(r['attempts'] == r['successes'] == 32 and r['declines'] == 0
+                                for r in s['decode_fast_path']), f'{stem} ran a different decode workload')
+                require(all((s[key] > 0) == (arm == 'shared')
+                            for key in ('shared_outputs', 'projection_bytes_avoided')),
+                        f'{stem} did not exercise the requested activation path')
                 results[arm] = {'prefill':s['prefill_tokens_per_second'],'decode':s['decode_tokens_per_second'],'generated':s['generated']}
                 (a.output / (stem+'.json')).write_text(json.dumps(s,indent=2)+'\n')
                 # The normalized JSON retains checksums/parity; raw large logits
@@ -102,15 +127,17 @@ for pp in a.pp:
                          '-b','512','-ub','512','-fa','on','-t',str(a.threads),'-o','json']
                     rows=json.loads(run(cmd,stem+'-'+phase))
                     matches=[r for r in rows if r['n_prompt']==prompt and r['n_gen']==gen and r['n_depth']==depth]
-                    assert len(matches)==1
+                    require(len(matches) == 1, f'expected one {phase} measurement in {stem}')
                     r=matches[0]
-                    assert 'MTL' in r['backends'] and r['n_gpu_layers']==99 and r['n_cpu_moe']==0
-                    assert r['type_k']==r['type_v']=='f16' and not r['no_kv_offload']
-                    assert len(r['samples_ts'])==a.rounds and all(math.isfinite(x) and x>0 for x in r['samples_ts'])
-                    results[arm][phase]=r['samples_ts']
+                    confirm_device(r.get('gpu_info'))
+                    backends = {b.strip().lower() for b in r['backends'].split(',')}
+                    require(backends & {'mtl', 'metal'} and 'cuda' not in backends
+                            and r['n_gpu_layers'] == 99 and r['n_cpu_moe'] == 0
+                            and r['type_k'] == r['type_v'] == 'f16' and not r['no_kv_offload'],
+                            f'{stem} expected Metal with f16 KV offload')
+                    results[arm][phase] = bench_rates(r, prompt + gen, a.rounds)
                     (a.output/(stem+'-'+phase+'.json')).write_text(json.dumps(r,indent=2)+'\n')
             print('  '+arm+': '+', '.join(f'{phase}={statistics.median(results[arm][phase]):.1f}' for phase in ['prefill','decode']),flush=True)
-        assert results['copy']['generated']==results['shared']['generated']
         blocks.append(results)
     summary[str(pp)]={}
     for phase in ['prefill','decode']:
@@ -127,6 +154,15 @@ for pp in a.pp:
             'zero_copy_vs_copy':ratios('copy','shared'),
             'copy_vs_llama':ratios('llama','copy'),
             'shared_vs_llama':ratios('llama','shared')}
-    (a.output/'summary.json').write_text(json.dumps(summary,indent=2)+'\n')
-assert sha(ap)==meta['allpaka_sha256'] and sha(llama)==meta['llama_sha256'], 'benchmark binary changed during run'
+    # The copy arm isolates the effect of zero-copy. Evaluate the shipping
+    # path against llama using the ratio of process medians at each length.
+    row = summary[str(pp)]
+    row.update(target(*({phase: row[phase]['median'][arm] for phase in PHASES}
+                        for arm in ('shared', 'llama'))))
+require(file_digest(ap) == meta['allpaka_sha256'] and file_digest(llama) == meta['llama_sha256'],
+        'benchmark binary changed during run')
+(a.output/'metadata.json').write_text(json.dumps(meta, indent=2) + '\n')
+(a.output/'summary.json').write_text(json.dumps(summary, indent=2, allow_nan=False) + '\n')
 print(json.dumps(summary,indent=2),flush=True)
+if not all(row['target_met'] for row in summary.values()):
+    raise SystemExit(3)

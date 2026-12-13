@@ -89,7 +89,10 @@ struct PtcSubcallGuard {
 
 impl Drop for PtcSubcallGuard {
     fn drop(&mut self) {
-        self.session.lock().unwrap().active_ptc_subcall = None;
+        self.session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_ptc_subcall = None;
     }
 }
 
@@ -105,7 +108,10 @@ async fn bridge_dispatch(
         ));
     }
     {
-        let mut s = state.session.lock().unwrap();
+        let mut s = state
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         s.active_ptc_subcall = Some(crate::types::ActivePtcSubcall {
             tool: name.to_owned(),
             call_index,
@@ -118,7 +124,12 @@ async fn bridge_dispatch(
     if state.policy == ExecutionPolicy::files_only() {
         return Err("Tool calls are disabled under files-only policy".into());
     }
-    let session_id = state.session.lock().unwrap().id.clone();
+    let session_id = state
+        .session
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .id
+        .clone();
 
     interaction::request_approval_if_needed(
         &state.app,
@@ -135,12 +146,22 @@ async fn bridge_dispatch(
         && state.project.roots.iter().any(|r| r.writable);
 
     if name == "glob_files" {
-        let wd = state.session.lock().unwrap().working_dir.clone();
+        let wd = state
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .working_dir
+            .clone();
         return patch::glob_files(&state.project, wd.as_deref(), &state.app.data, &args)
             .map_err(|e| e.to_string());
     }
     if name == "apply_patch" {
-        let wd = state.session.lock().unwrap().working_dir.clone();
+        let wd = state
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .working_dir
+            .clone();
         return patch::apply_patch(
             &state.project,
             wd.as_deref(),
@@ -334,7 +355,11 @@ pub(crate) async fn execute(
         evaluation::new_id(),
         storage::hex_sha256(code.as_bytes())
     );
-    let session_id = session.lock().unwrap().id.clone();
+    let session_id = session
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .id
+        .clone();
 
     let state = Arc::new(BridgeState {
         app: app.clone(),

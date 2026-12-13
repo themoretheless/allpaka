@@ -1,0 +1,22 @@
+#[use('./Palette.ui')]
+component Button {
+    text: '';
+    disabled: false;
+    primary: false;
+    Rectangle {
+        radius: 8;
+        background: Brush {
+            color: props.primary ? (state.light ? tokens.light.accent : tokens.dark.accent) : (state.light ? tokens.light.raised : tokens.dark.raised);
+            hover: props.primary ? (state.light ? tokens.light.actionHover : tokens.dark.actionHover) : (state.light ? tokens.light.hover : tokens.dark.hover);
+            pressed: props.primary ? (state.light ? tokens.light.actionPressed : tokens.dark.actionPressed) : (state.light ? tokens.light.pressed : tokens.dark.pressed);
+            disabled: (state.light ? tokens.light.surface : tokens.dark.surface);
+            transition: 100ms;
+        };
+        Border {
+            width: 1;
+            background: Brush { color: props.primary ? (state.light ? tokens.light.accent : tokens.dark.accent) : (state.light ? tokens.light.border : tokens.dark.border); focus: (state.light ? tokens.light.focus : tokens.dark.focus); disabled: (state.light ? tokens.light.rule : tokens.dark.rule); };
+        }
+        Text { text: props.text; color: props.primary ? (state.light ? tokens.light.ink : tokens.dark.ink) : (state.light ? tokens.light.text : tokens.dark.text); fontSize: 14; }
+        PointerArea { clicked -> events.clicked(); }
+    }
+}
