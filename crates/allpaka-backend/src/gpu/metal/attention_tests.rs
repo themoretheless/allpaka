@@ -95,8 +95,14 @@ fn rope_table_preserves_absolute_positions_and_interleaving() {
             for (i, pair) in values.chunks_exact(2).enumerate() {
                 let angle = (first as usize + row) as f32 * theta.powf(-(i as f32) / pairs as f32);
                 let (sin, cos) = angle.sin_cos();
+                // Both the angle (GPU `pow` vs CPU `powf`) and the trig call are
+                // f32. A few ULPs of a large angle dominate: at |angle| ~ 150 one
+                // ULP is ~1.5e-5, so a fixed 3e-5 bound fails on GPUs whose `pow`
+                // rounds differently. Scale with the argument; a misordered or
+                // misindexed pair is off by O(1) and still fails.
+                let tolerance = 8.0 * f32::EPSILON * angle.abs().max(1.0) + 1e-6;
                 assert!(
-                    (pair[0] - sin).abs() < 3e-5 && (pair[1] - cos).abs() < 3e-5,
+                    (pair[0] - sin).abs() <= tolerance && (pair[1] - cos).abs() <= tolerance,
                     "base {theta}, row {row}, pair {i} got {pair:?}, expected {sin}, {cos}"
                 );
             }
