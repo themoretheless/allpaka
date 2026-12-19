@@ -89,9 +89,14 @@ impl GemmaConfig {
     }
 }
 
-/// Gated delta net (linear attention) layer parameters, qwen35moe. Layers
-/// with `(index + 1) % full_attention_interval != 0` are GDN; the rest are
-/// full attention.
+/// Recurrent (state space) layer parameters, shared by two layer kinds.
+///
+/// qwen35moe's gated delta net (linear attention): layers with
+/// `(index + 1) % full_attention_interval != 0` are GDN; the rest are full
+/// attention. `dt_rank` counts value heads and `n_group` key heads.
+///
+/// Nemotron-H's Mamba2 mixer: `dt_rank` counts the SSM heads of
+/// `d_inner / dt_rank` channels each, and `n_group` the B/C groups they share.
 #[derive(Debug, Clone)]
 pub struct SsmConfig {
     pub d_inner: u32,
@@ -99,6 +104,24 @@ pub struct SsmConfig {
     pub dt_rank: u32,
     pub n_group: u32,
     pub d_conv: u32,
+}
+
+impl SsmConfig {
+    /// Channels of the depthwise conv, whose `d_conv - 1` previous input rows
+    /// a session keeps per recurrent layer.
+    pub fn conv_channels(&self) -> usize {
+        (self.d_inner + 2 * self.n_group * self.d_state) as usize
+    }
+}
+
+/// A per-block hyperparameter that converters write either once or as one
+/// value per block. Nemotron-H writes head counts and FFN widths per block,
+/// with zeros on the blocks that lack the operator.
+pub(crate) fn meta_u32_at(f: &GgufFile, key: &str, block: usize) -> Option<u32> {
+    match f.meta_u32_arr(key) {
+        Some(values) => values.get(block).copied(),
+        None => f.meta_u32(key),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -174,6 +197,14 @@ impl Config {
                 support: ModelSupport::Unsupported,
                 reason: "head_dim=512 attention kernels are not implemented",
             },
+            A::NemotronH | A::NemotronHMoe => ModelCapability {
+                support: ModelSupport::Experimental,
+                reason: "Mamba2, attention and ReLU^2 MLP/MoE blocks on the per-layer path",
+            },
+            A::Nemotron => ModelCapability {
+                support: ModelSupport::Unsupported,
+                reason: "LayerNorm with bias (the dense Minitron graph) is not implemented",
+            },
             A::Other(_) => ModelCapability {
                 support: ModelSupport::Unsupported,
                 reason: "architecture has no registered execution capability",
@@ -181,8 +212,23 @@ impl Config {
         }
     }
 
+    /// Recurrent state floats one SSM layer keeps across tokens: `dt_rank`
+    /// square `d_state` matrices for a gated delta net, one `d_state` vector
+    /// per inner channel for Mamba2.
+    pub fn ssm_state_elems(&self) -> usize {
+        let Some(s) = &self.ssm else { return 0 };
+        if self.architecture.single_op_blocks() {
+            (s.d_inner * s.d_state) as usize
+        } else {
+            (s.dt_rank * s.d_state * s.d_state) as usize
+        }
+    }
+
     pub fn from_gguf(f: &GgufFile) -> Result<Self> {
         let arch = f.architecture().to_string();
+        if Architecture::parse(&arch).single_op_blocks() {
+            return Self::nemotron_h_from_gguf(f);
+        }
         let key = |suffix: &str| format!("{arch}.{suffix}");
         let need = |suffix: &str| -> Result<u32> {
             f.meta_u32(&key(suffix))
@@ -330,6 +376,149 @@ impl Config {
         })
     }
 
+    /// Nemotron-H: every block is one operator (a Mamba2 mixer, attention
+    /// or an FFN) behind one norm, so what a transformer states once arrives
+    /// per block, with zeros on the blocks that lack the operator. There is
+    /// no positional encoding at all: the recurrent blocks carry the order.
+    fn nemotron_h_from_gguf(f: &GgufFile) -> Result<Self> {
+        let arch = f.architecture().to_string();
+        let key = |suffix: &str| format!("{arch}.{suffix}");
+        let need = |suffix: &str| -> Result<u32> {
+            f.meta_u32(&key(suffix))
+                .with_context(|| format!("GGUF has no {}", key(suffix)))
+        };
+
+        let hidden = need("embedding_length")?;
+        let embd = f
+            .tensor("token_embd.weight")
+            .context("GGUF has no token_embd.weight tensor")?;
+        if embd.dims.len() != 2 || embd.dims[0] != hidden as u64 {
+            bail!(
+                "token_embd.weight has shape {:?}, expected [{hidden}, vocab]",
+                embd.dims
+            );
+        }
+
+        // An MTP draft block, when the file carries one, is appended and
+        // counted in block_count; the trunk stops before it.
+        let blocks = need("block_count")?;
+        let nextn = f
+            .meta_u32(&key("nextn_predict_layers"))
+            .unwrap_or(0)
+            .min(blocks);
+        let n_layers = blocks - nextn;
+        if n_layers == 0 {
+            bail!("{arch}: no trunk blocks");
+        }
+        // The widest value of a per-block hyperparameter over the trunk.
+        let widest = |suffix: &str| -> u32 {
+            (0..n_layers as usize)
+                .filter_map(|i| meta_u32_at(f, &key(suffix), i))
+                .max()
+                .unwrap_or(0)
+        };
+
+        let n_heads = widest("attention.head_count");
+        let n_kv_heads = widest("attention.head_count_kv");
+        let head_dim = need("attention.key_length")?;
+        if n_heads == 0 || n_kv_heads == 0 || head_dim == 0 || n_heads % n_kv_heads != 0 {
+            bail!(
+                "{arch}: attention geometry {n_heads} heads / {n_kv_heads} kv heads \
+                 of {head_dim} makes no sense"
+            );
+        }
+        if f.meta_u32(&key("attention.value_length"))
+            .is_some_and(|v| v != head_dim)
+        {
+            bail!("{arch}: key and value head widths differ");
+        }
+
+        let ssm = SsmConfig {
+            d_inner: need("ssm.inner_size")?,
+            d_state: need("ssm.state_size")?,
+            dt_rank: need("ssm.time_step_rank")?,
+            n_group: need("ssm.group_count")?,
+            d_conv: need("ssm.conv_kernel")?,
+        };
+        if ssm.dt_rank == 0
+            || ssm.n_group == 0
+            || ssm.d_state == 0
+            || ssm.d_conv < 2
+            || ssm.d_inner % ssm.dt_rank != 0
+            || ssm.d_inner % ssm.n_group != 0
+            || ssm.dt_rank % ssm.n_group != 0
+        {
+            bail!("{arch}: Mamba2 geometry {ssm:?} makes no sense");
+        }
+
+        let n_expert = f.meta_u32(&key("expert_count")).unwrap_or(0);
+        let moe = if n_expert > 0 {
+            if f.meta_u32(&key("expert_group_count")).unwrap_or(1) > 1 {
+                bail!("{arch}: grouped expert selection is not implemented");
+            }
+            // Per block on Puzzle models; the widest block stands for the
+            // model here and the loader reads each block's own values.
+            let n_used = widest("expert_used_count");
+            if n_used == 0 || n_used > n_expert {
+                bail!("{arch} uses {n_used} of {n_expert} experts, which makes no sense");
+            }
+            let expert_ffn = match widest("expert_feed_forward_length") {
+                0 => widest("feed_forward_length") / n_used,
+                n => n,
+            };
+            Some(MoeConfig {
+                n_expert,
+                n_used,
+                expert_ffn,
+                leading_dense: 0,
+                n_shared: f.meta_u32(&key("expert_shared_count")).unwrap_or(1),
+                // Fixed by the graph, not read from the file.
+                gating: Gating::Sigmoid,
+                // llama.cpp's defaults for this family: the winners' weights
+                // are used as they are, and a scale of 0 means "no scale".
+                weights_norm: f.meta_bool(&key("expert_weights_norm")).unwrap_or(false),
+                weights_scale: match f.meta_f32(&key("expert_weights_scale")) {
+                    Some(scale) if scale != 0.0 => scale,
+                    _ => 1.0,
+                },
+            })
+        } else {
+            None
+        };
+
+        let any_tensor = |part: &str| {
+            (0..n_layers as usize).any(|i| f.tensor(&format!("blk.{i}.{part}")).is_some())
+        };
+        Ok(Config {
+            n_layers,
+            // The draft head is not run; a file that has one decodes without.
+            nextn: false,
+            hidden,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            ffn_hidden: widest("feed_forward_length"),
+            vocab: embd.dims[1] as u32,
+            rms_eps: f
+                .meta_f32(&key("attention.layer_norm_rms_epsilon"))
+                .unwrap_or(1e-5),
+            rope_freq_base: 10000.0,
+            rope_style: RopeStyle::Neox,
+            rope_sections: [0; 4],
+            full_attention_interval: 0,
+            ssm: Some(ssm),
+            has_qk_norm: false,
+            has_attn_bias: any_tensor("attn_q.bias")
+                || any_tensor("attn_k.bias")
+                || any_tensor("attn_v.bias"),
+            // No rotary embedding: nothing rotates, and no table is kept.
+            rope_dim: 0,
+            moe,
+            gemma: None,
+            architecture: Architecture::parse(&arch),
+        })
+    }
+
     pub fn q_dim(&self) -> usize {
         (self.n_heads * self.head_dim) as usize
     }
@@ -393,7 +582,14 @@ mod capability_tests {
             config("glm4moe").capability().support,
             ModelSupport::Experimental
         );
-        for arch in ["deepseek2", "deepseek3", "gemma4", "phi3"] {
+        for arch in ["nemotron_h", "nemotron_h_moe"] {
+            assert_eq!(
+                config(arch).capability().support,
+                ModelSupport::Experimental,
+                "{arch}"
+            );
+        }
+        for arch in ["deepseek2", "deepseek3", "gemma4", "nemotron", "phi3"] {
             assert_eq!(
                 config(arch).capability().support,
                 ModelSupport::Unsupported,
@@ -401,9 +597,18 @@ mod capability_tests {
             );
         }
         // Families the engine runs are exactly the ones with requirements.
-        for arch in ["qwen3", "qwen35moe", "llama", "glm4moe", "deepseek3"] {
+        for arch in [
+            "qwen3",
+            "qwen35moe",
+            "llama",
+            "glm4moe",
+            "deepseek3",
+            "nemotron_h",
+            "nemotron_h_moe",
+        ] {
             assert!(crate::requirements::ModelRequirements::for_architecture(arch).is_some());
         }
+        assert!(crate::requirements::ModelRequirements::for_architecture("nemotron").is_none());
         assert!(crate::requirements::ModelRequirements::for_architecture("phi3").is_none());
     }
 

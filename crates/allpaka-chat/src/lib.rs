@@ -486,7 +486,7 @@ fn run_service(opts: StudioOptions, desktop: Option<DesktopWindow>) -> Result<()
             }
             let plugin_registry = plugins::Registry::default();
             for config in &plugin_configs {
-                plugin_registry.write().unwrap().insert(
+                plugin_registry.write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(
                     config.id.clone(),
                     plugins::PluginState {
                         config: config.clone(),
@@ -544,8 +544,7 @@ fn run_service(opts: StudioOptions, desktop: Option<DesktopWindow>) -> Result<()
                 let projects_snap = app.projects.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
                 let providers_snap: Vec<Value> = app
                     .providers
-                    .lock()
-                    .unwrap()
+                    .lock().unwrap_or_else(std::sync::PoisonError::into_inner)
                     .iter()
                     .map(|p| json!({ "id": p.id, "name": p.name, "configured": !p.key.is_empty() }))
                     .collect();

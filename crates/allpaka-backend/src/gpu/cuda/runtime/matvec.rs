@@ -127,6 +127,7 @@ pub(super) fn launch_qk_q8_matvec_on(
             shared_mem_bytes: 0,
         };
         let wb = &gpu.chunks[chunk].buf;
+        // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
         unsafe {
             stream
                 .launch_builder_pdl(&f)
@@ -157,6 +158,7 @@ pub(super) fn launch_qk_q8_matvec_on(
             shared_mem_bytes: 0,
         };
         let wb = &gpu.chunks[chunk].buf;
+        // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
         unsafe {
             stream
                 .launch_builder_pdl(&f)
@@ -220,6 +222,7 @@ pub(super) fn launch_qk_q8_matvec_on(
         let f = gpu.func_owned("quantize_q8_1")?;
         let cfg = quantize_q8_cfg(n_u, rows_u);
         let mut q = gpu.q8_q.slice_mut(0..q_elems);
+        // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
         unsafe {
             stream
                 .launch_builder_pdl(&f)
@@ -248,6 +251,7 @@ pub(super) fn launch_qk_q8_matvec_on(
     let wb = &gpu.chunks[chunk].buf;
     let q_off = gpu.q8_off;
     let q = gpu.q8_q.slice(q_off..q_off + q_elems);
+    // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
     unsafe {
         stream
             .launch_builder_pdl(&f)
@@ -333,6 +337,7 @@ pub fn run_matvec(
         let xv = gpu.x_arena.slice(0..m * n_in);
         let mut yv = gpu.y_arena.slice_mut(0..m * n_out);
         let add_k = matches!(ty, GgmlType::Q4K | GgmlType::Q6K);
+        // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
         unsafe {
             if add_k {
                 gpu.stream
@@ -425,6 +430,7 @@ pub fn launch_matvec_y_ptr_on(
                     let f = gpu.func_owned("residual_add")?;
                     let n_u = n_out as u32;
                     let cfg = CudaGpu::cfg_1d(n_u, 256);
+                    // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
                     unsafe {
                         stream
                             .launch_builder_pdl(&f)
@@ -465,6 +471,7 @@ pub fn launch_matvec_y_ptr_on(
     let cfg = matvec_launch_cfg(ty, n_out_u, m_u);
     let wb = &gpu.chunks[chunk].buf;
     let add_k = matches!(ty, GgmlType::Q4K | GgmlType::Q6K);
+    // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
     unsafe {
         if add_k {
             stream
@@ -529,6 +536,7 @@ pub fn launch_matvec_q4k_2(gpu: &mut CudaGpu, req: &GateUpReq) -> Option<()> {
             let f = gpu.func_owned("quantize_q8_1")?;
             let cfg = quantize_q8_cfg(n_u, rows_u);
             let mut q = gpu.q8_q.slice_mut(0..q8_packed_elems(n_in, m));
+            // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
             unsafe {
                 gpu.stream
                     .launch_builder_pdl(&f)
@@ -558,6 +566,7 @@ pub fn launch_matvec_q4k_2(gpu: &mut CudaGpu, req: &GateUpReq) -> Option<()> {
                 let f = gpu.func_owned("quantize_q8_1")?;
                 let cfg = quantize_q8_cfg(n_u, rows_u);
                 let mut q = gpu.q8_q.slice_mut(0..pack_in);
+                // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
                 unsafe {
                     gpu.stream
                         .launch_builder_pdl(&f)
@@ -586,6 +595,7 @@ pub fn launch_matvec_q4k_2(gpu: &mut CudaGpu, req: &GateUpReq) -> Option<()> {
             let (q8_base, _) = DevicePtr::device_ptr(&gpu.q8_q, &gpu.stream);
             let q_ptr = q8_base;
             let yq_ptr = q8_base + pack_in as u64;
+            // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
             unsafe {
                 gpu.stream
                     .launch_builder_pdl(&f)
@@ -650,6 +660,7 @@ pub fn launch_matvec_q4k_2(gpu: &mut CudaGpu, req: &GateUpReq) -> Option<()> {
         let q = gpu.q8_q.slice(0..q8_packed_elems(n_in, m));
         let y0 = y_base + (y0_off * 4) as u64;
         let y1 = y_base + (y1_off * 4) as u64;
+        // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
         unsafe {
             gpu.stream
                 .launch_builder_pdl(&f)
@@ -681,6 +692,7 @@ pub fn launch_matvec_q4k_2(gpu: &mut CudaGpu, req: &GateUpReq) -> Option<()> {
     let xv = y_base + (x_off * 4) as u64;
     let y0 = y_base + (y0_off * 4) as u64;
     let y1 = y_base + (y1_off * 4) as u64;
+    // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
     unsafe {
         gpu.stream
             .launch_builder_pdl(&f)
@@ -758,6 +770,7 @@ pub fn launch_matvec_q4k_qkv(gpu: &mut CudaGpu, req: &QkvReq<'_>) -> Option<()> 
         let rows_u = m as u32;
         let cfg = quantize_q8_cfg(n_in_u, rows_u);
         let mut qq = gpu.q8_q.slice_mut(0..q8_packed_elems(n_in, m));
+        // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
         unsafe {
             gpu.stream
                 .launch_builder_pdl(&f)
@@ -793,6 +806,7 @@ pub fn launch_matvec_q4k_qkv(gpu: &mut CudaGpu, req: &QkvReq<'_>) -> Option<()> 
     let null_u64 = 0u64;
     let kv_dim_u = v_cache.map(|c| c.kv_dim).unwrap_or(0);
     let v_cache_off = v_cache.map(|c| c.off).unwrap_or(0);
+    // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
     unsafe {
         match v_cache {
             Some(VCacheDst { buf: cache_buf, .. }) => gpu

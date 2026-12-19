@@ -218,7 +218,7 @@ async fn run_stage_turn(
     outcome?;
     let answer = shared
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .messages
         .iter()
         .rev()

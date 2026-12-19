@@ -104,17 +104,25 @@ mod tests {
     struct FakeVault(Mutex<HashMap<(String, String), String>>);
     impl Vault for FakeVault {
         fn get(&self, s: &str, a: &str) -> Result<Option<String>> {
-            Ok(self.0.lock().unwrap().get(&(s.into(), a.into())).cloned())
+            Ok(self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&(s.into(), a.into()))
+                .cloned())
         }
         fn set(&self, s: &str, a: &str, k: &str) -> Result<()> {
             self.0
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert((s.into(), a.into()), k.into());
             Ok(())
         }
         fn delete(&self, s: &str, a: &str) -> Result<()> {
-            self.0.lock().unwrap().remove(&(s.into(), a.into()));
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&(s.into(), a.into()));
             Ok(())
         }
     }
@@ -157,7 +165,11 @@ mod tests {
         );
         store.update(&vault, "test", "memory-only", false).unwrap();
         assert!(store.load(&vault, "test").unwrap().is_none());
-        assert!(vault.0.lock().unwrap().is_empty());
+        assert!(vault
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty());
         store.update(&vault, "test", "", false).unwrap();
         std::fs::remove_dir_all(path).unwrap();
     }

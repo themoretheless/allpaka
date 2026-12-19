@@ -105,7 +105,8 @@ fn batch_matches_each_decode_state_and_rollback_slot() {
     assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
 
     fn read(b: &BufferRef) -> &[f32] {
-        // All commands writing this buffer have completed at each read.
+        // SAFETY: all commands writing this buffer have completed at each
+        // read, and its shared allocation holds `length / 4` f32 values.
         unsafe { std::slice::from_raw_parts(b.contents().cast(), b.length() as usize / 4) }
     }
     // The standalone shader and the loop can contract different FP32

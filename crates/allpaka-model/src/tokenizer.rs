@@ -46,6 +46,10 @@ pub struct Tokenizer {
     byte_vocab_id: [u32; 256],
     pub eos: Option<u32>,
     pub bos: Option<u32>,
+    /// The file's `add_bos_token`: every prompt opens with [`Self::bos`]. A
+    /// template that names its own opening marker ignores this; ChatML,
+    /// which names none, goes by it.
+    pub add_bos: bool,
 }
 
 /// Token ids bucketed by the first raw byte of their piece, so a constrained
@@ -120,6 +124,11 @@ impl Tokenizer {
         tokenizer.chat_template = f.meta_str("tokenizer.chat_template").map(Into::into);
         tokenizer.eos = f.meta_u32("tokenizer.ggml.eos_token_id");
         tokenizer.bos = f.meta_u32("tokenizer.ggml.bos_token_id");
+        // llama.cpp's defaults when the key is absent: a scored vocabulary
+        // opens with BOS, a byte-level one does not.
+        tokenizer.add_bos = f
+            .meta_bool("tokenizer.ggml.add_bos_token")
+            .unwrap_or(tokenizer.sentencepiece.is_some());
         Ok(tokenizer)
     }
 
@@ -129,6 +138,15 @@ impl Tokenizer {
     /// them would be the slower way to say the same thing.
     pub fn for_testing(pieces: &[String], merge_rules: &[String]) -> Result<Self> {
         Self::assemble(pieces.to_vec(), merge_rules.to_vec())
+    }
+
+    /// The chat template text a GGUF would have carried, for a tokenizer
+    /// built by [`Self::for_testing`]: some conventions are told apart by
+    /// that text alone.
+    #[must_use]
+    pub fn with_chat_template(mut self, source: &str) -> Self {
+        self.chat_template = Some(source.into());
+        self
     }
 
     /// The construction behind both entry points: reverse index, symbol numbering,
@@ -212,6 +230,7 @@ impl Tokenizer {
             chat_template: None,
             eos: None,
             bos: None,
+            add_bos: false,
             pieces,
             piece_bytes,
             first_bytes,

@@ -308,7 +308,7 @@ pub(crate) async fn ingest(
         if !app
             .projects
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .any(|project| project.id == request.project_id)
         {

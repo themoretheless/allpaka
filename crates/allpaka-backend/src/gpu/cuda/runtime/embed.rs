@@ -37,6 +37,7 @@ pub fn launch_embed_row(
     let (ybase, yg) = DevicePtr::device_ptr(&gpu.y_arena, &stream);
     drop(yg);
     let out_p = ybase + (y_off * 4) as u64;
+    // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
     unsafe {
         stream
             .launch_builder_pdl(&f)

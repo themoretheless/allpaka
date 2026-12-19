@@ -45,6 +45,8 @@ pub(super) fn gpu_counters() -> bool {
 /// (MTLCounterSamplingPoint::atDispatchBoundary == 2).
 pub(super) fn gpu_counters_supported(device: &metal::DeviceRef) -> bool {
     use objc::{msg_send, sel, sel_impl};
+    // SAFETY: `device` is a live Metal device reference and the selector
+    // returns a BOOL, which maps to `bool`.
     unsafe { msg_send![device, supportsCounterSampling: 2u64] }
 }
 

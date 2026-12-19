@@ -342,7 +342,10 @@ pub(crate) async fn execute_on_demand_tool(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_lowercase);
-            let reg = app.plugins.read().unwrap();
+            let reg = app
+                .plugins
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut tools = Vec::new();
             for (pid, state) in reg.iter() {
                 if let Some(filter) = plugin_filter {
@@ -398,7 +401,10 @@ pub(crate) async fn execute_on_demand_tool(
                 .filter(|s| !s.is_empty())
                 .context("Missing `tool`")?;
             let client = {
-                let reg = app.plugins.read().unwrap();
+                let reg = app
+                    .plugins
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let state = reg
                     .get(plugin_id)
                     .with_context(|| format!("Unknown MCP plugin `{plugin_id}`"))?;
@@ -484,7 +490,10 @@ pub(crate) async fn execute_resource_tool(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let clients: Vec<(String, Arc<Client>)> = {
-        let reg = app.plugins.read().unwrap();
+        let reg = app
+            .plugins
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         reg.iter()
             .filter_map(|(id, state)| {
                 if let Some(filter) = plugin_filter {
@@ -801,25 +810,28 @@ for line in sys.stdin:
             .await
             .unwrap(),
         );
-        app.plugins.write().unwrap().insert(
-            "docs".into(),
-            crate::plugins::PluginState {
-                config: crate::plugins::PluginConfig {
-                    id: "docs".into(),
-                    name: "Docs".into(),
-                    kind: crate::plugins::PluginKind::McpStdio,
-                    url: String::new(),
-                    command: Some("python3".into()),
-                    args: vec![],
-                    env: BTreeMap::new(),
-                    enabled: true,
-                    instructions: None,
-                    unlocks_tool: None,
+        app.plugins
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                "docs".into(),
+                crate::plugins::PluginState {
+                    config: crate::plugins::PluginConfig {
+                        id: "docs".into(),
+                        name: "Docs".into(),
+                        kind: crate::plugins::PluginKind::McpStdio,
+                        url: String::new(),
+                        command: Some("python3".into()),
+                        args: vec![],
+                        env: BTreeMap::new(),
+                        enabled: true,
+                        instructions: None,
+                        unlocks_tool: None,
+                    },
+                    client: Some(client),
+                    error: None,
                 },
-                client: Some(client),
-                error: None,
-            },
-        );
+            );
         let ro_list = execute_on_demand_tool(&app, true, "list_mcp_tools", &json!({}))
             .await
             .unwrap();

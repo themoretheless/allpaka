@@ -84,7 +84,7 @@ impl Broker {
     pub(crate) fn is_session_approved(&self, session_id: &str, tool: &str) -> bool {
         self.session_allowlist
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(session_id)
             .is_some_and(|set| set.contains(tool))
     }
@@ -92,7 +92,7 @@ impl Broker {
     pub(crate) fn allow_for_session(&self, session_id: &str, tool: &str) {
         self.session_allowlist
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entry(session_id.to_owned())
             .or_default()
             .insert(tool.to_owned());
@@ -117,7 +117,7 @@ impl Broker {
     pub(crate) fn remove(&self, session_id: &str, request_id: &str) {
         self.waiters
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&waiter_key(session_id, request_id));
     }
 
@@ -158,7 +158,7 @@ impl Broker {
         let (_, tx) = self
             .waiters
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&key)
             .context("No pending interaction matching request_id")?;
         if let InteractionReply::ApproveSession = &reply {

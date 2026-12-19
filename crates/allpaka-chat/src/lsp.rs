@@ -155,7 +155,7 @@ impl LspClient {
                             reader_client
                                 .diagnostics
                                 .lock()
-                                .unwrap()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .insert(uri.to_owned(), diags.clone());
                         }
                     }
@@ -165,7 +165,7 @@ impl LspClient {
             let drained: Vec<_> = reader_client
                 .pending
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .drain()
                 .map(|(_, tx)| tx)
                 .collect();
@@ -483,7 +483,7 @@ impl LspManager {
                 let diags = client
                     .diagnostics
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .get(&uri)
                     .cloned()
                     .unwrap_or_default();

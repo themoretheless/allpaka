@@ -251,7 +251,7 @@ async fn inventory(app: &App, provider_id: &str) -> Inventory {
     let projects = app
         .projects
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .map(|p| p.id.clone())
         .take(128)
@@ -345,13 +345,13 @@ async fn run(
         && !app
             .projects
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .any(|p| p.id == task.project))
         || !app
             .providers
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .any(|p| p.id == task.settings.provider)
     {
@@ -390,7 +390,7 @@ async fn execute(app: &App, task: Task, dialogue: bool) -> Result<Report> {
         Some(
             app.projects
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
                 .find(|p| p.id == task.project)
                 .cloned()
@@ -400,7 +400,7 @@ async fn execute(app: &App, task: Task, dialogue: bool) -> Result<Report> {
     let provider = app
         .providers
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .find(|p| p.id == task.settings.provider)
         .cloned()
@@ -583,7 +583,11 @@ mod tests {
         })).unwrap();
         crate::validate_settings(&remote_settings, &app).unwrap();
         let mut coordinator = app.clone();
-        let mut synth = coordinator.providers.lock().unwrap()[0].clone();
+        let mut synth = coordinator
+            .providers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)[0]
+            .clone();
         synth.id = "synth-only-on-coordinator".into();
         coordinator.providers = Arc::new(Mutex::new(vec![synth]));
         let worker = tokio::spawn(async move {
@@ -646,10 +650,14 @@ mod tests {
         )));
         shared
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .messages
             .push(Message::text("user", "inspect remote evidence"));
-        let project = coordinator.projects.lock().unwrap()[0].clone();
+        let project = coordinator
+            .projects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)[0]
+            .clone();
         let trace = coordinator
             .observability
             .begin("remote-wave", "worker-repo")
@@ -669,7 +677,9 @@ mod tests {
         .await
         .unwrap();
         {
-            let session = shared.lock().unwrap();
+            let session = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let message = session.messages.last().unwrap();
             assert_eq!(message.content, "merged remote evidence");
             assert_eq!(message.swarm.len(), 2);
@@ -696,7 +706,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            shared.lock().unwrap().messages.last().unwrap().content,
+            shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .messages
+                .last()
+                .unwrap()
+                .content,
             "merged remote evidence"
         );
         let mut pending = Vec::new();

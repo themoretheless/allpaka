@@ -784,7 +784,7 @@ where
         if !provider
             .model_limits
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains_key(&settings.model)
         {
             models(client, provider).await?;
@@ -958,7 +958,7 @@ pub(crate) async fn set_key(
         key.key = app
             .providers
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .find(|p| p.id == id)
             .map(|p| p.key.clone())
@@ -1058,7 +1058,7 @@ pub(crate) async fn model_list(State(app): State<App>, Path(id): Path<String>) -
     let p = app
         .providers
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .find(|p| p.id == id)
         .cloned()
@@ -1084,7 +1084,7 @@ pub(crate) async fn doctor(
     let p = app
         .providers
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .find(|p| p.id == id)
         .cloned()
@@ -1783,7 +1783,7 @@ mod tests {
         let router=Router::new().route("/v1/chat/completions",post(move |Json(body):Json<Value>| {
             let log=log.clone();
             async move {
-                log.lock().unwrap().push(body.clone());
+                log.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(body.clone());
                 if body["model"]=="bad" {
                     return (StatusCode::BAD_REQUEST,Json(json!({"error":"sensitive upstream message"}))).into_response();
                 }
@@ -1821,7 +1821,9 @@ mod tests {
         assert_eq!(usage["tools_unavailable"], true);
         assert_eq!(usage["completion_tokens"], 1);
         {
-            let log = calls.lock().unwrap();
+            let log = calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             assert_eq!(log.len(), 2);
             assert!(log[0]["tools"].is_array());
             assert!(log[1].get("tools").is_none());
@@ -1857,7 +1859,13 @@ mod tests {
         assert!(
             error.contains("400") && !error.contains("sensitive") && !error.contains("API key")
         );
-        assert_eq!(calls.lock().unwrap().len(), 4);
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            4
+        );
         task.abort();
     }
     #[test]

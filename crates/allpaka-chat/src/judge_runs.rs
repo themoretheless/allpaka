@@ -213,8 +213,7 @@ pub(crate) async fn start(
         let cancellation = CancelToken::new();
         app.judge_runs
             .active
-            .lock()
-            .unwrap()
+            .lock().unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(prepared.0.clone(), cancellation.clone());
         let response = json!({"id":prepared.0,"status":"running","plan_id":plan["id"]});
         tokio::spawn(async move {

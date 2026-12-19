@@ -46,7 +46,7 @@ impl FileReadTracker {
         let sha = storage::hex_sha256(bytes);
         self.seen
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(Self::key(session_id, path), sha);
     }
 
@@ -83,7 +83,7 @@ impl FileReadTracker {
         }
         self.seen
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|(sid, _), _| sid != session_id);
     }
 }
@@ -147,7 +147,7 @@ pub(crate) fn project_for_session(
     let project = app
         .projects
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .find(|p| p.id == settings.project_id)
         .cloned()
@@ -266,7 +266,7 @@ pub(crate) fn spawn_scheduled_session(
     let tx = app
         .sessions
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&id)
         .map(|(_, tx)| tx.clone())
         .context("Failed to locate attached scheduled session actor")?;
@@ -371,7 +371,7 @@ pub(crate) async fn execute_workspace_session_tool(
             let sessions: Vec<_> = app
                 .sessions
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .values()
                 .map(|(s, _)| s.clone())
                 .collect();
@@ -587,7 +587,7 @@ mod tests {
         assert_eq!(
             b_sess
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .parent
                 .as_ref()
                 .unwrap()

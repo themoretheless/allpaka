@@ -80,6 +80,9 @@ fn attached_region() -> Option<&'static [u8]> {
         .get_or_init(|| {
             let len = 72 << 20;
             let layout = std::alloc::Layout::from_size_align(len, PAGE).unwrap();
+            // SAFETY: the layout has a non-zero size and a power-of-two
+            // alignment; the pointer is checked for null below and kept in the
+            // static region for the rest of the process.
             let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
             assert!(!ptr.is_null());
             // SAFETY: `ptr` is from `alloc_zeroed`, so every byte is initialised. `ptr` is non-null
@@ -841,8 +844,12 @@ fn rope_norm_end_to_end_gpu_paths_match_cpu() {
     let kv_elems = 2 * cap * kv_dim;
     let kv_bytes = (kv_elems * 2 + PAGE - 1) & !(PAGE - 1);
     let kv_layout = std::alloc::Layout::from_size_align(kv_bytes, PAGE).unwrap();
+    // SAFETY: `kv_layout` is non-zero and page-aligned; the pointer is checked
+    // for null below and freed with this layout after `gpu_kv` is dropped.
     let kv_ptr = unsafe { std::alloc::alloc_zeroed(kv_layout) };
     assert!(!kv_ptr.is_null());
+    // SAFETY: `kv_ptr` owns `kv_bytes` zeroed bytes from the allocation above
+    // and lives until `dealloc`; nothing aliases the slice while it is used.
     let kv_slice = unsafe { std::slice::from_raw_parts_mut(kv_ptr, kv_bytes) };
     // SAFETY: `kv_ptr` stays alive until `dealloc` after `drop(gpu_kv)`.
     let gpu_kv = unsafe { gpu::wrap_region(kv_slice) }.expect("page-aligned KV must wrap");
@@ -974,6 +981,8 @@ fn rope_norm_end_to_end_gpu_paths_match_cpu() {
         want_pf[r * hidden..(r + 1) * hidden].copy_from_slice(&out_r_vec);
     }
     // Compare KV cache written by prefill_attn_block first!
+    // SAFETY: `kv_slice` is a live page-aligned allocation holding at least
+    // `kv_elems` u16 values; this read happens after the command completed.
     let gpu_kv_u16 =
         unsafe { std::slice::from_raw_parts(kv_slice.as_ptr().cast::<u16>(), kv_elems) };
     for r in 0..m_pf {
@@ -1018,8 +1027,12 @@ fn rope_norm_end_to_end_gpu_paths_match_cpu() {
     )
     .unwrap();
     let wo_mha_r = deq(&wo_mha_g);
+    // SAFETY: `kv_layout` is non-zero and page-aligned; the pointer is checked
+    // for null below and freed with this layout after `gpu_kv_mha` is dropped.
     let mha_kv_ptr = unsafe { std::alloc::alloc_zeroed(kv_layout) };
     assert!(!mha_kv_ptr.is_null());
+    // SAFETY: `mha_kv_ptr` owns `kv_bytes` zeroed bytes from the allocation
+    // above and lives until `dealloc`; nothing aliases the slice meanwhile.
     let mha_kv_slice = unsafe { std::slice::from_raw_parts_mut(mha_kv_ptr, kv_bytes) };
     // SAFETY: `mha_kv_ptr` stays alive until `dealloc` after `drop(gpu_kv_mha)`.
     let gpu_kv_mha =
@@ -1114,6 +1127,8 @@ fn rope_norm_end_to_end_gpu_paths_match_cpu() {
         );
     }
     drop(gpu_kv_mha);
+    // SAFETY: `mha_kv_ptr` came from `alloc_zeroed(kv_layout)` and its last
+    // user, `gpu_kv_mha`, was just dropped.
     unsafe { std::alloc::dealloc(mha_kv_ptr, kv_layout) };
 
     // 2. Single-token `QuantMat::attn_block` (`pos = m_pf`, `rope_norm = true`).
@@ -1468,6 +1483,8 @@ fn rope_norm_end_to_end_gpu_paths_match_cpu() {
     }
 
     drop(gpu_kv);
+    // SAFETY: `kv_ptr` came from `alloc_zeroed(kv_layout)` and its last user,
+    // `gpu_kv`, was just dropped.
     unsafe { std::alloc::dealloc(kv_ptr, kv_layout) };
 }
 
@@ -1599,8 +1616,12 @@ fn verify_debug_dense_small_hidden_is_sound() {
     let cap = 16usize;
     let kv_bytes = (2 * cap * kv_dim * 2 + PAGE - 1) & !(PAGE - 1);
     let kv_layout = std::alloc::Layout::from_size_align(kv_bytes, PAGE).unwrap();
+    // SAFETY: `kv_layout` is non-zero and page-aligned; the pointer is checked
+    // for null below and freed with this layout after `gpu_kv` is dropped.
     let kv_ptr = unsafe { std::alloc::alloc_zeroed(kv_layout) };
     assert!(!kv_ptr.is_null());
+    // SAFETY: `kv_ptr` owns `kv_bytes` zeroed bytes from the allocation above
+    // and lives until `dealloc`; nothing aliases the slice while it is used.
     let kv_slice = unsafe { std::slice::from_raw_parts_mut(kv_ptr, kv_bytes) };
     // SAFETY: `kv_ptr` stays alive until `dealloc` after `drop(gpu_kv)`.
     let gpu_kv = unsafe { gpu::wrap_region(kv_slice) }.expect("page-aligned KV must wrap");
@@ -1662,6 +1683,8 @@ fn verify_debug_dense_small_hidden_is_sound() {
     .expect("2-layer dense verify with ALLPAKA_VERIFY_DEBUG=1 must succeed");
     assert!(matches!(out, gpu::TokenOut::Rows { .. }));
     drop(gpu_kv);
+    // SAFETY: `kv_ptr` came from `alloc_zeroed(kv_layout)` and its last user,
+    // `gpu_kv`, was just dropped.
     unsafe { std::alloc::dealloc(kv_ptr, kv_layout) };
 }
 

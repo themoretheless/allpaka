@@ -915,6 +915,9 @@ pub(super) fn matvec_batch_inner(
     }
 
     // Stage the activations into the shared arena: the only per-call copy.
+    // SAFETY: the bump plan above called `ensure_arenas(x_need, y_need)`, so
+    // every slot's `x_off + rows * n_in` bytes fit in the shared arena, which
+    // is not reallocated while these copies run under the GPU lock.
     unsafe {
         let xp = gpu.x_arena.contents() as *mut u8;
         for s in &slots {
@@ -988,6 +991,9 @@ pub(super) fn matvec_batch_inner(
             let n = s.rows * reqs[s.ri].n_out;
             let at = out[s.ri].len();
             out[s.ri].resize(at + n, 0.0);
+            // SAFETY: the command writing these slots completed and the arena
+            // is still locked; `out[s.ri]` was just resized for exactly `n`
+            // f32 values and does not overlap the arena allocation.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     yp.add(s.y_off),

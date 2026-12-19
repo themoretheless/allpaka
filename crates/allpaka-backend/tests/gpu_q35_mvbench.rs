@@ -53,6 +53,9 @@ fn bench_shape(region: &[u8], ty: GgmlType, n_out: usize, n_in: usize, label: &s
 fn q35_decode_matvecs_report_effective_bandwidth() {
     let len: usize = 2 << 30;
     let layout = std::alloc::Layout::from_size_align(len, PAGE).unwrap();
+    // SAFETY: the layout has a non-zero size and a power-of-two alignment; the
+    // pointer is checked for null below and only used to build slices/regions
+    // that do not outlive the allocation.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
     assert!(!ptr.is_null());
     // SAFETY: `ptr` is from `alloc_zeroed`, so every byte is initialised. `ptr` is non-null

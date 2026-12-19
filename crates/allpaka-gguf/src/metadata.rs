@@ -22,6 +22,10 @@ pub struct GgufInfo {
     /// query attention, in which case it is smaller and the KV cache shrinks
     /// proportionally.
     pub head_count_kv: u32,
+    /// Key/value heads summed over every block. `head_count_kv * block_count`
+    /// for an ordinary transformer; smaller for a hybrid that writes the
+    /// count per block with zeros on its non-attention blocks (Nemotron-H).
+    pub head_count_kv_total: u64,
     pub key_length: u32,
     pub value_length: u32,
     /// Size of the file on disk, which is the real weight footprint at this
@@ -66,7 +70,12 @@ impl GgufInfo {
     /// in bytes (2 for f16, 1 for q8_0).
     pub fn kv_bytes_per_token_per_layer(&self, cache_dtype_bytes: u64) -> u64 {
         let per_head = self.key_length as u64 + self.value_length as u64;
-        per_head * self.head_count_kv as u64 * cache_dtype_bytes
+        // Averaged over the blocks, so that multiplying by `block_count`
+        // gives the cache of a hybrid whose attention blocks are a minority.
+        let heads = self
+            .head_count_kv_total
+            .div_ceil(u64::from(self.block_count).max(1));
+        per_head * heads * cache_dtype_bytes
     }
 }
 
@@ -150,6 +159,22 @@ impl Header {
     fn get_u32(&self, suffix: &str) -> Option<u32> {
         let full = format!("{}.{suffix}", self.architecture);
         self.field_u32(&full)
+    }
+
+    /// A hyperparameter that hybrid converters write once per block, with
+    /// zeros on the blocks that lack the operator: its largest value and its
+    /// sum over `blocks`. A scalar counts for every block.
+    fn get_u32_blocks(&self, suffix: &str, blocks: u32) -> Option<(u32, u64)> {
+        let full = format!("{}.{suffix}", self.architecture);
+        match self.field(&full)? {
+            Value::U32Array(values) => Some((
+                values.iter().copied().max().unwrap_or(0),
+                values.iter().map(|&v| u64::from(v)).sum(),
+            )),
+            other => other
+                .as_u32()
+                .map(|v| (v, u64::from(v) * u64::from(blocks))),
+        }
     }
 
     /// Look up a field by its full key in O(1), e.g. `qwen3.rope.freq_base`.
@@ -342,10 +367,13 @@ pub fn read(path: &Path) -> Result<GgufInfo> {
     let embedding_length = header.get_u32("embedding_length").ok_or_else(|| {
         GgufError::MissingField(format!("{}.embedding_length", header.architecture))
     })?;
-    let head_count = header.get_u32("attention.head_count").unwrap_or(0);
-    let head_count_kv = header
-        .get_u32("attention.head_count_kv")
-        .unwrap_or(head_count);
+    let heads = header
+        .get_u32_blocks("attention.head_count", block_count)
+        .unwrap_or((0, 0));
+    let head_count = heads.0;
+    let (head_count_kv, head_count_kv_total) = header
+        .get_u32_blocks("attention.head_count_kv", block_count)
+        .unwrap_or(heads);
 
     // Most models omit key_length/value_length and imply embedding / heads.
     let implied = embedding_length.checked_div(head_count).unwrap_or(0);
@@ -353,7 +381,11 @@ pub fn read(path: &Path) -> Result<GgufInfo> {
     let value_length = header.get_u32("attention.value_length").unwrap_or(implied);
 
     let expert_count = header.get_u32("expert_count").unwrap_or(0);
-    let expert_used_count = header.get_u32("expert_used_count").unwrap_or(0);
+    // Per block on models with a different top-k per layer; the widest
+    // routing is the one that bounds the weights a token reads.
+    let expert_used_count = header
+        .get_u32_blocks("expert_used_count", block_count)
+        .map_or(0, |v| v.0);
 
     // Parameters and the expert share both come from the tensor shapes.
     // llama.cpp names the fused expert weights `..._exps.weight`; the router
@@ -378,6 +410,7 @@ pub fn read(path: &Path) -> Result<GgufInfo> {
         block_count,
         embedding_length,
         head_count_kv,
+        head_count_kv_total,
         key_length,
         value_length,
         file_bytes,
@@ -442,6 +475,24 @@ fn read_value(r: &mut (impl Read + Seek), key: &str) -> Result<Value> {
                     items.push(read_u32(r)?);
                 }
                 return Ok(Value::U32Array(items));
+            }
+            // gguf-py writes a list of Python ints as INT32, which is how the
+            // per-block hyperparameters of hybrid models arrive (Nemotron-H's
+            // head counts and FFN widths). A negative entry is not one of
+            // those, so such an array stays unread.
+            if elem_type == 5 && len <= 1024 {
+                let mut items = Vec::with_capacity(len as usize);
+                let mut unsigned = true;
+                for _ in 0..len {
+                    let v = i32::from_le_bytes(read_exact_n::<4>(r)?);
+                    unsigned &= v >= 0;
+                    items.push(v as u32);
+                }
+                return Ok(if unsigned {
+                    Value::U32Array(items)
+                } else {
+                    Value::Skipped
+                });
             }
             skip_array_body(r, elem_type, len, 0)?;
             Value::Skipped
@@ -615,6 +666,20 @@ mod tests {
             self
         }
 
+        /// A list of ints as gguf-py writes it: element type INT32.
+        fn i32_array(mut self, k: &str, items: &[i32]) -> Self {
+            self.key(k);
+            self.kvs.extend_from_slice(&9u32.to_le_bytes());
+            self.kvs.extend_from_slice(&5u32.to_le_bytes());
+            self.kvs
+                .extend_from_slice(&(items.len() as u64).to_le_bytes());
+            for v in items {
+                self.kvs.extend_from_slice(&v.to_le_bytes());
+            }
+            self.count += 1;
+            self
+        }
+
         fn finish(self) -> Vec<u8> {
             self.finish_with_tensors(&[])
         }
@@ -686,6 +751,45 @@ mod tests {
         assert_eq!(info.key_length, 256);
         assert_eq!(info.value_length, 128); // still implied
         std::fs::remove_file(path).ok();
+    }
+
+    /// A hybrid writes its head counts per block, zero where the block has
+    /// no attention: the planner sees the real head count and a cache sized
+    /// by the attention blocks alone.
+    #[test]
+    fn per_block_head_counts_size_the_cache_by_the_attention_blocks() {
+        let bytes = Builder::new()
+            .string("general.architecture", "nemotron_h")
+            .u32("nemotron_h.block_count", 8)
+            .u32("nemotron_h.embedding_length", 4096)
+            .i32_array(
+                "nemotron_h.attention.head_count",
+                &[0, 0, 32, 0, 0, 0, 32, 0],
+            )
+            .i32_array(
+                "nemotron_h.attention.head_count_kv",
+                &[0, 0, 8, 0, 0, 0, 8, 0],
+            )
+            .u32("nemotron_h.attention.key_length", 128)
+            .u32("nemotron_h.attention.value_length", 128)
+            .i32_array("nemotron_h.expert_used_count", &[0, 6, 0, 4, 0, 6, 0, 2])
+            .i32_array("nemotron_h.some.signed", &[1, -2])
+            .finish();
+        let path = write_temp("per-block", &bytes);
+        let info = read(&path).unwrap();
+        assert_eq!(info.head_count_kv, 8);
+        assert_eq!(info.head_count_kv_total, 16);
+        assert_eq!(info.expert_used_count, 6);
+        // 16 kv heads over 8 blocks: 2 per block on average.
+        assert_eq!(info.kv_bytes_per_token_per_layer(2), 2 * 256 * 2);
+        std::fs::remove_file(path).ok();
+
+        let header = parse(&mut std::io::Cursor::new(&bytes)).unwrap();
+        assert_eq!(
+            header.field_u32_arr("nemotron_h.attention.head_count_kv"),
+            Some(&[0, 0, 8, 0, 0, 0, 8, 0][..])
+        );
+        assert!(header.field_u32_arr("nemotron_h.some.signed").is_none());
     }
 
     #[test]

@@ -76,7 +76,7 @@ impl TurnContext {
             None => app
                 .projects
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
                 .find(|p| p.id == settings.project_id)
                 .cloned()
@@ -129,7 +129,10 @@ impl TurnContext {
                 .filter(|t| !(nested && t["function"]["name"] == "delegate")),
         );
         if !restricted {
-            let registry = app.plugins.read().unwrap();
+            let registry = app
+                .plugins
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut mcp_schemas = Vec::new();
             let mut has_connected_mcp = false;
             for (id, state) in registry.iter() {

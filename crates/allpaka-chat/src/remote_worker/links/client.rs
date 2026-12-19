@@ -372,7 +372,7 @@ fn provider_for(app: &App, port: Option<u16>) -> Result<LocalModel> {
     let mut p = app
         .providers
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .find(|p| p.id == "local")
         .cloned()
@@ -503,7 +503,7 @@ fn snapshot(app: &App) -> Json<Value> {
     let port = app
         .providers
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .find(|p| p.id == "local")
         .and_then(|p| reqwest::Url::parse(&p.base).ok())

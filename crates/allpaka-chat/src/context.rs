@@ -82,6 +82,79 @@ pub struct Image {
     pub mime: String,
     pub data: String,
 }
+
+/// One byte per possible value: the base64 alphabet `A-Z a-z 0-9 + / =`.
+/// `=` is allowed anywhere, which is what validation has always accepted.
+const BASE64_BYTE: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        table[byte] = (byte >= b'A' as usize && byte <= b'Z' as usize)
+            || (byte >= b'a' as usize && byte <= b'z' as usize)
+            || (byte >= b'0' as usize && byte <= b'9' as usize)
+            || byte == b'+' as usize
+            || byte == b'/' as usize
+            || byte == b'=' as usize;
+        byte += 1;
+    }
+    table
+};
+
+/// Whether every byte belongs to the base64 alphabet.
+///
+/// This is the byte pass of [`validate_images`], which a step repeats for the
+/// whole history: NEON folds 16 bytes per iteration where the scalar range
+/// checks ran at about 1 GB/s.
+#[inline]
+fn base64_payload(data: &[u8]) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on aarch64, and the helper only reads the
+        // 16-byte blocks that fit inside `data` plus its scalar tail.
+        unsafe { base64_payload_neon(data) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        data.iter().all(|&b| BASE64_BYTE[b as usize])
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn base64_payload_neon(data: &[u8]) -> bool {
+    use std::arch::aarch64::*;
+    let mut seen = vdupq_n_u8(0xFF);
+    let mut offset = 0;
+    while offset + 16 <= data.len() {
+        // SAFETY: `offset + 16 <= data.len()`, so the load stays in bounds.
+        let block = unsafe { vld1q_u8(data.as_ptr().add(offset)) };
+        let upper = vandq_u8(
+            vcgeq_u8(block, vdupq_n_u8(b'A')),
+            vcleq_u8(block, vdupq_n_u8(b'Z')),
+        );
+        let lower = vandq_u8(
+            vcgeq_u8(block, vdupq_n_u8(b'a')),
+            vcleq_u8(block, vdupq_n_u8(b'z')),
+        );
+        let digit = vandq_u8(
+            vcgeq_u8(block, vdupq_n_u8(b'0')),
+            vcleq_u8(block, vdupq_n_u8(b'9')),
+        );
+        let punctuation = vorrq_u8(
+            vorrq_u8(
+                vceqq_u8(block, vdupq_n_u8(b'+')),
+                vceqq_u8(block, vdupq_n_u8(b'/')),
+            ),
+            vceqq_u8(block, vdupq_n_u8(b'=')),
+        );
+        let valid = vorrq_u8(vorrq_u8(upper, lower), vorrq_u8(digit, punctuation));
+        seen = vandq_u8(seen, valid);
+        offset += 16;
+    }
+    // The reduction and the trailing bytes are the cheap part; `seen` already
+    // proves the blocks handled above.
+    vminvq_u8(seen) != 0 && data[offset..].iter().all(|&b| BASE64_BYTE[b as usize])
+}
+
 pub fn validate_images(images: &[Image], provider: &str) -> Result<()> {
     if images.len() > 4 {
         bail!("Up to 4 images per message");
@@ -95,10 +168,7 @@ pub fn validate_images(images: &[Image], provider: &str) -> Result<()> {
             || i.name.len() > 250
             || i.data.is_empty()
             || i.data.len() % 4 != 0
-            || !i
-                .data
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+            || !base64_payload(i.data.as_bytes())
         {
             bail!("Invalid image attachment");
         }
@@ -114,13 +184,14 @@ pub fn validate_images(images: &[Image], provider: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// What image validation costs, and why it is the next card: the step loop
-    /// validates every attachment of the whole history on every step, so the
-    /// price is bytes-per-image x images x steps. Rewriting the byte check moved this
-    /// between 7% and 23% across runs, which is the spread of the machine, so the
-    /// change was reverted: the work is not the problem, repeating it is. Skipping repeats is not safe yet: an
-    /// attachment can be put onto a message that already sits in history
-    /// (`runtime/actor.rs:174`), so any cache of "validated" needs an
+    /// What image validation costs now that the byte pass is NEON: the scalar
+    /// range checks ran at about 1 GB/s (460–480 µs per 480 KB image, 110–116 ms
+    /// for 20 steps of 12 images); `base64_payload` checks 16 bytes per
+    /// iteration and the same set takes about 5.5 ms. What remains is the
+    /// repetition: the step loop validates every attachment of the whole history
+    /// on every step (`runtime/turn.rs:171`). Skipping repeats is not safe yet:
+    /// an attachment can be put onto a message that already sits in history
+    /// (`runtime/actor.rs:179`), so any cache of "validated" needs an
     /// invalidation signal that survives that assignment.
     ///
     /// ```sh
@@ -207,5 +278,36 @@ mod tests {
         };
         assert!(validate_images(std::slice::from_ref(&image), "deepseek").is_err());
         assert!(validate_images(&[image], "anthropic").is_ok());
+    }
+
+    #[test]
+    fn the_base64_byte_pass_matches_the_reference_alphabet() {
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
+        for byte in 0..=255u8 {
+            assert_eq!(
+                base64_payload(&[byte]),
+                alphabet.contains(&byte),
+                "byte {byte}"
+            );
+        }
+        for len in 0..=40 {
+            let data = vec![b'A'; len];
+            assert!(base64_payload(&data), "len {len}");
+            if len > 0 {
+                let mut low = data.clone();
+                low[len - 1] = b'-';
+                assert!(!base64_payload(&low), "invalid low tail, len {len}");
+                let mut high = data.clone();
+                high[len - 1] = 0x80;
+                assert!(!base64_payload(&high), "invalid high tail, len {len}");
+            }
+        }
+        // Every position inside the NEON blocks as well as the scalar tail.
+        let valid = vec![b'Z'; 64];
+        for at in 0..valid.len() {
+            let mut bad = valid.clone();
+            bad[at] = b'-';
+            assert!(!base64_payload(&bad), "invalid byte at {at}");
+        }
     }
 }

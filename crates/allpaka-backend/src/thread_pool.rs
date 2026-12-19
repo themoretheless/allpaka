@@ -105,8 +105,13 @@ impl SharedPool {
             // started by the issuer's store of next. The issuer keeps
             // task alive and immutable until all claims have retired.
             let task = unsafe { *q.task.load(Ordering::Relaxed) };
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-                task.run(i);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: the claim above keeps the issuer's task alive and
+                // immutable until this claim retires, and `i` is one of the
+                // indices the issuer reserved for this batch.
+                unsafe {
+                    task.run(i);
+                }
             }));
             if let Err(payload) = result {
                 // Defer all user drops until no other worker borrows the issuer's stack.

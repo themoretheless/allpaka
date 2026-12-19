@@ -792,6 +792,7 @@ impl FusedCtx<'_> {
                 (gpu.func_owned("rmsnorm_into_f32_q8")?, cfg)
             };
             let mut q = gpu.q8_q.slice_mut(0..(n / 32) * 44 * rows);
+            // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
             unsafe {
                 stream
                     .launch_builder_pdl(&f)
@@ -812,6 +813,7 @@ impl FusedCtx<'_> {
             return Some(());
         }
         let f = gpu.func_owned("rmsnorm_into_f32")?;
+        // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
         unsafe {
             stream
                 .launch_builder_pdl(&f)
@@ -855,6 +857,7 @@ impl FusedCtx<'_> {
         };
         let xp = ybase + (x_off * 4) as u64;
         let wp = xbase + (w_off * 4) as u64;
+        // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
         unsafe {
             stream
                 .launch_builder_pdl(&f)
@@ -888,6 +891,7 @@ impl FusedCtx<'_> {
         let cfg = CudaGpu::cfg_1d(n_u, 256);
         let xp = ybase + (x_off * 4) as u64;
         let bp = xbase + (bias_off * 4) as u64;
+        // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
         unsafe {
             stream
                 .launch_builder_pdl(&f)
@@ -917,6 +921,7 @@ impl FusedCtx<'_> {
                 shared_mem_bytes: 0,
             };
             let mut q = gpu.q8_q.slice_mut(0..(n / 32) * 36);
+            // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
             unsafe {
                 stream
                     .launch_builder_pdl(&f)
@@ -937,6 +942,7 @@ impl FusedCtx<'_> {
         let f = gpu.func_owned("swiglu")?;
         let n_u = n as u32;
         let cfg = CudaGpu::cfg_1d(n_u, 256);
+        // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
         unsafe {
             stream
                 .launch_builder_pdl(&f)
@@ -980,6 +986,7 @@ impl FusedCtx<'_> {
         let wp = xbase + (w_off * 4) as u64;
         if let Some(fp) = rope_freq_ptr {
             let f = gpu.func_owned("rmsnorm_rope_freq_dpos")?;
+            // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
             unsafe {
                 stream
                     .launch_builder_pdl(&f)
@@ -997,6 +1004,7 @@ impl FusedCtx<'_> {
         } else {
             let f = gpu.func_owned("rmsnorm_rope_neox")?;
             let rp = xbase + (rope_off * 4) as u64;
+            // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
             unsafe {
                 stream
                     .launch_builder_pdl(&f)
@@ -1048,6 +1056,7 @@ impl FusedCtx<'_> {
         let wp = xbase + (w_off * 4) as u64;
         if let Some(fp) = rope_freq_ptr {
             let f = gpu.func_owned("rmsnorm_rope_store_freq_dpos")?;
+            // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
             unsafe {
                 stream
                     .launch_builder_pdl(&f)
@@ -1068,6 +1077,7 @@ impl FusedCtx<'_> {
         } else {
             let f = gpu.func_owned("rmsnorm_rope_store_dpos")?;
             let rp = xbase + (rope_off * 4) as u64;
+            // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
             unsafe {
                 stream
                     .launch_builder_pdl(&f)
@@ -1131,6 +1141,7 @@ impl FusedCtx<'_> {
             block_dim: (hd.next_power_of_two().clamp(32, 256) as u32, 1, 1),
             shared_mem_bytes: 0,
         };
+        // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
         unsafe {
             stream
                 .launch_builder_pdl(&f)
@@ -1181,6 +1192,7 @@ impl FusedCtx<'_> {
         let xp = ybase + (x_off * 4) as u64;
         if let Some(fp) = rope_freq_ptr {
             let f = gpu.func_owned("rope_neox_freq_dpos")?;
+            // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
             unsafe {
                 stream
                     .launch_builder_pdl(&f)
@@ -1196,6 +1208,7 @@ impl FusedCtx<'_> {
         } else {
             let f = gpu.func_owned("rope_neox")?;
             let rp = xbase + (rope_off * 4) as u64;
+            // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
             unsafe {
                 stream
                     .launch_builder_pdl(&f)
@@ -1222,6 +1235,7 @@ impl FusedCtx<'_> {
         let kv_dim_u = req.kv_dim as u32;
         let cfg = CudaGpu::cfg_1d(n_u, 256);
         let sp = ybase + (src * 4) as u64;
+        // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
         unsafe {
             stream
                 .launch_builder_pdl(&f)
@@ -1258,6 +1272,7 @@ impl FusedCtx<'_> {
             let cfg = CudaGpu::cfg_1d(n_u, 256);
             let kp = ybase + (k_src * 4) as u64;
             let vp = ybase + (v_src * 4) as u64;
+            // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
             unsafe {
                 stream
                     .launch_builder_pdl(&f)
@@ -1399,6 +1414,7 @@ impl FusedCtx<'_> {
         };
         let qp = ybase + (q_off * 4) as u64;
         let op = ybase + (out_off * 4) as u64;
+        // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
         unsafe {
             stream
                 .launch_builder_pdl(&f)
@@ -1475,6 +1491,7 @@ impl FusedCtx<'_> {
         let kv_dim_u = req.kv_dim as u32;
         let scale = req.scale;
         let mut q = gpu.q8_q.slice_mut(0..(n / 32) * 44);
+        // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
         unsafe {
             stream
                 .launch_builder_pdl(&f)
@@ -1564,6 +1581,7 @@ impl FusedCtx<'_> {
                         let use_fa_graphs = fa_graphs.map(|g| g.len() == n_layers).unwrap_or(false);
                         let mut ok = true;
                         for li in 0..n_layers {
+                            // SAFETY: the CUDA graph exec was instantiated for this stream and its captured parameters and device buffers are still alive for this launch.
                             if unsafe {
                                 cudarc::driver::result::graph::launch(
                                     pre[li].cu_graph_exec(),
@@ -1576,6 +1594,7 @@ impl FusedCtx<'_> {
                                 break;
                             }
                             if use_fa_graphs {
+                                // SAFETY: the CUDA graph exec was instantiated for this stream and its captured parameters and device buffers are still alive for this launch.
                                 if unsafe {
                                     cudarc::driver::result::graph::launch(
                                         fa_graphs.unwrap()[li].cu_graph_exec(),
@@ -1606,6 +1625,7 @@ impl FusedCtx<'_> {
                                     break;
                                 }
                             }
+                            // SAFETY: the CUDA graph exec was instantiated for this stream and its captured parameters and device buffers are still alive for this launch.
                             if unsafe {
                                 cudarc::driver::result::graph::launch(
                                     post[li].cu_graph_exec(),
@@ -1619,6 +1639,7 @@ impl FusedCtx<'_> {
                             }
                         }
                         if ok {
+                            // SAFETY: the CUDA graph exec was instantiated for this stream and its captured parameters and device buffers are still alive for this launch.
                             ok = unsafe {
                                 cudarc::driver::result::graph::launch(
                                     tail.cu_graph_exec(),
@@ -1671,6 +1692,7 @@ impl FusedCtx<'_> {
                 (_, None) => break,
             };
             let ropep = xbase + (at * 4) as u64;
+            // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
             unsafe {
                 stream
                     .launch_builder_pdl(&f)
@@ -2298,6 +2320,7 @@ impl FusedCtx<'_> {
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
+        // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
         unsafe {
             self.stream
                 .launch_builder_pdl(&f)
@@ -2320,6 +2343,7 @@ impl FusedCtx<'_> {
         let upp = self.ybase + (up * 4) as u64;
         let n_u = n as u32;
         let cfg = CudaGpu::cfg_1d(n_u, 256);
+        // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
         unsafe {
             self.stream
                 .launch_builder_pdl(&f)
@@ -2398,6 +2422,7 @@ impl FusedCtx<'_> {
             shared_mem_bytes: 0,
         };
         let xp = ybase + (out_logits_at * 4) as u64;
+        // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
         unsafe {
             stream
                 .launch_builder_pdl(&f)

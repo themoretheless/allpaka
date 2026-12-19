@@ -852,7 +852,7 @@ impl Manager {
                     if file_mtime.is_some() {
                         self.reservations
                             .lock()
-                            .unwrap()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .insert(id.to_owned(), (file_len, file_mtime, w));
                     }
                     w
@@ -877,7 +877,7 @@ impl Manager {
                 if let (Some(mtime), Some(w)) = (meta.modified().ok(), weight) {
                     self.reservations
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .insert(run.id.clone(), (meta.len(), Some(mtime), w));
                 }
             }
@@ -1071,7 +1071,7 @@ impl Manager {
         let requested = self
             .active
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(id)
             .is_some_and(CancelToken::cancel);
         Ok(json!({"cancel_requested":requested}))
@@ -1365,7 +1365,7 @@ fn prepare_with_snapshot(
     let p = app
         .providers
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .find(|p| p.id == input.settings.provider)
         .cloned()
@@ -2114,7 +2114,7 @@ mod tests {
         manager
             .active
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(run.id.clone(), token.clone());
         assert_eq!(manager.cancel(&run.id).unwrap()["cancel_requested"], true);
         assert!(token.is_cancelled());

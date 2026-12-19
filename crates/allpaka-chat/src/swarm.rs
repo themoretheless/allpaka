@@ -668,7 +668,7 @@ fn resolve_member_provider(app: &App, member: &SwarmMember) -> Result<Provider> 
     }
     app.providers
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .find(|p| p.id == member.provider)
         .cloned()
@@ -1559,7 +1559,11 @@ mod tests {
             round: 1,
             ..SwarmReport::default()
         });
-        shared.lock().unwrap().messages.push(message);
+        shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .messages
+            .push(message);
         // The current roster no longer contains the original member.
         let target = take_report(&shared, "remote", &SwarmConfig::default()).unwrap();
         assert_eq!(target.member.worker, "http://127.0.0.1:18100");
@@ -1701,7 +1705,9 @@ mod tests {
             serde_json::from_value(json!({"provider":"local","model":"m"})).unwrap(),
         )));
         let index = {
-            let mut state = shared.lock().unwrap();
+            let mut state = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut message = Message::text("assistant", "");
             message.swarm = vec![
                 SwarmReport {
@@ -1746,7 +1752,9 @@ mod tests {
             serde_json::from_value(json!({"provider": "local", "model": "m"})).unwrap(),
         )));
         let index = {
-            let mut state = shared.lock().unwrap();
+            let mut state = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut message = Message::text("assistant", "");
             message.swarm = vec![SwarmReport {
                 label: "m0".into(),
@@ -1759,7 +1767,9 @@ mod tests {
             state.messages.len() - 1
         };
         note(&shared, index, 0, 1, MemberStatus::Running, Some(3));
-        let state = shared.lock().unwrap();
+        let state = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let report = &state.messages[index].swarm[0];
         assert_eq!(report.status, MemberStatus::Running);
         assert_eq!(report.step, 3);

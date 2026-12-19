@@ -1,0 +1,157 @@
+//! Nemotron-H's feed-forward blocks: a gateless `down(relu(up x)^2)` MLP,
+//! alone or as the experts of a routed block.
+//!
+//! The reference is llama.cpp's `build_ffn_layer` for `nemotron_h`. The
+//! routed block scores every expert with a sigmoid, picks the top-k by score
+//! plus a selection-only bias, runs the winners in an optional latent space
+//! (`ffn_latent_down` in, `ffn_latent_up` out) and adds an always-on shared
+//! MLP that reads the full-width activations.
+
+use super::loader::add_bias_rows;
+use super::moe::{route_gated_into_slice, RoutingPolicy};
+use allpaka_backend::{ops, quantmat::QuantMat};
+use anyhow::Result;
+use std::borrow::Cow;
+
+/// `x <- relu(x)^2`, the activation of every Nemotron FFN.
+#[inline]
+fn relu_sqr(x: &mut [f32]) {
+    for v in x.iter_mut() {
+        let r = v.max(0.0);
+        *v = r * r;
+    }
+}
+
+/// `down(relu(up x + b_up)^2) + b_down`: no gate projection at all.
+pub(crate) struct Relu2Mlp<'a> {
+    pub(crate) up: QuantMat<'a>,
+    pub(crate) down: QuantMat<'a>,
+    pub(crate) up_bias: Option<Vec<f32>>,
+    pub(crate) down_bias: Option<Vec<f32>>,
+}
+
+impl Relu2Mlp<'_> {
+    pub(crate) fn forward_batch(&self, hs: &[f32], m: usize) -> Result<Vec<f32>> {
+        let mut act = self.up.matmul(hs, m)?;
+        if let Some(b) = &self.up_bias {
+            add_bias_rows(&mut act, b);
+        }
+        relu_sqr(&mut act);
+        let mut out = self.down.matmul(&act, m)?;
+        if let Some(b) = &self.down_bias {
+            add_bias_rows(&mut out, b);
+        }
+        Ok(out)
+    }
+}
+
+pub(crate) struct Relu2Moe<'a> {
+    /// `hidden -> n_expert` on the full-width activations.
+    pub(crate) router: QuantMat<'a>,
+    /// Added to the sigmoid scores for the top-k selection only
+    /// (`exp_probs_b`); the weights stay the unbiased scores.
+    pub(crate) select_bias: Option<Vec<f32>>,
+    /// `hidden -> width` in front of the experts (Nemotron 3 Super).
+    pub(crate) latent_down: Option<QuantMat<'a>>,
+    /// `width -> hidden` behind the weighted sum of the experts.
+    pub(crate) latent_up: Option<QuantMat<'a>>,
+    /// Stacked `[n_expert * expert_ffn, width]`; expert `e` is a row band.
+    pub(crate) up_exps: QuantMat<'a>,
+    /// Stacked `[n_expert * width, expert_ffn]`.
+    pub(crate) down_exps: QuantMat<'a>,
+    /// The always-on shared expert, added unweighted.
+    pub(crate) shared: Option<Relu2Mlp<'a>>,
+    pub(crate) routing: RoutingPolicy,
+    pub(crate) expert_ffn: usize,
+    /// What the experts read and write: the latent size, or `hidden`.
+    pub(crate) width: usize,
+}
+
+impl Relu2Moe<'_> {
+    pub(crate) fn forward_batch(&self, hs: &[f32], m: usize) -> Result<Vec<f32>> {
+        let width = self.width;
+        let n_expert = self.router.n_out;
+        let k = self.routing.n_used.min(n_expert);
+        let logits = self.router.matmul(hs, m)?;
+        let mut picks = vec![(0usize, 0f32); m * k];
+        if k > 0 {
+            for (dst, row) in picks.chunks_mut(k).zip(logits.chunks(n_expert)) {
+                route_gated_into_slice(
+                    row,
+                    k,
+                    self.routing.gating,
+                    self.routing.weights_norm,
+                    self.routing.weights_scale,
+                    self.select_bias.as_deref(),
+                    dst,
+                );
+            }
+        }
+
+        // Tokens that picked the same expert share its matmuls, so an
+        // expert's weights are read once per chunk.
+        let mut groups: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_expert];
+        if k > 0 {
+            for (i, row) in picks.chunks(k).enumerate() {
+                for &(e, weight) in row {
+                    groups[e].push((i, weight));
+                }
+            }
+        }
+        let used: Vec<usize> = (0..n_expert).filter(|&e| !groups[e].is_empty()).collect();
+
+        let latent: Cow<'_, [f32]> = match &self.latent_down {
+            Some(w) => Cow::Owned(w.matmul(hs, m)?),
+            None => Cow::Borrowed(hs),
+        };
+        let mut ups = Vec::with_capacity(used.len());
+        let mut downs = Vec::with_capacity(used.len());
+        let mut gathered = Vec::with_capacity(used.len());
+        for &e in &used {
+            ups.push(
+                self.up_exps
+                    .slice_rows(e * self.expert_ffn, self.expert_ffn)?,
+            );
+            downs.push(self.down_exps.slice_rows(e * width, width)?);
+            let mut rows = Vec::with_capacity(groups[e].len() * width);
+            for &(i, _) in &groups[e] {
+                rows.extend_from_slice(&latent[i * width..(i + 1) * width]);
+            }
+            gathered.push(rows);
+        }
+        let up_items: Vec<(&QuantMat, &[f32])> = ups
+            .iter()
+            .zip(&gathered)
+            .map(|(w, x)| (w, x.as_slice()))
+            .collect();
+        let mut acts = QuantMat::matmul_many(&up_items)?;
+        for act in &mut acts {
+            relu_sqr(act);
+        }
+        let down_items: Vec<(&QuantMat, &[f32])> = downs
+            .iter()
+            .zip(&acts)
+            .map(|(w, x)| (w, x.as_slice()))
+            .collect();
+        let outs = QuantMat::matmul_many(&down_items)?;
+
+        let mut mixed = vec![0f32; m * width];
+        for (gi, &e) in used.iter().enumerate() {
+            for (row, &(i, weight)) in groups[e].iter().enumerate() {
+                ops::add_scaled_slice(
+                    &mut mixed[i * width..(i + 1) * width],
+                    &outs[gi][row * width..(row + 1) * width],
+                    weight,
+                );
+            }
+        }
+        let mut out = match &self.latent_up {
+            Some(w) => w.matmul(&mixed, m)?,
+            None => mixed,
+        };
+        if let Some(shared) = &self.shared {
+            ops::add_assign_slice(&mut out, &shared.forward_batch(hs, m)?);
+        }
+        Ok(out)
+    }
+}

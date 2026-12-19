@@ -643,7 +643,7 @@ impl Engine for StudioEngine {
                 .await;
                 let notes = shared
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .messages
                     .iter()
                     .rev()
@@ -868,7 +868,7 @@ impl StudioEngine {
             .context("Selector timed out")??;
             let answer = shared
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .messages
                 .iter()
                 .rev()

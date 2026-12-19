@@ -592,7 +592,7 @@ impl TerminalManager {
         let inst = self
             .terminals
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(tid)
             .cloned()
             .with_context(|| format!("Terminal `{tid}` not found"))?;
@@ -713,7 +713,7 @@ impl TerminalManager {
         let mut items: Vec<_> = self
             .terminals
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
             .filter(|t| t.session_id == session_id && owner_filter.is_none_or(|o| t.owner == o))
             .cloned()

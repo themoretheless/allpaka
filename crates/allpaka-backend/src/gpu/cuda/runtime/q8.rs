@@ -44,6 +44,7 @@ pub(super) fn launch_quantize_q8_kernel(
     let f = gpu.func_owned(kernel)?;
     let cfg = quantize_q8_cfg(n_u, rows_u);
     let mut q = gpu.q8_q.slice_mut(0..q8_packed_elems(n, rows));
+    // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
     unsafe {
         gpu.stream
             .launch_builder_pdl(&f)
@@ -92,6 +93,7 @@ pub fn launch_permute_q8_m1(
         shared_mem_bytes: 0,
     };
     let mut q = gpu.q8_q.slice_mut(0..q8_packed_elems(n, 1));
+    // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
     unsafe {
         gpu.stream
             .launch_builder_pdl(&f)
@@ -132,6 +134,7 @@ pub fn launch_permute_q8_m1_qonly(
         shared_mem_bytes: 0,
     };
     let mut q = gpu.q8_q.slice_mut(0..q8_packed_elems(n, 1));
+    // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
     unsafe {
         gpu.stream
             .launch_builder_pdl(&f)

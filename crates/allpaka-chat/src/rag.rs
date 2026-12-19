@@ -10,7 +10,12 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 fn rag_client(app: &App, rag_id: &str) -> Option<Arc<mcp::Client>> {
-    app.plugins.read().unwrap().get(rag_id)?.client.clone()
+    app.plugins
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(rag_id)?
+        .client
+        .clone()
 }
 pub(crate) async fn retrieve_rag_wakeup(app: &App, rag_id: &str) -> Option<String> {
     let client = rag_client(app, rag_id)?;
@@ -95,7 +100,10 @@ pub(crate) async fn auto_file_answer(app: &App, rag_id: &str, title: &str, body:
         .await;
 }
 pub(crate) fn connected_rag_id(app: &App) -> Option<String> {
-    let registry = app.plugins.read().unwrap();
+    let registry = app
+        .plugins
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     registry
         .iter()
         .find(|(id, state)| {

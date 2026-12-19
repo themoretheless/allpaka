@@ -1,5 +1,6 @@
 //! Dense and Mixture-of-Experts (`MoE`) feed-forward networks and top-k gating.
 
+use super::relu2::{Relu2Mlp, Relu2Moe};
 use super::{cpu_threads, trace, trace_enabled};
 use crate::config::Gating;
 use crate::profile;
@@ -86,6 +87,12 @@ pub(crate) enum Ffn<'a> {
         expert_ffn: usize,
         hidden: usize,
     },
+    /// Nemotron-H's gateless ReLU^2 MLP block.
+    Relu2(Relu2Mlp<'a>),
+    /// Nemotron-H's routed block of gateless ReLU^2 experts.
+    Relu2Moe(Relu2Moe<'a>),
+    /// A Nemotron-H mixer block has no feed-forward half.
+    None,
 }
 
 /// How a MoE router turns logits into the experts a token uses: the gating
@@ -136,6 +143,9 @@ impl Ffn<'_> {
                 self.moe_batch(hs, m, hidden, &mut out)?;
                 Ok(out)
             }
+            Ffn::Relu2(mlp) => mlp.forward_batch(hs, m),
+            Ffn::Relu2Moe(moe) => moe.forward_batch(hs, m),
+            Ffn::None => Ok(vec![0f32; m * hidden]),
         }
     }
 
@@ -416,7 +426,9 @@ impl Ffn<'_> {
     /// stream out.
     pub(crate) fn forward(&self, h: &[f32]) -> Result<Vec<f32>> {
         match self {
-            Ffn::Dense { .. } => self.forward_batch(h, 1, h.len()),
+            Ffn::Dense { .. } | Ffn::Relu2(_) | Ffn::Relu2Moe(_) | Ffn::None => {
+                self.forward_batch(h, 1, h.len())
+            }
             Ffn::Moe {
                 router,
                 router_bias,

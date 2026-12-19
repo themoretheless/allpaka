@@ -170,25 +170,39 @@ mod tests {
     fn upload_and_download_region_range_handle_overlapping_slices() {
         const PAGE: usize = 16384;
         let layout = std::alloc::Layout::from_size_align(PAGE, PAGE).unwrap();
+        // SAFETY: PAGE is non-zero and the alignment is a valid power of two;
+        // the pointer is checked for null below and freed with this layout.
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
         assert!(!ptr.is_null());
+        // SAFETY: `ptr` owns PAGE initialized bytes from the allocation above;
+        // the slice is dropped before it is freed and nothing else aliases it.
         let slice = unsafe { std::slice::from_raw_parts_mut(ptr, PAGE) };
         slice[0..16].copy_from_slice(b"0123456789abcdef");
 
+        // SAFETY: the slice is page-aligned (layout alignment PAGE), PAGE
+        // bytes long, and lives longer than the region, which is dropped first.
         let maybe_region = unsafe { wrap_region(slice) };
         if let Some(mut region) = maybe_region {
             // Shifted overlapping slice inside the wrapped backing allocation:
             // read from [0..8] while writing to offset 4 ([4..12]).
+            // SAFETY: `ptr` is the allocation base and 8 bytes fit in PAGE;
+            // this shared slice is only used by the upload copy before the
+            // mutable slice is touched again.
             let src_overlap = unsafe { std::slice::from_raw_parts(ptr, 8) };
             assert!(upload_region_range(&mut region, 4, src_overlap));
             assert_eq!(&slice[4..12], b"01234567");
 
+            // SAFETY: `ptr.add(2)` stays inside the PAGE-byte allocation for
+            // 8 more bytes and is only used by the download copy before the
+            // slice is read again.
             let dst_overlap = unsafe { std::slice::from_raw_parts_mut(ptr.add(2), 8) };
             assert!(download_region_range(&region, 4, dst_overlap));
             assert_eq!(&slice[2..10], b"01234567");
 
             drop(region);
         }
+        // SAFETY: `ptr` came from `alloc_zeroed` with this exact layout and
+        // every slice and region derived from it has been dropped.
         unsafe { std::alloc::dealloc(ptr, layout) };
     }
 }

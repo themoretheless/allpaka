@@ -310,7 +310,7 @@ pub(super) async fn execute(
     let project = app
         .projects
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .find(|project| project.id == job.project_id)
         .cloned()

@@ -4,7 +4,10 @@
 use crate::{sandbox, spill, *};
 
 pub(crate) fn mcp_lookup(app: &App, name: &str) -> Option<(Arc<mcp::Client>, String)> {
-    let registry = app.plugins.read().unwrap();
+    let registry = app
+        .plugins
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     for (id, state) in registry.iter() {
         let prefix = format!("mcp_{id}_");
         if let Some(tool) = name.strip_prefix(&prefix) {

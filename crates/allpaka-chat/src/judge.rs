@@ -395,8 +395,7 @@ pub(crate) async fn plan(
             }
             if !app
                 .providers
-                .lock()
-                .unwrap()
+                .lock().unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
                 .any(|p| p.id == input.settings.provider)
             {

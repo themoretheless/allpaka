@@ -285,7 +285,7 @@ impl Manager {
     fn get(&self, owner: &str, id: &str) -> Result<Arc<Task>> {
         self.0
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(id)
             .filter(|t| t.owner == owner)
             .cloned()
@@ -305,8 +305,7 @@ impl Manager {
     pub(crate) fn list(&self, owner: &str) -> Value {
         let mut rows: Vec<_> = self
             .0
-            .lock()
-            .unwrap()
+            .lock().unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
             .filter(|t| t.owner == owner)
             .map(|t| {
@@ -832,7 +831,7 @@ mod tests {
             .unwrap()
             .state
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         orphan.id = "bg-orphan".into();
         orphan.status = TaskStatus::Running;

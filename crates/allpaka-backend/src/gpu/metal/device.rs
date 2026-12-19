@@ -161,8 +161,8 @@ pub(super) fn route_layout(
     }
 }
 
-// Metal objects are reference-counted ObjC objects; the global below is
-// guarded by a Mutex, so cross-thread use is serialised.
+// SAFETY: Metal objects are reference-counted ObjC objects; the global below
+// is guarded by a Mutex, so cross-thread use is serialised.
 unsafe impl Send for Gpu {}
 
 pub(super) static GPU: OnceLock<Option<Mutex<Gpu>>> = OnceLock::new();
@@ -485,6 +485,8 @@ pub(super) fn init_device() -> Option<Gpu> {
     // memory and has not been bound to any command buffer yet.
     unsafe { std::ptr::write_bytes(route_buf.contents() as *mut u8, 0, 1 << 12) };
     let pf_attn_sync = device.new_buffer(256, MTLResourceOptions::StorageModeShared);
+    // SAFETY: `pf_attn_sync` was just allocated with 256 bytes of
+    // StorageModeShared memory and has not been bound to any command buffer.
     unsafe { std::ptr::write_bytes(pf_attn_sync.contents() as *mut u8, 0, 256) };
     let pf_ev = device.new_shared_event();
     let is_paravirt = device.name().to_ascii_lowercase().contains("paravirtual");
@@ -705,6 +707,10 @@ impl Gpu {
     pub(super) fn ensure_residency(&mut self, bufs: &[WeightChunk]) {
         use objc::runtime::{Class, Object};
         use objc::{msg_send, sel, sel_impl};
+        // SAFETY: every message targets a live Metal object or the descriptor
+        // created here (released after use); the residency set is created with
+        // `new` and kept for the lifetime of the device, and each arena/buffer
+        // pointer is the live MTLBuffer owned by this Gpu.
         unsafe {
             if self.residency.is_none() {
                 // Residency sets arrived in macOS 15; class! would panic on
@@ -1084,6 +1090,9 @@ impl Gpu {
         use objc::runtime::Object;
         use objc::{msg_send, sel, sel_impl};
         if let Some(set) = self.residency {
+            // SAFETY: `set` is the live MTLResidencySet created by
+            // `ensure_residency`, and `buf` is a live Metal buffer allocation
+            // added to the queue's set.
             unsafe {
                 let set = set as *mut Object;
                 let _: () = msg_send![set, addAllocation: buf.as_ptr() as *mut Object];
@@ -1097,6 +1106,8 @@ impl Gpu {
         use objc::runtime::Object;
         use objc::{msg_send, sel, sel_impl};
         if let Some(set) = self.residency {
+            // SAFETY: `set` is the live MTLResidencySet and `buf` the live
+            // Metal buffer allocation that was added to it.
             unsafe {
                 let set = set as *mut Object;
                 let _: () = msg_send![set, removeAllocation: buf.as_ptr() as *mut Object];
@@ -1297,6 +1308,9 @@ impl Gpu {
         be.end_encoding();
         cmd.commit();
         cmd.wait_until_completed();
+        // SAFETY: the blit resolved `n` counter samples into the shared `dst`
+        // buffer and the command buffer completed, so those `n` u64 values are
+        // initialized and CPU-visible; they are copied before `dst` is dropped.
         let ts = unsafe { std::slice::from_raw_parts(dst.contents() as *const u64, n).to_vec() };
         let labels = self.cstamp_labels.borrow();
         let scale = match cal {
@@ -1438,6 +1452,8 @@ mod tests {
         {
             let gpu = lock_gpu().unwrap();
             let idx = gpu.chunk_for(ptr, len).expect("re-attached chunk");
+            // SAFETY: the chunk was attached and no GPU work is pending, so
+            // the shared buffer's first byte is initialized (filled with 0x22).
             let first_byte = unsafe { *(gpu.chunks[idx].buf.contents() as *const u8) };
             assert_eq!(first_byte, 0x22u8);
         }

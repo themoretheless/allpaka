@@ -231,7 +231,12 @@ pub(crate) async fn decide(
             .links
             .get_mut(&input.worker)
             .ok_or_else(|| crate::error(StatusCode::NOT_FOUND, "Компьютер отключился"))?;
-        if link.code.is_none() || link.code != input.code {
+        // Compare the one-time code without leaking how many bytes matched.
+        let code_matches = match (&link.code, &input.code) {
+            (Some(saved), Some(supplied)) => crate::ptc::constant_time_eq(saved, supplied),
+            _ => false,
+        };
+        if !code_matches {
             return Err(crate::bad_request("Код подключения не совпадает"));
         }
         if link.hello.desktop {

@@ -15,6 +15,8 @@ pub fn prefill_begin(xs: &[f32]) -> Option<()> {
     gpu.pf_obuf_cmd = None;
     gpu.pf_hs_normed.set(false);
     gpu.ensure_prefill(xs.len() * 4);
+    // SAFETY: `ensure_prefill` grew `pf_x` to at least `xs.len()` f32 values,
+    // the GPU lock is held, and no encoded command reads pf_x yet.
     unsafe {
         std::ptr::copy_nonoverlapping(xs.as_ptr(), gpu.pf_x.contents() as *mut f32, xs.len());
     }
@@ -46,6 +48,8 @@ pub(super) fn prefill_complete(gpu: &mut Gpu) -> bool {
         gpu.prefill_drain();
         cmd.wait_until_completed();
         use objc::{msg_send, sel, sel_impl};
+        // SAFETY: `cmd` completed and is a live command buffer; both time
+        // properties return f64 seconds.
         let (gs, ge): (f64, f64) =
             unsafe { (msg_send![cmd, GPUStartTime], msg_send![cmd, GPUEndTime]) };
         cal = Some((gs, ge));
@@ -62,7 +66,11 @@ pub(super) fn prefill_complete(gpu: &mut Gpu) -> bool {
     if let (Some((tab, n_ex)), true) = (gpu.dbg_route.get(), crate::runtime::get().rows_debug) {
         let rb = gpu.route_buf.contents() as *const u32;
         let mut rows: Vec<u32> = (0..n_ex)
-            .map(|i| unsafe { *rb.add(tab + i * 3 + 2) })
+            .map(|i| {
+                // SAFETY: the completed prefill filled `n_ex` route entries of
+                // three u32 at `tab` in route_buf, and `i < n_ex`.
+                unsafe { *rb.add(tab + i * 3 + 2) }
+            })
             .collect();
         rows.sort_unstable_by(|a, b| b.cmp(a));
         let total: u32 = rows.iter().sum();
@@ -92,6 +100,9 @@ pub fn prefill_end(xs: &mut [f32]) -> Option<()> {
     if gpu.pf_active_len != Some(xs.len()) || xs.len().checked_mul(4)? > gpu.pf_x_cap {
         return None;
     }
+    // SAFETY: the length check above proved `pf_active_len == xs.len()` and
+    // `pf_x` has that capacity; the prefill completed, so its shared buffer
+    // holds these f32 values and lives while the copy runs under the lock.
     unsafe {
         std::ptr::copy_nonoverlapping(gpu.pf_x.contents() as *const f32, xs.as_mut_ptr(), xs.len());
     }
@@ -123,7 +134,9 @@ pub struct SharedVector {
 impl std::ops::Deref for SharedVector {
     type Target = [f32];
     fn deref(&self) -> &[f32] {
-        // Only constructed after prefill_complete; storage outlives the slice.
+        // SAFETY: a SharedVector is only constructed after prefill_complete,
+        // its shared buffer holds `len` f32 values, and the buffer lives at
+        // least as long as the `&self` borrow this slice is tied to.
         unsafe {
             std::slice::from_raw_parts(self.buf.as_ref().unwrap().contents().cast(), self.len)
         }
@@ -131,6 +144,8 @@ impl std::ops::Deref for SharedVector {
 }
 impl std::ops::DerefMut for SharedVector {
     fn deref_mut(&mut self) -> &mut [f32] {
+        // SAFETY: as in `Deref`; `&mut self` guarantees no other borrow of the
+        // slice exists, and the shared buffer holds `len` f32 values.
         unsafe {
             std::slice::from_raw_parts_mut(self.buf.as_ref().unwrap().contents().cast(), self.len)
         }
@@ -250,6 +265,8 @@ pub fn prefill_end_output(len: usize) -> Option<crate::activation::Activation> {
     if let Some(set) = gpu.residency {
         use objc::runtime::Object;
         use objc::{msg_send, sel, sel_impl};
+        // SAFETY: `set` is the live MTLResidencySet owned by the queue and
+        // `pf_x` is the live buffer allocation being replaced.
         unsafe {
             let _: () =
                 msg_send![set as *mut Object, removeAllocation: gpu.pf_x.as_ptr() as *mut Object];
@@ -553,6 +570,9 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
     let y_total = router_at + align(req.m * n_expert);
     gpu.ensure_arenas(x_total * 4, y_total * 4);
     if fusion.is_none() {
+        // SAFETY: `ensure_arenas` sized x_arena for `x_total` bytes, the
+        // planner reserved `hs_at .. hs_at + hs.len()` inside it, and no
+        // command has been encoded against this slice yet.
         unsafe {
             let xp = gpu.x_arena.contents() as *mut f32;
             std::ptr::copy_nonoverlapping(req.hs.as_ptr(), xp.add(hs_at), req.hs.len());
@@ -619,7 +639,10 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
                         staged.push(($label, cmd.to_owned()));
                     } else {
                         cmd.wait_until_completed();
+                        // SAFETY: `cmd` completed and is a live command
+                        // buffer; both properties return f64 seconds.
                         let gs: f64 = unsafe { msg_send![cmd, GPUStartTime] };
+                        // SAFETY: same completed command buffer; f64 result.
                         let ge: f64 = unsafe { msg_send![cmd, GPUEndTime] };
                         eprintln!("attn {}: {:.3} ms", $label, (ge - gs) * 1e3);
                     }
@@ -1172,13 +1195,19 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
             let mut prev_ke: Option<f64> = None;
             for (label, c) in &staged {
                 let c: &metal::CommandBufferRef = c;
+                // SAFETY: each staged command buffer was committed and
+                // waited above; these properties return f64 seconds.
                 let ks: f64 = unsafe { msg_send![c, kernelStartTime] };
+                // SAFETY: same staged command buffer; f64 result.
                 let ke: f64 = unsafe { msg_send![c, kernelEndTime] };
                 let gap = prev_ke.map_or(0.0, |p| (ks - p).max(0.0) * 1e3);
                 eprintln!("attn {}: {:.3} ms (gap {:.3})", label, (ke - ks) * 1e3, gap);
                 prev_ke = Some(ke);
             }
+            // SAFETY: the tail command buffer was committed and waited above;
+            // the kernel time properties return f64 seconds.
             let ks: f64 = unsafe { msg_send![cmd, kernelStartTime] };
+            // SAFETY: same completed tail command buffer; f64 result.
             let ke: f64 = unsafe { msg_send![cmd, kernelEndTime] };
             let gap = prev_ke.map_or(0.0, |p| (ks - p).max(0.0) * 1e3);
             eprintln!("attn tail: {:.3} ms (gap {:.3})", (ke - ks) * 1e3, gap);
@@ -1191,7 +1220,10 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
         WAIT_NS.fetch_add(t_wait.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if !defer && !onebuf && policy.ffn_time {
             use objc::{msg_send, sel, sel_impl};
+            // SAFETY: `cmd` was committed and waited above; the GPU time
+            // properties return f64 seconds.
             let gs: f64 = unsafe { msg_send![cmd, GPUStartTime] };
+            // SAFETY: same completed command buffer; f64 result.
             let ge: f64 = unsafe { msg_send![cmd, GPUEndTime] };
             eprintln!("attbuf: {:.3} ms", (ge - gs) * 1e3);
         }
@@ -1213,6 +1245,9 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
             (out_at, req.m * hidden)
         };
         let mut out = vec![0f32; out_len];
+        // SAFETY: the final command completed and the arena is still locked;
+        // `out` has exactly `out_len` f32 values, matching the reserved
+        // `src_at` region read here.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 (gpu.y_arena.contents() as *const f32).add(src_at),
@@ -1402,7 +1437,10 @@ pub fn prefill_gdn_block(req: &PrefillGdnReq) -> Option<Vec<f32>> {
                     enc.end_encoding();
                     cmd.commit();
                     cmd.wait_until_completed();
+                    // SAFETY: `cmd` completed and is a live command buffer;
+                    // both properties return f64 seconds.
                     let gs: f64 = unsafe { msg_send![cmd, GPUStartTime] };
+                    // SAFETY: same completed command buffer; f64 result.
                     let ge: f64 = unsafe { msg_send![cmd, GPUEndTime] };
                     eprintln!("gdn {}: {:.3} ms", $label, (ge - gs) * 1e3);
                     cmd = queue.new_command_buffer();
@@ -1745,6 +1783,9 @@ pub fn prefill_gdn_block(req: &PrefillGdnReq) -> Option<Vec<f32>> {
             return Vec::new();
         }
         let mut out = vec![0f32; req.m * n_expert];
+        // SAFETY: the command completed and the arena is still locked; `out`
+        // has `m * n_expert` f32 values, matching the reserved `router_at`
+        // region read here.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 (gpu.y_arena.contents() as *const f32).add(router_at),

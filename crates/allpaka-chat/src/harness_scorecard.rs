@@ -147,7 +147,7 @@ pub(crate) async fn project_api(
     let sessions: Vec<Session> = app
         .sessions
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .values()
         .filter_map(|(shared, _)| {
             let s = shared

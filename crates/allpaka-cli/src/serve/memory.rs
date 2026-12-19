@@ -38,9 +38,9 @@ pub(super) fn cache_backing_bytes(model: &allpaka_model::Model<'_>, capacity: us
     let tail = allpaka_model::kv::slot_tail_rows(capacity) as u128;
     let kv = page((kv_layers * capacity as u128 * 2 + tail) * c.kv_dim() as u128 * 2);
     let ssm = c.ssm.as_ref().map_or(0, |s| {
-        let channels = u128::from(s.d_inner) + 2 * u128::from(s.n_group) * u128::from(s.d_state);
-        let conv = u128::from(s.d_conv.saturating_sub(1)) * channels;
-        let state = u128::from(s.dt_rank) * u128::from(s.d_state).pow(2);
+        let conv = u128::from(s.d_conv.saturating_sub(1)) * s.conv_channels() as u128;
+        // The recurrence state is the gated delta net's or Mamba2's.
+        let state = c.ssm_state_elems() as u128;
         page(ssm_layers * (conv + state) * 4)
     });
     kv + ssm

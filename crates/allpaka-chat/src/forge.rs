@@ -209,7 +209,7 @@ pub(crate) async fn execute(
                 .or_else(|| {
                     shared
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .forge_pr
                         .as_ref()
                         .and_then(|p| p.number)
@@ -235,7 +235,7 @@ pub(crate) async fn execute(
                 .or_else(|| {
                     shared
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .forge_pr
                         .as_ref()
                         .and_then(|p| p.number)
@@ -382,7 +382,7 @@ pub(crate) async fn execute(
                 .or_else(|| {
                     shared
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .forge_pr
                         .as_ref()
                         .and_then(|p| p.number)

@@ -439,7 +439,7 @@ impl AgentTreeManager {
             });
             self.agents
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(agent_id.clone(), entry.clone());
             let payload = json!({
                 "agent_id": agent_id,
@@ -592,7 +592,7 @@ impl AgentTreeManager {
         });
         self.agents
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(agent_id.clone(), entry.clone());
         let handle = spawn_inprocess_turn(app, entry.clone(), child_shared);
         *entry
@@ -610,7 +610,7 @@ impl AgentTreeManager {
         let mut rows: Vec<_> = self
             .agents
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
             .filter(|e| e.parent_session_id == parent_session_id)
             .cloned()
@@ -647,7 +647,7 @@ impl AgentTreeManager {
         let entry = self
             .agents
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(agent_id)
             .cloned()
             .with_context(|| format!("Agent `{agent_id}` not found"))?;
@@ -683,7 +683,7 @@ impl AgentTreeManager {
         entry
             .mailbox
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push_back(AgentMailboxMessage {
                 from: "parent".into(),
                 message: message.to_owned(),
@@ -747,7 +747,7 @@ impl AgentTreeManager {
         let entry = self
             .agents
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(agent_id)
             .cloned()
             .with_context(|| format!("Agent `{agent_id}` not found"))?;
@@ -779,7 +779,7 @@ impl AgentTreeManager {
         let entry = self
             .agents
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(agent_id)
             .cloned()
             .with_context(|| format!("Agent `{agent_id}` not found"))?;
@@ -877,7 +877,7 @@ fn spawn_inprocess_turn(
                 Ok(_) => {
                     let answer = child_shared
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .messages
                         .iter()
                         .rev()
@@ -1039,7 +1039,10 @@ mod tests {
             handle: Mutex::new(None),
             notify: Arc::new(Notify::new()),
         });
-        mgr.agents.lock().unwrap().insert("ag-1".into(), entry);
+        mgr.agents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert("ag-1".into(), entry);
         let cloned = mgr.clone();
         assert_eq!(cloned.list("s1").len(), 1);
         let summary = cloned.list_summary("s1");

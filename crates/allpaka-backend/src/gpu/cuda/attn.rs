@@ -72,6 +72,7 @@ pub fn attend(req: &AttnReq) -> Option<Vec<f32>> {
             let q = gpu.x_arena.slice(0..req.q.len());
             let mut out = gpu.y_arena.slice_mut(0..out_len);
             let cache = &req.cache.buf;
+            // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
             unsafe {
                 gpu.stream
                     .launch_builder_pdl(&f)
@@ -193,6 +194,7 @@ pub(super) fn store_kv(
         let elem_off = (off + pos * kv_dim) as u64;
         let cfg = CudaGpu::cfg_1d(n, 256);
         let xv = gpu.x_arena.slice(0..src.len());
+        // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
         unsafe {
             gpu.stream
                 .launch_builder_pdl(&f)
@@ -235,6 +237,7 @@ pub(super) fn store_kv_batch(
             shared_mem_bytes: 0,
         };
         let xv = gpu.x_arena.slice(0..src.len());
+        // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
         unsafe {
             gpu.stream
                 .launch_builder_pdl(&f)
@@ -308,6 +311,7 @@ pub(super) fn rmsnorm_rows_dev(
         block_dim: (256, 1, 1),
         shared_mem_bytes: 0,
     };
+    // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
     unsafe {
         gpu.stream
             .launch_builder_pdl(&f)
@@ -365,6 +369,7 @@ pub(super) fn rmsnorm_pf_x_into_hs(
     };
     let src = gpu.pf_x.slice(0..m * hidden);
     let mut dst = gpu.pf_hs.slice_mut(0..m * hidden);
+    // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
     unsafe {
         gpu.stream
             .launch_builder_pdl(&f_rms)
@@ -402,6 +407,7 @@ pub(super) fn add_rmsnorm_pf(
     };
     let mut x = gpu.pf_x.slice_mut(0..m * hidden);
     let mut dst = gpu.pf_hs.slice_mut(0..m * hidden);
+    // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
     unsafe {
         gpu.stream
             .launch_builder_pdl(&f)

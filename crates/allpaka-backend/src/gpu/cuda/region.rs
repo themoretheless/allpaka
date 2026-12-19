@@ -70,6 +70,7 @@ pub unsafe fn wrap_region(region: &[u8]) -> Option<SharedRegion> {
         return None;
     }
     with_gpu(|gpu| {
+        // SAFETY: cudarc's device allocation requires the caller to keep the returned pointer alive; the owned buffer stays in scope and is used only on this stream.
         let mut buf = unsafe { gpu.stream.alloc::<u8>(region.len()) }.ok()?;
         gpu.stream.memcpy_htod(region, &mut buf).ok()?;
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);

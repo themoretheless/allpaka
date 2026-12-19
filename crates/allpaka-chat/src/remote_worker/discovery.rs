@@ -274,7 +274,7 @@ pub(super) async fn client(endpoint: &reqwest::Url) -> Result<reqwest::Client> {
     let find = || {
         registry()
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&origin)
             .filter(|worker| worker.seen.elapsed() < TTL)
             .map(|worker| worker.client.clone())

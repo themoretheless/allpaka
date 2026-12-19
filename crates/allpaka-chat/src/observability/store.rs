@@ -43,7 +43,7 @@ impl Store {
         if mtime.is_some() {
             self.cache
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(id.to_owned(), (metadata.len(), mtime, record.clone()));
         }
         Ok(record)
@@ -125,6 +125,7 @@ impl Store {
         let mut recovered = 0;
         let mut count = 0;
         let mut total_bytes = 0;
+        let mut skipped = 0;
         for entry in std::fs::read_dir(self.root.as_ref())? {
             let entry = entry?;
             let path = entry.path();
@@ -133,20 +134,36 @@ impl Store {
             }
             let size = entry.metadata()?.len();
             count += 1;
+            // Recovery is best-effort at startup: a full directory is a
+            // retention problem for the trace page, not a reason to keep the
+            // whole application from starting.
+            if count > 10_000 || total_bytes > 64 * 1024 * 1024 {
+                eprintln!(
+                    "trace recovery: retention limit reached; remaining records are left as is"
+                );
+                break;
+            }
+            // One unreadable or oversized record must not keep the whole
+            // application from starting; it is skipped and reported instead.
+            if size > MAX_TRACE_BYTES {
+                skipped += 1;
+                continue;
+            }
             total_bytes += size;
-            if count > 10_000 || total_bytes > 64 * 1024 * 1024 || size > MAX_TRACE_BYTES {
-                bail!("Trace recovery scan limit reached");
-            }
             let mut bytes = Vec::new();
-            std::fs::File::open(&path)?
-                .take(MAX_TRACE_BYTES + 1)
-                .read_to_end(&mut bytes)?;
-            if bytes.len() > MAX_TRACE_BYTES as usize {
-                bail!("Oversize trace during recovery");
+            let read = std::fs::File::open(&path)
+                .and_then(|file| file.take(MAX_TRACE_BYTES + 1).read_to_end(&mut bytes));
+            if read.is_err() || bytes.len() > MAX_TRACE_BYTES as usize {
+                skipped += 1;
+                continue;
             }
-            let mut record: Record = serde_json::from_slice(&bytes)?;
+            let Ok(mut record) = serde_json::from_slice::<Record>(&bytes) else {
+                skipped += 1;
+                continue;
+            };
             if path.file_stem().and_then(|s| s.to_str()) != Some(record.id.as_str()) {
-                bail!("Trace identity mismatch during recovery");
+                skipped += 1;
+                continue;
             }
             if record.status == "running" || record.spans.iter().any(|s| s.status == "running") {
                 record.status = "interrupted".into();
@@ -157,10 +174,16 @@ impl Store {
                     }
                 }
                 // The restart time is not the operation end time. Unknown durations stay unknown.
-                atomic_write(&path, &record)?;
+                if atomic_write(&path, &record).is_err() {
+                    skipped += 1;
+                    continue;
+                }
                 recovered += 1;
             }
             update_cache(&self.cache, &path, &record);
+        }
+        if skipped > 0 {
+            eprintln!("trace recovery: skipped {skipped} unreadable record(s)");
         }
         Ok(recovered)
     }
@@ -203,18 +226,26 @@ impl Store {
                 continue;
             }
             scanned_records += 1;
-            scanned_bytes += entry.metadata()?.len();
-            if scanned_records > 10_000 || scanned_bytes > 64 * 1024 * 1024 {
+            if scanned_records > 10_000 {
                 bail!("Trace scan limit reached; retention is required");
             }
-            if entry.metadata()?.len() > MAX_TRACE_BYTES {
-                bail!("Oversize trace record");
+            let size = entry.metadata()?.len();
+            // A record the store cannot read is skipped, not turned into a
+            // failure of the whole listing.
+            if size > MAX_TRACE_BYTES {
+                continue;
+            }
+            scanned_bytes += size;
+            if scanned_bytes > 64 * 1024 * 1024 {
+                bail!("Trace scan limit reached; retention is required");
             }
             let id = path
                 .file_stem()
                 .and_then(|id| id.to_str())
                 .context("Invalid trace filename")?;
-            let record = self.read_record(id)?;
+            let Ok(record) = self.read_record(id) else {
+                continue;
+            };
             if self.is_removed(id)? != query.removed.unwrap_or(false) {
                 continue;
             }

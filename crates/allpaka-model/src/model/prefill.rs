@@ -3,7 +3,7 @@
 use super::attention::{AttnInputs, AttnLayer, AttnMode};
 use super::moe::RoutingPolicy;
 use super::{
-    attn_zero_enabled, moe::Ffn, moe_zero_enabled, prefuse_enabled, trace, Model, Session,
+    attn_zero_enabled, moe::Ffn, moe_zero_enabled, prefuse_enabled, trace, Mixer, Model, Session,
 };
 use crate::config::{Gating, RopeStyle};
 use crate::profile;
@@ -295,8 +295,12 @@ impl<'a> Model<'a> {
         };
         // Each backend checks the requested combination of norms, activation
         // and attention geometry before accepting a fused layer.
-        let attn_block_ok =
-            matches!(c.rope_style, RopeStyle::Neox) && !s.decode.cpu_attn && !s.decode.no_tokenbuf;
+        // The fused blocks rotate q and k and know a block as attention plus
+        // FFN; a model without RoPE (Nemotron-H) is neither.
+        let attn_block_ok = matches!(c.rope_style, RopeStyle::Neox)
+            && c.rope_dim > 0
+            && !s.decode.cpu_attn
+            && !s.decode.no_tokenbuf;
         // Gemma's local layers past the window need the flash-attention mask
         // to carry the window (`set_attn_window`); without it they fit only
         // while the window covers the chunk.
@@ -326,6 +330,27 @@ impl<'a> Model<'a> {
         let mut hs_scratch = vec![0f32; m * hidden];
         trace("input_embed", 0, &xs[..hidden]);
         for (li, layer) in self.layers.iter().enumerate() {
+            // A Nemotron-H feed-forward block mixes no tokens: its one norm
+            // feeds the FFN directly.
+            if matches!(layer.mixer, Mixer::None) {
+                {
+                    let _s = profile::span(profile::Phase::FfnNorm);
+                    ops::rmsnorm_rows_into(&mut hs_scratch, &xs, &layer.ffn_norm, c.rms_eps);
+                    trace("ffn_norm", li, &hs_scratch[..hidden]);
+                }
+                let down = if moe_zero_enabled() {
+                    vec![0f32; m * hidden]
+                } else {
+                    layer.ffn.forward_batch(&hs_scratch, m, hidden)?
+                };
+                trace("ffn_out", li, &down[..hidden]);
+                {
+                    let _s = profile::span(profile::Phase::FfnCombine);
+                    ops::add_assign_par(&mut xs, &down);
+                }
+                trace("l_out", li, &xs[..hidden]);
+                continue;
+            }
             // Attention, batched projections.
             let hs = {
                 let _s = profile::span(profile::Phase::AttnNorm);
@@ -333,6 +358,18 @@ impl<'a> Model<'a> {
                 trace("attn_norm", li, &hs_scratch[..hidden]);
                 &hs_scratch
             };
+
+            // The Mamba2 branch (Nemotron-H's recurrent blocks): sequential
+            // like the gated delta net, and the whole block.
+            if let Some(mamba) = layer.mixer.mamba() {
+                let projected = self.mamba_forward(li, mamba, hs, m, s)?;
+                {
+                    let _s = profile::span(profile::Phase::AttnOut);
+                    ops::add_assign_par(&mut xs, &projected);
+                }
+                trace("l_out", li, &xs[..hidden]);
+                continue;
+            }
 
             // The gated-delta-net branch (linear-attention layers): the
             // recurrence is sequential by construction, the projections stay
@@ -474,6 +511,9 @@ impl<'a> Model<'a> {
                     cpu_attn: s.decode.cpu_attn,
                 },
             )?;
+            if let Some(b) = &layer.attn_out_bias {
+                super::loader::add_bias_rows(&mut projected, b);
+            }
             if attn_zero_enabled() {
                 projected.iter_mut().for_each(|v| *v = 0.0);
             }
@@ -485,6 +525,10 @@ impl<'a> Model<'a> {
             trace("attn_output", li, &projected[..hidden]);
             ops::add_assign_slice(&mut xs, &projected);
             trace("attn_residual", li, &xs[..hidden]);
+            // A Nemotron-H attention block ends at its residual add.
+            if matches!(layer.ffn, Ffn::None) {
+                continue;
+            }
 
             // Every position has contributed its KV. For next-token
             // inference only the final row reaches the output head.
@@ -651,6 +695,7 @@ impl<'a> Model<'a> {
                     (router_raw, router.n_out)
                 }
                 Ffn::Dense { .. } => (&[][..], 0),
+                Ffn::Relu2(_) | Ffn::Relu2Moe(_) | Ffn::None => return None,
             };
             let (cache, k_off, v_off) = s.kv.gpu_view(li)?;
             // Every position still reaches the cache. On dense Q4_K
@@ -850,6 +895,7 @@ impl<'a> Model<'a> {
                         m,
                     )
                 }
+                Ffn::Relu2(_) | Ffn::Relu2Moe(_) | Ffn::None => return None,
             };
             drop(router_span);
 

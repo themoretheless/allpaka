@@ -682,7 +682,7 @@ pub(crate) async fn project_api(
     let project = app
         .projects
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .find(|p| p.id == id)
         .cloned()
@@ -715,7 +715,7 @@ pub(crate) async fn session_api(
         .clone();
     let focus_files: Vec<String> = shared
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .file_checkpoints
         .iter()
         .rev()

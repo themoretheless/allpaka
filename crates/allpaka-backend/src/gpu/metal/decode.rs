@@ -1181,6 +1181,9 @@ fn decode_steps(
 
     // The seed and all greedy results share one arena region. The last
     // step writes tok_at + steps. Only the initial delta is zeroed by CPU.
+    // SAFETY: `ensure_arenas` above sized the shared y_arena for every offset
+    // used here (x_at, tok_at, history, argmax, logits), and the GPU lock is
+    // held so no command reads these regions concurrently.
     unsafe {
         let yp = gpu.y_arena.contents() as *mut f32;
         if let Some((_, _, _, _, tok_id)) = gpu_embed {
@@ -2710,14 +2713,22 @@ fn decode_steps(
     // are within the reserved logits, argmax and history regions.
     let ptr = gpu.y_arena.contents() as *const f32;
     let out = if chain {
+        // SAFETY: the command completed and the arena lock is held; the
+        // reserved history region at `tok_at + 1` holds `steps` u32 tokens
+        // written by the chain, and `history` is a distinct Vec of that length.
         unsafe {
             std::ptr::copy_nonoverlapping(ptr.add(tok_at + 1).cast(), history.as_mut_ptr(), steps);
         }
         TokenOut::Argmax(history[steps - 1])
     } else if req.argmax {
+        // SAFETY: the reserved argmax slot at `amax_at + 128` holds a u32
+        // written by the command, and the arena is still locked.
         TokenOut::Argmax(unsafe { ptr.add(amax_at + 64 * 2).cast::<u32>().read() })
     } else {
         TokenOut::Logits(
+            // SAFETY: the reserved logits region at `out_logits_at` holds
+            // `vocab` f32 values written by the completed command; they are
+            // copied before the arena lock is released.
             unsafe { std::slice::from_raw_parts(ptr.add(out_logits_at), vocab) }.to_vec(),
         )
     };

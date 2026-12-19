@@ -154,7 +154,7 @@ async fn run(app: App, input: Request, action: &'static str) -> ApiResult<Value>
     let project = app
         .projects
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .find(|p| p.id == input.project_id)
         .cloned()

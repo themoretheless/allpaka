@@ -136,6 +136,21 @@ impl<'a> Model<'a> {
         .then_some(theta)
     }
 
+    /// The conv windows and recurrence states of the recurrent layers (gated
+    /// delta net or Mamba2), when the model has any.
+    fn new_ssm_cache(&self) -> Option<crate::kv::SsmCache> {
+        let s = self.config.ssm.as_ref()?;
+        let active: Vec<bool> = self.layers.iter().map(|l| l.mixer.is_recurrent()).collect();
+        Some(crate::kv::SsmCache::with_state_layout(
+            &active,
+            s.d_conv as usize,
+            s.conv_channels(),
+            s.dt_rank as usize,
+            s.d_state as usize,
+            self.config.ssm_state_elems(),
+        ))
+    }
+
     /// A session whose KV cache has one extra layer for the MTP block
     /// (index n_layers); plain sessions do not pay for it.
     pub fn new_session_mtp(&self, context_tokens: usize) -> Session {
@@ -146,11 +161,6 @@ impl<'a> Model<'a> {
             .map(|l| l.mixer.attn().is_some())
             .collect();
         kv_active.extend(std::iter::repeat_n(true, self.config.nextn as usize));
-        let ssm_active: Vec<bool> = self
-            .layers
-            .iter()
-            .map(|l| l.mixer.gdn().is_some())
-            .collect();
         Session {
             kv: KvCache::with_active_layers(&kv_active, self.config.kv_dim(), context_tokens),
             rope_cache: Vec::new(),
@@ -158,15 +168,7 @@ impl<'a> Model<'a> {
             #[cfg(target_os = "macos")]
             metal_rope_base: self.metal_rope_base(),
             cpu_rope: self.cpu_rope.clone(),
-            ssm: self.config.ssm.as_ref().map(|s| {
-                crate::kv::SsmCache::with_active_layers(
-                    &ssm_active,
-                    s.d_conv as usize,
-                    (s.d_inner + 2 * (s.n_group * s.d_state)) as usize,
-                    s.dt_rank as usize,
-                    s.d_state as usize,
-                )
-            }),
+            ssm: self.new_ssm_cache(),
             decode: DecodeOptions::from_env(),
         }
     }
@@ -178,11 +180,6 @@ impl<'a> Model<'a> {
             .iter()
             .map(|l| l.mixer.attn().is_some())
             .collect();
-        let ssm_active: Vec<bool> = self
-            .layers
-            .iter()
-            .map(|l| l.mixer.gdn().is_some())
-            .collect();
         Session {
             kv: KvCache::with_active_layers(&kv_active, self.config.kv_dim(), context_tokens),
             rope_cache: Vec::new(),
@@ -190,15 +187,7 @@ impl<'a> Model<'a> {
             #[cfg(target_os = "macos")]
             metal_rope_base: self.metal_rope_base(),
             cpu_rope: self.cpu_rope.clone(),
-            ssm: self.config.ssm.as_ref().map(|s| {
-                crate::kv::SsmCache::with_active_layers(
-                    &ssm_active,
-                    s.d_conv as usize,
-                    (s.d_inner + 2 * (s.n_group * s.d_state)) as usize,
-                    s.dt_rank as usize,
-                    s.d_state as usize,
-                )
-            }),
+            ssm: self.new_ssm_cache(),
             decode: DecodeOptions::from_env(),
         }
     }
@@ -211,11 +200,12 @@ impl<'a> Model<'a> {
             .count()
     }
 
-    /// Number of trunk layers with active SSM state (gated delta net).
+    /// Number of trunk layers with active SSM state (gated delta net or
+    /// Mamba2).
     pub fn ssm_layer_count(&self) -> usize {
         self.layers
             .iter()
-            .filter(|l| l.mixer.gdn().is_some())
+            .filter(|l| l.mixer.is_recurrent())
             .count()
     }
 }

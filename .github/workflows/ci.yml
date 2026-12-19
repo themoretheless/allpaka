@@ -50,10 +50,11 @@ jobs:
       - name: Cross-backend check (Metal, stub, CUDA)
         run: bash scripts/check-backends.sh
 
-      - name: cargo clippy -D warnings (workspace + CUDA cross-target)
+      - name: cargo clippy -D warnings (workspace + backend unsafe + CUDA cross-target)
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
-          cargo clippy -p allpaka-backend --target x86_64-pc-windows-msvc --features allpaka-backend/cuda -- -D warnings
+          cargo clippy -p allpaka-backend --all-targets -- -D warnings -D clippy::undocumented_unsafe_blocks
+          cargo clippy -p allpaka-backend --target x86_64-pc-windows-msvc --features allpaka-backend/cuda -- -D warnings -D clippy::undocumented_unsafe_blocks
 
       - name: cargo test --workspace
         run: cargo test --workspace

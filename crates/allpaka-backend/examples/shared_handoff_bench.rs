@@ -7,6 +7,9 @@ use std::time::Instant;
 #[cfg(target_os = "macos")]
 fn main() {
     let layout = std::alloc::Layout::from_size_align(16384, 16384).unwrap();
+    // SAFETY: the layout has a non-zero size and a power-of-two alignment; the
+    // pointer is checked for null below and only used to build slices/regions
+    // that do not outlive the allocation.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
     assert!(!ptr.is_null());
     // SAFETY: `ptr` is a non-null (asserted) `alloc_zeroed` allocation of exactly 16384 bytes at

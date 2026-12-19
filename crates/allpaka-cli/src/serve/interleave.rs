@@ -79,7 +79,10 @@ impl Gate {
 
     /// Wait for a turn.
     pub(super) fn enter(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let ticket = state.next;
         state.next += 1;
         drop(self.wait_turn(state, ticket));
@@ -87,14 +90,20 @@ impl Gate {
 
     /// End a turn.
     pub(super) fn leave(&self) {
-        self.state.lock().unwrap().serving += 1;
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .serving += 1;
         self.turn.notify_all();
     }
 
     /// End this turn and wait for the next one: anyone who asked meanwhile
     /// goes first.
     pub(super) fn pass(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.serving += 1;
         let ticket = state.next;
         state.next += 1;
@@ -126,7 +135,10 @@ impl Gate {
         greedy: bool,
         run: impl FnOnce(&[Pending]) -> Vec<std::result::Result<Next, String>>,
     ) -> Result<Next> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let id = state.next_id;
         state.next_id += 1;
         state.pending.push(Pending {
@@ -159,7 +171,10 @@ impl Gate {
                 .map(|_| Err("batched decode panicked".to_string()))
                 .collect(),
         };
-        let mut state = self.state.lock().unwrap();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut own = None;
         for (step, result) in batch.iter().zip(results) {
             if step.id == id {
@@ -260,13 +275,17 @@ static ACTIVE: StdMutex<Option<(Arc<Gate>, usize)>> = StdMutex::new(None);
 pub(super) fn active() -> Option<Arc<Gate>> {
     ACTIVE
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
         .map(|(gate, _)| Arc::clone(gate))
 }
 
 fn workers() -> usize {
-    ACTIVE.lock().unwrap().as_ref().map_or(0, |(_, n)| *n)
+    ACTIVE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .map_or(0, |(_, n)| *n)
 }
 
 /// What a worker needs to run a generation on its own: the model shared, and
@@ -304,7 +323,10 @@ fn named_free(shared: &Shared, connection: &QueuedConnection) -> bool {
             .as_str()
             .filter(|id| !id.is_empty() && id.len() <= 128)
             .is_some_and(|id| {
-                let parked = shared.sessions.lock().unwrap();
+                let parked = shared
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 parked.contains_key(id)
                     || (parked.len() < super::session::NAMED_SESSIONS_MAX
                         && !super::session::named_in_use(id))
@@ -318,7 +340,9 @@ fn named_free(shared: &Shared, connection: &QueuedConnection) -> bool {
 /// each step and `leave` when its own generation ends.
 pub(super) fn spawn(shared: Shared, connection: QueuedConnection) -> Arc<Gate> {
     let gate = {
-        let mut active = ACTIVE.lock().unwrap();
+        let mut active = ACTIVE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (gate, workers) = active.get_or_insert_with(|| (Arc::new(Gate::held()), 0));
         *workers += 1;
         Arc::clone(gate)
@@ -376,7 +400,9 @@ pub(super) fn spawn(shared: Shared, connection: QueuedConnection) -> Arc<Gate> {
 /// The worker is done: the last one stops gating; then give up its turn.
 fn finish(gate: &Arc<Gate>) {
     set_turn(None);
-    let mut active = ACTIVE.lock().unwrap();
+    let mut active = ACTIVE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((_, workers)) = active.as_mut().filter(|(g, _)| Arc::ptr_eq(g, gate)) {
         *workers -= 1;
         if *workers == 0 {
@@ -401,24 +427,37 @@ mod tests {
         let worker = std::thread::spawn(move || {
             g.enter();
             for i in 0..200 {
-                l.lock().unwrap().push(format!("w{i}"));
+                l.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(format!("w{i}"));
                 std::thread::yield_now();
                 g.pass();
             }
             g.leave();
         });
         // Let the worker queue up for its first turn.
-        while gate.state.lock().unwrap().next < 2 {
+        while gate
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .next
+            < 2
+        {
             std::thread::yield_now();
         }
         for i in 0..200 {
-            log.lock().unwrap().push(format!("m{i}"));
+            log.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(format!("m{i}"));
             std::thread::yield_now();
             gate.pass();
         }
         gate.leave();
         worker.join().unwrap();
-        let log = log.lock().unwrap().clone();
+        let log = log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let expected: Vec<String> = (0..200)
             .flat_map(|i| [format!("m{i}"), format!("w{i}")])
             .collect();
@@ -437,7 +476,13 @@ mod tests {
         });
         // Wait until worker queues for ticket 1, then hand it the turn so it
         // submits a pending step and returns control to us.
-        while gate.state.lock().unwrap().next < 2 {
+        while gate
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .next
+            < 2
+        {
             std::thread::yield_now();
         }
         gate.pass();

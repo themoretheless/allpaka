@@ -26,6 +26,9 @@ fn q8_bytes(n_out: usize, n_in: usize) -> usize {
 fn dense_q4k_shapes_report_effective_bandwidth() {
     let len: usize = 640 << 20;
     let layout = std::alloc::Layout::from_size_align(len, PAGE).unwrap();
+    // SAFETY: the layout has a non-zero size and a power-of-two alignment; the
+    // pointer is checked for null below and only used to build slices/regions
+    // that do not outlive the allocation.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
     assert!(!ptr.is_null());
     // SAFETY: `ptr` is from `alloc_zeroed`, so every byte is initialised. `ptr` is non-null

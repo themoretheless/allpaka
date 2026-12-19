@@ -1259,3 +1259,71 @@ fn trace_scan_stage() {
     }
     std::fs::remove_dir_all(&base).ok();
 }
+
+/// One unreadable trace must not take the store down with it: recovery is
+/// called at startup and a listing reads every file, so a corrupt or oversized
+/// record would otherwise block the whole application or its trace page.
+#[test]
+fn a_corrupt_or_oversized_trace_does_not_block_recovery_or_listing() {
+    let base = std::env::temp_dir().join(format!("allpaka-tracebad-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    let base = base.canonicalize().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let store = Store::new(&base).unwrap();
+        let trace = store.begin("ses-bad", "proj").unwrap();
+        let mut root = trace.span("turn", "turn", None);
+        root.finish("completed", &serde_json::json!({}));
+        let good = trace.id();
+        let dir = base.join("observability/traces");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("trace-1-corrupt.json"), b"{not json").unwrap();
+        let huge = dir.join("trace-2-huge.json");
+        std::fs::File::create(&huge)
+            .unwrap()
+            .set_len(MAX_TRACE_BYTES + 1)
+            .unwrap();
+
+        store.recover().unwrap();
+        assert!(store.trace_record_json(&good).is_ok());
+        let rows = store.scan(&Search::default()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, good);
+    });
+    std::fs::remove_dir_all(&base).ok();
+}
+
+/// A directory that grew past the retention budget must not keep the
+/// application from starting. Recovery stops at the budget; the trace page
+/// keeps reporting that retention is required.
+#[test]
+fn recovery_stops_at_the_retention_limit_instead_of_failing_startup() {
+    let base = std::env::temp_dir().join(format!("allpaka-tracelimit-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    let base = base.canonicalize().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let store = Store::new(&base).unwrap();
+        let trace = store.begin("ses-limit", "proj").unwrap();
+        let mut root = trace.span("turn", "turn", None);
+        root.finish("completed", &serde_json::json!({}));
+        let good = trace.id();
+        let dir = base.join("observability/traces");
+        for index in 0..5 {
+            std::fs::File::create(dir.join(format!("trace-9{index}-huge.json")))
+                .unwrap()
+                .set_len(14 * 1024 * 1024)
+                .unwrap();
+        }
+
+        store.recover().unwrap();
+        assert!(store.trace_record_json(&good).is_ok());
+    });
+    std::fs::remove_dir_all(&base).ok();
+}

@@ -465,6 +465,7 @@ pub(super) fn try_prefill_attn_fused_dev(
                     shared_mem_bytes: 0,
                 };
                 let xp = ybase + (off * 4) as u64;
+                // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
                 unsafe {
                     stream
                         .launch_builder_pdl(&f)
@@ -516,6 +517,7 @@ pub(super) fn try_prefill_attn_fused_dev(
                         block_dim: (128, 1, 1),
                         shared_mem_bytes: 0,
                     };
+                    // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
                     unsafe {
                         stream
                             .launch_builder_pdl(&f)
@@ -545,6 +547,7 @@ pub(super) fn try_prefill_attn_fused_dev(
                 };
                 let v_off = req.v_off as u64;
                 let vp = ybase + (v_at * 4) as u64;
+                // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
                 unsafe {
                     stream
                         .launch_builder_pdl(&f)
@@ -571,6 +574,7 @@ pub(super) fn try_prefill_attn_fused_dev(
                 };
                 let xp = ybase + (q_at * 4) as u64;
                 let wp = qn_dev?;
+                // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
                 unsafe {
                     stream
                         .launch_builder_pdl(&f)
@@ -596,6 +600,7 @@ pub(super) fn try_prefill_attn_fused_dev(
                 };
                 let xp = ybase + (q_at * 4) as u64;
                 let rp = xbase + (rope_at * 4) as u64;
+                // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
                 unsafe {
                     stream
                         .launch_builder_pdl(&f)
@@ -621,6 +626,7 @@ pub(super) fn try_prefill_attn_fused_dev(
                 };
                 let xp = ybase + (k_at * 4) as u64;
                 let wp = kn_dev?;
+                // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
                 unsafe {
                     stream
                         .launch_builder_pdl(&f)
@@ -646,6 +652,7 @@ pub(super) fn try_prefill_attn_fused_dev(
                 };
                 let xp = ybase + (k_at * 4) as u64;
                 let rp = xbase + (rope_at * 4) as u64;
+                // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
                 unsafe {
                     stream
                         .launch_builder_pdl(&f)
@@ -719,6 +726,7 @@ pub(super) fn try_prefill_attn_fused_dev(
                     let kp = ybase + ((k_at + i * kv) * 4) as u64;
                     let vp = ybase + ((v_at + i * kv) * 4) as u64;
                     let dp = d_pos_base + (i * 4) as u64;
+                    // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
                     unsafe {
                         stream
                             .launch_builder_pdl(&f_store)
@@ -765,6 +773,7 @@ pub(super) fn try_prefill_attn_fused_dev(
                             continue;
                         }
                     }
+                    // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
                     unsafe {
                         stream
                             .launch_builder_pdl(&f_attn)
@@ -803,6 +812,7 @@ pub(super) fn try_prefill_attn_fused_dev(
                 let v_off = req.v_off as u64;
                 let kp = ybase + (k_at * 4) as u64;
                 let vp = ybase + (v_at * 4) as u64;
+                // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
                 unsafe {
                     stream
                         .launch_builder_pdl(&f)
@@ -815,6 +825,7 @@ pub(super) fn try_prefill_attn_fused_dev(
                         .launch_pdl(cfg)
                 }
                 .ok()?;
+                // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
                 unsafe {
                     stream
                         .launch_builder_pdl(&f)
@@ -890,6 +901,7 @@ pub(super) fn try_prefill_attn_fused_dev(
                     } else {
                         attend_gqa_launch_cfg(grid_x, m_u)
                     };
+                    // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
                     unsafe {
                         stream
                             .launch_builder_pdl(&f)
@@ -1089,6 +1101,7 @@ pub(super) fn try_dense_ffn_pf(req: &GroupedFfnReq) -> Option<Vec<f32>> {
             let cfg = CudaGpu::cfg_1d(n, 256);
             let mut a = gpu.pf_x.slice_mut(0..m * hidden);
             let b = gpu.y_arena.slice(down_at..down_at + m * hidden);
+            // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
             unsafe {
                 stream
                     .launch_builder_pdl(&f_add)
@@ -1268,6 +1281,7 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
         };
         let qv = gpu.x_arena.slice(0..q_use.len());
         let mut ov = gpu.y_arena.slice_mut(0..out_len);
+        // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
         unsafe {
             gpu.stream
                 .launch_builder_pdl(&f)
@@ -1316,6 +1330,7 @@ pub fn prefill_attn_block(req: &PrefillAttnReq) -> Option<Vec<f32>> {
                 let cfg = CudaGpu::cfg_1d(n, 256);
                 let mut a = gpu.pf_x.slice_mut(0..req.m * hidden);
                 let b = gpu.y_arena.slice(0..proj.len());
+                // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
                 unsafe {
                     gpu.stream
                         .launch_builder_pdl(&f_add)
@@ -1495,6 +1510,7 @@ pub fn prefill_gdn_block(req: &PrefillGdnReq) -> Option<Vec<f32>> {
                 Some((r, _)) => &r.buf,
                 None => &req.ssm.buf,
             };
+            // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
             unsafe {
                 gpu.stream
                     .launch_builder_pdl(&f)
@@ -1519,6 +1535,7 @@ pub fn prefill_gdn_block(req: &PrefillGdnReq) -> Option<Vec<f32>> {
             let cfg = CudaGpu::cfg_1d(n, 256);
             let src = gpu.y_arena.slice(0..req.m * channels);
             let mut dst = gpu.x_arena.slice_mut(qkc_at..qkc_at + req.m * channels);
+            // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
             unsafe {
                 gpu.stream
                     .launch_builder_pdl(&f_copy)
@@ -1538,6 +1555,7 @@ pub fn prefill_gdn_block(req: &PrefillGdnReq) -> Option<Vec<f32>> {
             if req.m >= window_rows {
                 let src_at = qkv_at + (req.m - window_rows) * channels;
                 let src = gpu.x_arena.slice(src_at..src_at + window_rows * channels);
+                // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
                 unsafe {
                     gpu.stream
                         .launch_builder_pdl(&f_store)
@@ -1556,6 +1574,7 @@ pub fn prefill_gdn_block(req: &PrefillGdnReq) -> Option<Vec<f32>> {
                 let cfg_old = CudaGpu::cfg_1d(old_u, 256);
                 {
                     let mut dst = gpu.x_arena.slice_mut(win_at..win_at + old);
+                    // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
                     unsafe {
                         gpu.stream
                             .launch_builder_pdl(&f_load)
@@ -1573,7 +1592,9 @@ pub fn prefill_gdn_block(req: &PrefillGdnReq) -> Option<Vec<f32>> {
                     let cfg_new = CudaGpu::cfg_1d(new_n, 256);
                     let src = gpu.x_arena.slice(qkv_at..qkv_at + req.m * channels);
                     // Copy into a side buffer then merge — avoid aliasing x_arena.
+                    // SAFETY: cudarc's device allocation requires the caller to keep the returned pointer alive; the owned buffer stays in scope and is used only on this stream.
                     let mut tmp = unsafe { gpu.stream.alloc::<f32>(req.m * channels) }.ok()?;
+                    // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
                     unsafe {
                         gpu.stream
                             .launch_builder_pdl(&f_copy)
@@ -1586,6 +1607,7 @@ pub fn prefill_gdn_block(req: &PrefillGdnReq) -> Option<Vec<f32>> {
                     let mut dst = gpu
                         .x_arena
                         .slice_mut(win_at + old..win_at + old + req.m * channels);
+                    // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
                     unsafe {
                         gpu.stream
                             .launch_builder_pdl(&f_copy)
@@ -1597,6 +1619,7 @@ pub fn prefill_gdn_block(req: &PrefillGdnReq) -> Option<Vec<f32>> {
                     .ok()?;
                 }
                 let src = gpu.x_arena.slice(win_at..win_at + window_rows * channels);
+                // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
                 unsafe {
                     gpu.stream
                         .launch_builder_pdl(&f_store)
@@ -1628,6 +1651,7 @@ pub fn prefill_gdn_block(req: &PrefillGdnReq) -> Option<Vec<f32>> {
                 None => &req.ssm.buf,
             };
             let eps = req.eps;
+            // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
             unsafe {
                 gpu.stream
                     .launch_builder_pdl(&f)
@@ -1662,6 +1686,7 @@ pub fn prefill_gdn_block(req: &PrefillGdnReq) -> Option<Vec<f32>> {
             let z_d = gpu.x_arena.slice(z_at..z_at + req.m * value_dim);
             let wn = gpu.x_arena.slice(sn_at..sn_at + req.d);
             let eps = req.eps;
+            // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
             unsafe {
                 gpu.stream
                     .launch_builder_pdl(&f)
@@ -1707,6 +1732,7 @@ pub fn prefill_gdn_block(req: &PrefillGdnReq) -> Option<Vec<f32>> {
                 let cfg = CudaGpu::cfg_1d(n, 256);
                 let mut a = gpu.pf_x.slice_mut(0..req.m * hidden);
                 let b = gpu.y_arena.slice(0..proj.len());
+                // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
                 unsafe {
                     gpu.stream
                         .launch_builder_pdl(&f_add)

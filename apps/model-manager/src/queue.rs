@@ -68,7 +68,10 @@ struct Events {
 }
 impl Events {
     fn send(&self, event: Event) {
-        let mut events = self.pending.lock().unwrap();
+        let mut events = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match &event {
             Event::Resident(_) => events.retain(|e| !matches!(e, Event::Resident(_))),
             Event::Status { id, .. } => events.retain(|e| {
@@ -117,7 +120,13 @@ impl Queue {
     }
 
     pub fn drain(&self) -> VecDeque<Event> {
-        std::mem::take(&mut *self.events.pending.lock().unwrap())
+        std::mem::take(
+            &mut *self
+                .events
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     #[cfg(test)]
@@ -125,9 +134,14 @@ impl Queue {
         let (mut pending, _) = self
             .events
             .changed
-            .wait_timeout_while(self.events.pending.lock().unwrap(), timeout, |events| {
-                events.is_empty()
-            })
+            .wait_timeout_while(
+                self.events
+                    .pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                timeout,
+                |events| events.is_empty(),
+            )
             .unwrap();
         pending.pop_front()
     }
@@ -317,13 +331,19 @@ mod tests {
             }));
         }
         {
-            let items = events.pending.lock().unwrap();
+            let items = events
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             assert_eq!(items.len(), 3);
             assert!(matches!(&items[1], Event::Status { bytes: 3000, .. }));
             assert!(matches!(&items[2], Event::Resident(Server::Offline)));
         }
         events.send(transfer(3000, Status::Paused));
-        let items = events.pending.lock().unwrap();
+        let items = events
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(items.len(), 3);
         assert!(matches!(
             &items[0],

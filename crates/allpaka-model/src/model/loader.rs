@@ -4,11 +4,13 @@ use super::moe::RoutingPolicy;
 use super::Mixer;
 use super::{
     gdn::GdnLayer,
+    mamba::MambaLayer,
     moe::{Ffn, SharedFfn},
     mtp::MtpLayer,
+    relu2::{Relu2Mlp, Relu2Moe},
     AttnBias, AttnWeights, Layer, Model,
 };
-use crate::config::{Config, MoeConfig};
+use crate::config::{meta_u32_at, Config, MoeConfig};
 use crate::error::{bail, Context, Result};
 use allpaka_backend::{ops, quantmat::QuantMat};
 use allpaka_gguf::GgufFile;
@@ -110,6 +112,15 @@ impl<'a> Model<'a> {
         let to_neox = to_neox.as_deref();
         let mut layers = Vec::with_capacity(end - first);
         for i in first as u32..end as u32 {
+            if config.architecture.single_op_blocks() {
+                layers.push(nemotron_h_layer(
+                    f,
+                    i as usize,
+                    &config,
+                    &mut owned_weights,
+                )?);
+                continue;
+            }
             let name = |part: &str| format!("blk.{i}.{part}.weight");
             // GLM calls the pre-FFN norm "post_attention_norm" (Gemma has
             // both: there it is the post-attention sandwich norm).
@@ -171,6 +182,7 @@ impl<'a> Model<'a> {
                     )?)
                 },
                 bias,
+                attn_out_bias: None,
                 // Only full-attention layers carry q/k norms (qwen35moe's
                 // GDN layers have none), hence the !is_gdn guard.
                 q_norm: qk_norm(f, &name("attn_q_norm"), &config, !is_gdn)?,
@@ -245,7 +257,13 @@ impl<'a> Model<'a> {
             None
         };
 
-        let token_path_decline = super::decode::token_path_decline(&layers);
+        let token_path_decline = if config.architecture.single_op_blocks() {
+            // No whole-token kernel knows a block of one operator, Mamba2 or
+            // the ReLU^2 FFNs.
+            Some("Nemotron-H blocks run on the per-layer path")
+        } else {
+            super::decode::token_path_decline(&layers)
+        };
         let (rope_inv_freq, cpu_rope) = rope_inv_freq_with_factors(f, &config)?;
         let model = Model {
             embd: if first == 0 {
@@ -285,6 +303,242 @@ impl<'a> Model<'a> {
         };
         Ok(model)
     }
+}
+
+/// One Nemotron-H block. What it is follows from the tensors it carries: a
+/// Mamba2 mixer (`ssm_in`), attention (`attn_q`), routed experts
+/// (`ffn_gate_inp`) or a plain MLP (`ffn_up`). Every kind sits behind the
+/// block's `attn_norm`, the only norm it has.
+fn nemotron_h_layer<'a>(
+    f: &'a GgufFile,
+    i: usize,
+    config: &Config,
+    owned_weights: &mut Vec<Box<[f32]>>,
+) -> Result<Layer<'a>> {
+    let name = |part: &str| format!("blk.{i}.{part}.weight");
+    let has = |part: &str| f.tensor(&name(part)).is_some();
+    let hidden = config.hidden as usize;
+    let norm = norm_vec(f, &name("attn_norm"), hidden)?;
+    let mut layer = Layer {
+        attn_norm: Vec::new(),
+        // Raw norm bytes feed the fused GPU paths, which these blocks never
+        // take; leaving them empty keeps every such path declining.
+        attn_norm_raw: &[],
+        ffn_norm_raw: &[],
+        mixer: Mixer::None,
+        bias: None,
+        attn_out_bias: None,
+        q_norm: None,
+        k_norm: None,
+        ffn_norm: Vec::new(),
+        ffn: Ffn::None,
+        post_attn_norm: None,
+        post_ffn_norm: None,
+        post_attn_norm_raw: &[],
+        post_ffn_norm_raw: &[],
+        window: None,
+    };
+    if has("ssm_in") {
+        layer.attn_norm = norm;
+        layer.mixer = Mixer::Mamba2(mamba_layer(f, i, config)?);
+    } else if has("attn_q") {
+        layer.attn_norm = norm;
+        layer.mixer = Mixer::Attention(attn_weights(f, &name, config, None, owned_weights)?);
+        // Each projection bias is optional on its own; a missing one is zero.
+        let bias = |part: &str, len: usize| -> Result<(Vec<f32>, &'a [u8])> {
+            let tensor = format!("blk.{i}.{part}.bias");
+            if f.tensor(&tensor).is_some() {
+                bias_vec_raw(f, &tensor, len)
+            } else {
+                Ok((vec![0.0; len], &[]))
+            }
+        };
+        let has_bias = |part: &str| f.tensor(&format!("blk.{i}.{part}.bias")).is_some();
+        if has_bias("attn_q") || has_bias("attn_k") || has_bias("attn_v") {
+            layer.bias = Some(AttnBias {
+                q: bias("attn_q", config.q_dim())?,
+                k: bias("attn_k", config.kv_dim())?,
+                v: bias("attn_v", config.kv_dim())?,
+            });
+        }
+        if has_bias("attn_output") {
+            layer.attn_out_bias = Some(norm_vec(f, &format!("blk.{i}.attn_output.bias"), hidden)?);
+        }
+    } else if has("ffn_gate_inp") {
+        layer.ffn_norm = norm;
+        layer.ffn = Ffn::Relu2Moe(relu2_moe(f, i, config)?);
+    } else if has("ffn_up") {
+        layer.ffn_norm = norm;
+        layer.ffn = Ffn::Relu2(relu2_mlp(f, i, "ffn_up", "ffn_down", hidden, true)?);
+    } else {
+        bail!("blk.{i} carries no Mamba2, attention or feed-forward tensors");
+    }
+    Ok(layer)
+}
+
+/// The Mamba2 mixer of one Nemotron-H block.
+fn mamba_layer<'a>(f: &'a GgufFile, i: usize, config: &Config) -> Result<MambaLayer<'a>> {
+    let name = |part: &str| format!("blk.{i}.{part}.weight");
+    let s = config
+        .ssm
+        .as_ref()
+        .context("a Mamba2 block without ssm.* metadata")?;
+    let hidden = config.hidden as usize;
+    let d_inner = s.d_inner as usize;
+    let n_head = s.dt_rank as usize;
+    let channels = s.conv_channels();
+    let d_conv = s.d_conv as usize;
+
+    // `[d_conv, channels]` in the file: a channel's taps are contiguous,
+    // oldest first. Transposed so each tap is one contiguous row instead.
+    let conv_name = name("ssm_conv1d");
+    let conv = f
+        .tensor(&conv_name)
+        .with_context(|| format!("GGUF has no tensor {conv_name:?}"))?;
+    if conv.dims != [d_conv as u64, channels as u64] {
+        bail!(
+            "tensor {conv_name:?} has shape {:?}, expected [{d_conv}, {channels}]",
+            conv.dims
+        );
+    }
+    let conv1d = f.dequant(conv)?;
+    let mut conv1d_t = vec![0.0f32; d_conv * channels];
+    for ch in 0..channels {
+        for j in 0..d_conv {
+            conv1d_t[j * channels + ch] = conv1d[ch * d_conv + j];
+        }
+    }
+    let conv_bias = format!("blk.{i}.ssm_conv1d.bias");
+    Ok(MambaLayer {
+        w_in: qmat(f, &name("ssm_in"), d_inner + channels + n_head, hidden)?,
+        conv1d_t,
+        conv_bias: if f.tensor(&conv_bias).is_some() {
+            norm_vec(f, &conv_bias, channels)?
+        } else {
+            vec![0.0; channels]
+        },
+        dt_bias: norm_vec(f, &format!("blk.{i}.ssm_dt.bias"), n_head)?,
+        // ssm_a and ssm_d are the rare tensors with no `.weight` suffix.
+        a: norm_vec(f, &format!("blk.{i}.ssm_a"), n_head)?,
+        d: norm_vec(f, &format!("blk.{i}.ssm_d"), n_head)?,
+        norm: norm_vec(f, &name("ssm_norm"), d_inner)?,
+        w_out: qmat(f, &name("ssm_out"), hidden, d_inner)?,
+    })
+}
+
+/// A gateless ReLU^2 MLP `n_in -> width -> n_in`, its width read from the
+/// up projection. `biased` admits the optional `.bias` pair of the dense
+/// block; the shared expert of a routed block has none.
+fn relu2_mlp<'a>(
+    f: &'a GgufFile,
+    i: usize,
+    up: &str,
+    down: &str,
+    n_in: usize,
+    biased: bool,
+) -> Result<Relu2Mlp<'a>> {
+    let up_name = format!("blk.{i}.{up}.weight");
+    let width = f
+        .tensor(&up_name)
+        .with_context(|| format!("GGUF has no tensor {up_name:?}"))?
+        .dims
+        .get(1)
+        .copied()
+        .with_context(|| format!("tensor {up_name:?} is not a matrix"))? as usize;
+    let bias = |part: &str, len: usize| -> Result<Option<Vec<f32>>> {
+        let tensor = format!("blk.{i}.{part}.bias");
+        if biased && f.tensor(&tensor).is_some() {
+            Ok(Some(norm_vec(f, &tensor, len)?))
+        } else {
+            Ok(None)
+        }
+    };
+    Ok(Relu2Mlp {
+        up: qmat(f, &up_name, width, n_in)?,
+        down: qmat(f, &format!("blk.{i}.{down}.weight"), n_in, width)?,
+        up_bias: bias(up, width)?,
+        down_bias: bias(down, n_in)?,
+    })
+}
+
+/// The routed block of one Nemotron-H layer. The experts' input width and
+/// FFN width come from the stacked tensors rather than the metadata: Puzzle
+/// models size every block differently, and a latent projection narrows
+/// what the experts see.
+fn relu2_moe<'a>(f: &'a GgufFile, i: usize, config: &Config) -> Result<Relu2Moe<'a>> {
+    let name = |part: &str| format!("blk.{i}.{part}.weight");
+    let moe = config
+        .moe
+        .as_ref()
+        .with_context(|| format!("blk.{i} is routed but the file declares no experts"))?;
+    let hidden = config.hidden as usize;
+    let n_expert = moe.n_expert as usize;
+    let up_name = name("ffn_up_exps");
+    let up = f
+        .tensor(&up_name)
+        .with_context(|| format!("GGUF has no tensor {up_name:?}"))?;
+    if up.dims.len() != 3 {
+        bail!(
+            "tensor {up_name:?} has shape {:?}, expected 3 dims",
+            up.dims
+        );
+    }
+    let (width, expert_ffn) = (up.dims[0] as usize, up.dims[1] as usize);
+    let latent = |part: &str, n_out: usize, n_in: usize| -> Result<Option<QuantMat<'a>>> {
+        if f.tensor(&name(part)).is_some() {
+            Ok(Some(qmat(f, &name(part), n_out, n_in)?))
+        } else {
+            Ok(None)
+        }
+    };
+    let latent_down = latent("ffn_latent_down", width, hidden)?;
+    let latent_up = latent("ffn_latent_up", hidden, width)?;
+    if width != hidden && (latent_down.is_none() || latent_up.is_none()) {
+        bail!(
+            "blk.{i}: experts are {width} wide in a {hidden}-wide model \
+             without both latent projections"
+        );
+    }
+    let arch = f.architecture();
+    let n_used = meta_u32_at(f, &format!("{arch}.expert_used_count"), i)
+        .filter(|&n| n > 0)
+        .unwrap_or(moe.n_used) as usize;
+    if n_used > n_expert {
+        bail!("blk.{i} uses {n_used} of {n_expert} experts, which makes no sense");
+    }
+    let select_bias = format!("blk.{i}.exp_probs_b.bias");
+    Ok(Relu2Moe {
+        router: qmat(f, &name("ffn_gate_inp"), n_expert, hidden)?,
+        select_bias: if f.tensor(&select_bias).is_some() {
+            Some(norm_vec(f, &select_bias, n_expert)?)
+        } else {
+            None
+        },
+        latent_down,
+        latent_up,
+        up_exps: qmat3(f, &up_name, expert_ffn, width, n_expert)?,
+        down_exps: qmat3(f, &name("ffn_down_exps"), width, expert_ffn, n_expert)?,
+        shared: if f.tensor(&name("ffn_up_shexp")).is_some() {
+            Some(relu2_mlp(
+                f,
+                i,
+                "ffn_up_shexp",
+                "ffn_down_shexp",
+                hidden,
+                false,
+            )?)
+        } else {
+            None
+        },
+        routing: RoutingPolicy {
+            gating: moe.gating,
+            weights_norm: moe.weights_norm,
+            weights_scale: moe.weights_scale,
+            n_used,
+        },
+        expert_ffn,
+        width,
+    })
 }
 
 /// The stacked-expert weights of one MoE layer.

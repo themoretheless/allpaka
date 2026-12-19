@@ -107,7 +107,9 @@ impl Drop for Region {
 /// Gated-delta-net per-layer state (qwen35moe): the depthwise-conv window
 /// (d_conv-1 previous qkv rows per layer) and the deltanet recurrence state
 /// (dt_rank matrices of d_state x d_state). Only present when the model has
-/// linear-attention layers. Plain f32 in one page-aligned allocation, so the
+/// linear-attention layers. Nemotron-H's Mamba2 layers keep the same pair,
+/// a conv window and a recurrence state of their own size
+/// ([`SsmCache::with_state_layout`]). Plain f32 in one page-aligned allocation, so the
 /// GPU decode kernels read and update it in place (same trick as the KV
 /// cache): CPU prefill and GPU decode share the memory, no copies at the
 /// boundary.
@@ -133,6 +135,9 @@ pub struct SsmCache {
     pub d_conv: usize,
     pub dt_rank: usize,
     pub d_state: usize,
+    /// Recurrence state floats of one layer: `dt_rank * d_state * d_state`
+    /// for a gated delta net, `d_inner * d_state` for Mamba2.
+    state_per_layer: usize,
 }
 
 impl SsmCache {
@@ -158,6 +163,27 @@ impl SsmCache {
         dt_rank: usize,
         d_state: usize,
     ) -> Self {
+        Self::with_state_layout(
+            active,
+            d_conv,
+            conv_channels,
+            dt_rank,
+            d_state,
+            dt_rank * d_state * d_state,
+        )
+    }
+
+    /// As [`Self::with_active_layers`], for a recurrence whose per-layer
+    /// state is not the gated delta net's `dt_rank` square matrices: Mamba2
+    /// keeps one `d_state` vector per inner channel.
+    pub fn with_state_layout(
+        active: &[bool],
+        d_conv: usize,
+        conv_channels: usize,
+        dt_rank: usize,
+        d_state: usize,
+        state_per_layer: usize,
+    ) -> Self {
         let mut slot_map = Vec::with_capacity(active.len());
         let mut n_active = 0usize;
         for &is_active in active {
@@ -170,7 +196,7 @@ impl SsmCache {
         }
         let n_slots = n_active.max(1);
         let conv_elems = n_slots * (d_conv - 1) * conv_channels;
-        let state_elems = n_slots * dt_rank * d_state * d_state;
+        let state_elems = n_slots * state_per_layer;
         let store = Region::zeroed((conv_elems + state_elems) * 2);
         // SAFETY: `shared` is declared before `store` in `SsmCache`, so
         // `shared` is dropped before `store` frees the allocation.
@@ -188,7 +214,14 @@ impl SsmCache {
             d_conv,
             dt_rank,
             d_state,
+            state_per_layer,
         }
+    }
+
+    /// Recurrence state floats one layer keeps.
+    #[inline]
+    pub fn state_per_layer(&self) -> usize {
+        self.state_per_layer
     }
 
     #[inline]
@@ -398,7 +431,7 @@ impl SsmCache {
         self.slots_armed?;
         let slot = self.slot_of(li);
         let n_conv = (self.d_conv - 1) * self.conv_channels;
-        let n_state = self.dt_rank * self.d_state * self.d_state;
+        let n_state = self.state_per_layer;
         let conv_off = slot * n_conv;
         let state_off = self.conv_elems + slot * n_state;
         let total = self.total_elems();
@@ -454,10 +487,11 @@ impl SsmCache {
         &mut self.conv_all_mut()[at..at + n]
     }
 
-    /// This layer's deltanet state, `dt_rank * d_state * d_state`.
+    /// This layer's recurrence state: `dt_rank * d_state * d_state` for a
+    /// gated delta net, `d_inner * d_state` for Mamba2.
     pub fn state_layer(&mut self, layer: usize) -> &mut [f32] {
         let slot = self.slot_of(layer);
-        let n = self.dt_rank * self.d_state * self.d_state;
+        let n = self.state_per_layer;
         let at = slot * n;
         &mut self.state_all_mut()[at..at + n]
     }
@@ -477,7 +511,7 @@ impl SsmCache {
     /// Element offset of a layer's deltanet state inside the region.
     pub fn state_off(&self, layer: usize) -> usize {
         let slot = self.slot_of(layer);
-        self.conv_elems + slot * self.dt_rank * self.d_state * self.d_state
+        self.conv_elems + slot * self.state_per_layer
     }
 
     /// Element offset of a layer's conv window inside the region.

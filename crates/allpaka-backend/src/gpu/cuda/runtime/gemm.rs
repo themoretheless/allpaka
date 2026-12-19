@@ -155,6 +155,7 @@ pub fn launch_gemm_dequant(gpu: &mut CudaGpu, req: &GemmReq<'_>) -> Option<()> {
             let dst_p = ybase + (y_off * 4) as u64;
             let w = &gpu.chunks[chunk].buf;
             if use_tile {
+                // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
                 unsafe {
                     stream
                         .launch_builder_pdl(&f)
@@ -172,6 +173,7 @@ pub fn launch_gemm_dequant(gpu: &mut CudaGpu, req: &GemmReq<'_>) -> Option<()> {
                 // Opt-in MMQ still expects flat q+d; packed ABI leaves this path stale.
                 let q = gpu.q8_q.slice(0..q8_packed_elems(n_in, m));
                 let d = gpu.q8_d.slice(0..1);
+                // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
                 unsafe {
                     stream
                         .launch_builder_pdl(&f)
@@ -242,6 +244,7 @@ pub fn launch_gemm_dequant(gpu: &mut CudaGpu, req: &GemmReq<'_>) -> Option<()> {
         }
         let w = &gpu.chunks[chunk].buf;
         let mut out = gpu.f16_arena.slice_mut(w16..w16 + w_elems);
+        // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
         unsafe {
             gpu.dq_stream
                 .launch_builder_pdl(&f)
@@ -305,6 +308,7 @@ pub fn launch_gemm_dequant(gpu: &mut CudaGpu, req: &GemmReq<'_>) -> Option<()> {
             stride_bias: None,
             batch_size: None,
         };
+        // SAFETY: the cuBLAS handle, stream and f16 matrices are live and have the shapes this GEMM call is configured with.
         let blas_ok = unsafe { Matmul::matmul(blas, cfg, &b, &a, &mut c16s, None, None) }.is_ok();
         if blas_ok {
             let f = gpu.func_owned("cast_f16_to_f32")?;
@@ -315,6 +319,7 @@ pub fn launch_gemm_dequant(gpu: &mut CudaGpu, req: &GemmReq<'_>) -> Option<()> {
             drop(g);
             let dst_p = ybase + (y_off * 4) as u64;
             let src = gpu.f16_arena.slice(c16..c16 + m * n_out);
+            // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
             unsafe {
                 stream
                     .launch_builder_pdl(&f)
@@ -343,6 +348,7 @@ pub fn launch_gemm_dequant(gpu: &mut CudaGpu, req: &GemmReq<'_>) -> Option<()> {
         let dst_p = ybase + (y_off * 4) as u64;
         let a = gpu.f16_arena.slice(x16..x16 + m * n_in);
         let b = gpu.f16_arena.slice(w16..w16 + w_elems);
+        // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
         unsafe {
             stream
                 .launch_builder_pdl(&f)

@@ -558,7 +558,9 @@ mod tests {
         assert_eq!(entered["entered"], true);
         assert_eq!(entered["project_id"], "wt-wt-iso");
         {
-            let guard = shared.lock().unwrap();
+            let guard = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             assert_eq!(guard.settings.project_id, "wt-wt-iso");
             assert!(guard.working_dir.is_none());
             assert!(guard.worktree_return.is_some());
@@ -577,7 +579,9 @@ mod tests {
         assert_eq!(exited["restored_project_id"], "default");
         assert_eq!(exited["removed"], true);
         {
-            let guard = shared.lock().unwrap();
+            let guard = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             assert_eq!(guard.settings.project_id, "default");
             assert_eq!(guard.working_dir.as_deref(), Some("sub"));
             assert!(guard.worktree_return.is_none());

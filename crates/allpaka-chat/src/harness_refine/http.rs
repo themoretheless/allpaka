@@ -41,8 +41,7 @@ pub(crate) async fn start_api(
         }
         let session = app
             .sessions
-            .lock()
-            .unwrap()
+            .lock().unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&request.session_id)
             .map(|(s, _)| s.clone())
             .ok_or_else(|| error(StatusCode::NOT_FOUND, "Conversation not found"))?;
@@ -231,7 +230,7 @@ pub(crate) async fn fit_preview_api(
         let project_id = app
             .sessions
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&request.session_id)
             .and_then(|(session, _)| {
                 session

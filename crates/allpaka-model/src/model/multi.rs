@@ -28,12 +28,14 @@ use anyhow::{bail, Result};
 
 impl Model<'_> {
     /// Whether `forward_multi` can batch this model: dense attention layers
-    /// only (the gated-delta-net recurrence keeps one state per session and
-    /// is not batched here).
+    /// only (the gated-delta-net and Mamba2 recurrences keep one state per
+    /// session and are not batched here, and Nemotron-H's blocks of one
+    /// operator are not the attention-plus-FFN layer this path walks).
     pub fn supports_multi(&self) -> bool {
         self.layer_start == 0
             && self.config.gemma.is_none()
-            && self.layers.iter().all(|l| l.mixer.gdn().is_none())
+            && !self.config.architecture.single_op_blocks()
+            && self.layers.iter().all(|l| l.mixer.attn().is_some())
     }
 
     /// Consume `tokens[i]` in `sessions[i]` for every i, as one batched step;

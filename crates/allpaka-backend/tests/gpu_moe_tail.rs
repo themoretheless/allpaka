@@ -821,8 +821,12 @@ fn grouped_tail_stores_match_conservative_barriers() {
             let compare = |label: &str, actual: &BufferRef, expected: &BufferRef| {
                 // SAFETY: both commands completed and each output includes 64 guard words.
                 let words = rows * no as usize + 64;
+                // SAFETY: `actual` is a completed shared buffer of at least
+                // `words` f32 values.
                 let a =
                     unsafe { std::slice::from_raw_parts(actual.contents().cast::<f32>(), words) };
+                // SAFETY: `expected` is a completed shared buffer of at least
+                // `words` f32 values.
                 let b =
                     unsafe { std::slice::from_raw_parts(expected.contents().cast::<f32>(), words) };
                 for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
@@ -2102,9 +2106,12 @@ fn attend_mm_db_variants_are_bit_identical() {
             out
         });
 
+        // SAFETY: the command completed and `outputs[0]` is a shared buffer of
+        // `n_rows * q_dim` f32 values.
         let a_slice = unsafe {
             std::slice::from_raw_parts(outputs[0].contents().cast::<f32>(), n_rows * q_dim)
         };
+        // SAFETY: the second output has the same reserved size.
         let b_slice = unsafe {
             std::slice::from_raw_parts(outputs[1].contents().cast::<f32>(), n_rows * q_dim)
         };
@@ -2176,6 +2183,8 @@ fn attend_mm_db_variants_are_bit_identical() {
     let fq_outputs = ["attend_mm_fq", "attend_mm_fq_db"].map(|kname| {
         let kv_buf = buffer(kv_init_f16.as_ptr().cast(), (kv_init_f16.len() * 2) as u64);
         let sync = device.new_buffer(256, MTLResourceOptions::StorageModeShared);
+        // SAFETY: `sync` was just allocated with 256 bytes of shared memory and
+        // is not bound to any command buffer yet.
         unsafe { std::ptr::write_bytes(sync.contents().cast::<u8>(), 0, 256) };
         let out = device.new_buffer(
             (n_rows * q_dim * 4) as u64,
@@ -2223,9 +2232,12 @@ fn attend_mm_db_variants_are_bit_identical() {
         out
     });
 
+    // SAFETY: the command completed and `fq_outputs[0]` is a shared buffer of
+    // `n_rows * q_dim` f32 values.
     let fq_a = unsafe {
         std::slice::from_raw_parts(fq_outputs[0].contents().cast::<f32>(), n_rows * q_dim)
     };
+    // SAFETY: the second output has the same reserved size.
     let fq_b = unsafe {
         std::slice::from_raw_parts(fq_outputs[1].contents().cast::<f32>(), n_rows * q_dim)
     };
@@ -2393,8 +2405,11 @@ fn fused_qkv_mixed_any_formats_match_separate() {
         cmd.wait_until_completed();
         assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
 
+        // SAFETY: the command completed and both outputs are shared buffers of
+        // `total_out` f32 values.
         let s_ref =
             unsafe { std::slice::from_raw_parts(ref_out.contents().cast::<f32>(), total_out) };
+        // SAFETY: same completed command and reserved size.
         let s_fused =
             unsafe { std::slice::from_raw_parts(fused_out.contents().cast::<f32>(), total_out) };
         for (i, (&a, &b)) in s_ref.iter().zip(s_fused).enumerate() {
@@ -2678,6 +2693,8 @@ fn check_packed_matvec(
             cmd.commit();
             cmd.wait_until_completed();
             assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
+            // SAFETY: the command completed and `result` is a shared buffer
+            // with room for the `rows` outputs plus this guard element.
             assert!(unsafe { *result.contents().cast::<f32>().add(rows as usize) }.is_nan());
             result
         };
@@ -2686,7 +2703,10 @@ fn check_packed_matvec(
         run_activation("swiglu", &device, &queue, &lib, &gate, &up, rows);
         let fused = project(&wb, gate_off, true);
         for i in 0..rows as usize {
+            // SAFETY: the command completed and `gate` holds `rows` f32 values;
+            // `i < rows`.
             let a = unsafe { *gate.contents().cast::<f32>().add(i) };
+            // SAFETY: `fused` holds the same `rows` f32 values; `i < rows`.
             let b = unsafe { *fused.contents().cast::<f32>().add(i) };
             assert!(a.is_finite() && b.is_finite());
             assert_eq!(a.to_bits(), b.to_bits(), "gate/up row {i}: {a} vs {b}");
@@ -2756,6 +2776,8 @@ fn check_packed_matvec(
         cmd.wait_until_completed();
         assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
 
+        // SAFETY: the command completed and `y_ref` is a shared buffer of
+        // `rows * y_stride` f32 values.
         let ref_s =
             unsafe { std::slice::from_raw_parts(y_ref.contents().cast::<f32>(), rows * y_stride) };
 
@@ -2803,6 +2825,8 @@ fn check_packed_matvec(
             cmd.wait_until_completed();
             assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
 
+            // SAFETY: the command completed and `y_mv` is a shared buffer of
+            // `rows * y_stride` f32 values.
             let mv_s = unsafe {
                 std::slice::from_raw_parts(y_mv.contents().cast::<f32>(), rows * y_stride)
             };
@@ -3029,7 +3053,10 @@ fn rope_norm_metal_kernels_match_cpu_reference() {
         cmd.wait_until_completed();
         assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
 
+        // SAFETY: the command completed and both buffers are shared
+        // allocations of the reserved sizes read here.
         let q_got = unsafe { std::slice::from_raw_parts(q_buf.contents().cast::<f32>(), q_dim) };
+        // SAFETY: same completed command and reserved size.
         let cache_u16 =
             unsafe { std::slice::from_raw_parts(cache.contents().cast::<u16>(), 2 * cap * kv_dim) };
         for (i, (&g, &w)) in q_got.iter().zip(&q_want).enumerate() {
@@ -3223,6 +3250,8 @@ fn rope_norm_metal_kernels_match_cpu_reference() {
         cmd.wait_until_completed();
         assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
 
+        // SAFETY: the command completed and `out_sep` is a shared buffer of
+        // `m * q_dim` f32 values.
         let sep_s =
             unsafe { std::slice::from_raw_parts(out_sep.contents().cast::<f32>(), m * q_dim) };
         for (i, (&g, &w)) in sep_s.iter().zip(&attn_cpu).enumerate() {
@@ -3252,6 +3281,8 @@ fn rope_norm_metal_kernels_match_cpu_reference() {
         for kname in ["attend_mm_fq", "attend_mm_fq_db"] {
             let kv_fq = buffer(kv_prefix.as_ptr().cast(), (kv_prefix.len() * 2) as u64);
             let sync = device.new_buffer(256, MTLResourceOptions::StorageModeShared);
+            // SAFETY: `sync` was just allocated with 256 bytes of shared memory
+            // and is not bound to any command buffer yet.
             unsafe { std::ptr::write_bytes(sync.contents().cast::<u8>(), 0, 256) };
             let out_fq = device.new_buffer(
                 (m * q_dim * 4) as u64,
@@ -3297,6 +3328,8 @@ fn rope_norm_metal_kernels_match_cpu_reference() {
             cmd.wait_until_completed();
             assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed, "{kname}");
 
+            // SAFETY: the command completed and `out_fq` is a shared buffer of
+            // `m * q_dim` f32 values.
             let fq_s =
                 unsafe { std::slice::from_raw_parts(out_fq.contents().cast::<f32>(), m * q_dim) };
             for (i, (&a, &b)) in sep_s.iter().zip(fq_s).enumerate() {
@@ -3305,9 +3338,12 @@ fn rope_norm_metal_kernels_match_cpu_reference() {
                     "{kname}(rot_dim={rot_dim})[{i}]: {b} != {a}"
                 );
             }
+            // SAFETY: the command completed and `kv_sep` is a shared buffer of
+            // `total_pos * kv_dim` u16 values.
             let kv_sep_s = unsafe {
                 std::slice::from_raw_parts(kv_sep.contents().cast::<u16>(), total_pos * kv_dim)
             };
+            // SAFETY: the second cache has the same reserved size.
             let kv_fq_s = unsafe {
                 std::slice::from_raw_parts(kv_fq.contents().cast::<u16>(), total_pos * kv_dim)
             };
@@ -3451,15 +3487,22 @@ fn rope_norm_metal_kernels_match_cpu_reference() {
         cmd.wait_until_completed();
         assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
 
+        // SAFETY: the command completed and each buffer below is a shared
+        // allocation of the reserved size read here.
         let q0_s = unsafe { std::slice::from_raw_parts(q_out0.contents().cast::<f32>(), q_dim256) };
+        // SAFETY: same completed command and reserved size.
         let g0_s = unsafe { std::slice::from_raw_parts(g_out0.contents().cast::<f32>(), q_dim256) };
+        // SAFETY: same completed command and reserved size.
         let qm_s =
             unsafe { std::slice::from_raw_parts(q_outm.contents().cast::<f32>(), m256 * q_dim256) };
+        // SAFETY: same completed command and reserved size.
         let gm_s =
             unsafe { std::slice::from_raw_parts(g_outm.contents().cast::<f32>(), m256 * q_dim256) };
+        // SAFETY: same completed command and reserved size.
         let c0_s = unsafe {
             std::slice::from_raw_parts(cache256_0.contents().cast::<u16>(), 2 * cap256 * kv_dim256)
         };
+        // SAFETY: same completed command and reserved size.
         let cm_s = unsafe {
             std::slice::from_raw_parts(cache256_m.contents().cast::<u16>(), 2 * cap256 * kv_dim256)
         };
@@ -3622,6 +3665,8 @@ fn embed_row_f32_dtoken_all_formats_match_cpu_dequant() {
             ((n_in + 32) * 4) as u64,
             MTLResourceOptions::StorageModeShared,
         );
+        // SAFETY: `out_buf` was just allocated with `n_in + 32` f32 values of
+        // shared memory and is not bound to any command yet.
         unsafe {
             std::slice::from_raw_parts_mut(out_buf.contents().cast::<f32>(), n_in + 32)
                 .fill(-9999.0);
@@ -3652,6 +3697,8 @@ fn embed_row_f32_dtoken_all_formats_match_cpu_dequant() {
         cmd.wait_until_completed();
         assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
 
+        // SAFETY: the command completed and `out_buf` is a shared buffer of
+        // `n_in + 32` f32 values.
         let got =
             unsafe { std::slice::from_raw_parts(out_buf.contents().cast::<f32>(), n_in + 32) };
         for i in 0..n_in {
@@ -3725,8 +3772,12 @@ fn multi_layer_router_bias_restaging_does_not_clobber_earlier_layers() {
 
     let region_bytes = 8 << 20;
     let layout = std::alloc::Layout::from_size_align(region_bytes, PAGE).unwrap();
+    // SAFETY: the layout has a non-zero size and a power-of-two alignment; the
+    // pointer is checked for null below and freed with the same layout later.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
     assert!(!ptr.is_null());
+    // SAFETY: `ptr` owns `region_bytes` zeroed bytes and lives until the
+    // matching `dealloc`; nothing else aliases the slice while it is used.
     let region = unsafe { std::slice::from_raw_parts_mut(ptr, region_bytes) };
 
     let mut cur = 0usize;
@@ -3810,8 +3861,12 @@ fn multi_layer_router_bias_restaging_does_not_clobber_earlier_layers() {
     let kv_elems = 4 * cap * kv_dim;
     let kv_bytes = (kv_elems * 2 + PAGE - 1) & !(PAGE - 1);
     let kv_layout = std::alloc::Layout::from_size_align(kv_bytes, PAGE).unwrap();
+    // SAFETY: `kv_layout` is non-zero and page-aligned; the pointer is checked
+    // for null below and freed with this layout after `gpu_kv` is dropped.
     let kv_ptr = unsafe { std::alloc::alloc_zeroed(kv_layout) };
     assert!(!kv_ptr.is_null());
+    // SAFETY: `kv_ptr` owns `kv_bytes` zeroed bytes from the allocation above
+    // and lives until `dealloc`; nothing aliases the slice while it is used.
     let kv_slice = unsafe { std::slice::from_raw_parts_mut(kv_ptr, kv_bytes) };
     // SAFETY: `kv_ptr` stays alive until `dealloc` after `drop(gpu_kv)`.
     let gpu_kv = unsafe { gpu::wrap_region(kv_slice) }.expect("page-aligned KV must wrap");
@@ -3951,5 +4006,7 @@ fn multi_layer_router_bias_restaging_does_not_clobber_earlier_layers() {
     }
 
     drop(gpu_kv);
+    // SAFETY: `kv_ptr` came from `alloc_zeroed(kv_layout)` and its last user,
+    // `gpu_kv`, was just dropped.
     unsafe { std::alloc::dealloc(kv_ptr, kv_layout) };
 }

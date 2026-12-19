@@ -94,6 +94,7 @@ impl Tokenizer {
             byte_vocab_id,
             eos: None,
             bos: None,
+            add_bos: false,
         })
     }
 }

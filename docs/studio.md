@@ -1187,7 +1187,8 @@ API вернул исходный отзыв без изменений, а тр�
 
 ### Экспорт вызова
 
-`GET /api/observability/traces/:id/export` возвращает ограниченный 3 MiB пакет
+`GET /api/observability/traces/:id/export` возвращает пакет до 16 MiB (столько же
+читает хранилище; запись больше лимита не открывается)
 `kind=trace_export`, `schema_version=1`, `exported_ms`, `trace`, `feedback`,
 `privacy`, `provider_calls=0`. Экспортируются завершённые (в том числе failed
 или interrupted) трассы без running span. Удалённые трассы нужно восстановить

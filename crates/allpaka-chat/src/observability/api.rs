@@ -238,8 +238,10 @@ pub(super) fn export_packet(app: &crate::App, id: &str, include_feedback: bool) 
     };
     let packet = json!({"kind":"trace_export","schema_version":1,"exported_ms":now(),"trace":record,"feedback":feedback,
         "privacy":{"runtime_content_capture":false,"feedback_included":include_feedback},"provider_calls":0});
-    if serde_json::to_vec(&packet)?.len() > 3 * 1024 * 1024 {
-        bail!("Trace export exceeds 3 MiB");
+    // The store reads a record up to MAX_TRACE_BYTES; an export that
+    // refused a smaller packet would hide a trace the studio shows.
+    if serde_json::to_vec(&packet)?.len() > MAX_TRACE_BYTES as usize {
+        bail!("Trace export exceeds 16 MiB");
     }
     Ok(packet)
 }

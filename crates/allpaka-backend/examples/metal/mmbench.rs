@@ -188,6 +188,8 @@ fn main() {
         let path = "/tmp/mmbench_weights.bin";
         std::fs::write(path, &w).unwrap();
         let file = std::fs::File::open(path).unwrap();
+        // SAFETY: the file was just written and is never modified while the
+        // read-only mapping lives.
         let map = unsafe { memmap2::Mmap::map(&file).unwrap() };
         let len = (map.len() + 16383) & !16383;
         let buf = device.new_buffer_with_bytes_no_copy(

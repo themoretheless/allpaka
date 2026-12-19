@@ -630,7 +630,7 @@ pub(crate) async fn create(
             if !app
                 .projects
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
                 .any(|p| p.id == input.project_id)
             {

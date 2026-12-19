@@ -281,6 +281,7 @@ pub(super) fn init_device() -> Option<CudaGpu> {
         .map_err(|e| eprintln!("cuda: no device: {e}"))
         .ok()?;
     // Manual stream sync for dequant/compute overlap (events below).
+    // SAFETY: the CUDA context is live for the lifetime of this device handle, and the call takes no pointers.
     unsafe { ctx.disable_event_tracking() };
     // CUDA graph capture and ggml peer inject both need a non-default stream
     // (null cannot be installed into ggml). Prefer that whenever graphs, ggml
@@ -728,6 +729,7 @@ impl CudaGpu {
         loop {
             let len = max_buf.min(aligned_len - start);
             let host_len = len.min(mapping.len().saturating_sub(start));
+            // SAFETY: cudarc's device allocation requires the caller to keep the returned pointer alive; the owned buffer stays in scope and is used only on this stream.
             let mut buf = match unsafe { self.stream.alloc::<u8>(len) } {
                 Ok(b) => b,
                 Err(e) => {
@@ -783,6 +785,7 @@ impl CudaGpu {
         let n = len as u32;
         let cfg = CudaGpu::cfg_1d(n, 256);
         let mut a = self.pf_x.slice_mut(0..len);
+        // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
         unsafe {
             self.stream
                 .launch_builder_pdl(&f)

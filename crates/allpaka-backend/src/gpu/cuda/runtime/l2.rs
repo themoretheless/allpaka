@@ -29,6 +29,7 @@ pub(super) fn apply_q8_l2_persist(gpu: &mut CudaGpu, stream: &CudaStream) {
     static LIMIT_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !LIMIT_LOGGED.swap(true, Ordering::Relaxed) {
         // Keep a small persisting carve-out (Q8 X is tens of KiB).
+        // SAFETY: the CUDA driver limit call takes no pointers and its result is checked.
         let rc = unsafe { cuCtxSetLimit(CUlimit::CU_LIMIT_PERSISTING_L2_CACHE_SIZE, 2 << 20) };
         if rc == cudarc::driver::sys::CUresult::CUDA_SUCCESS {
             eprintln!("cuda: L2 persist for Q8 X (ALLPAKA_L2_PERSIST=1)");
@@ -46,7 +47,9 @@ pub(super) fn apply_q8_l2_persist(gpu: &mut CudaGpu, stream: &CudaStream) {
         hitProp: CUaccessProperty::CU_ACCESS_PROPERTY_PERSISTING,
         missProp: CUaccessProperty::CU_ACCESS_PROPERTY_STREAMING,
     };
+    // SAFETY: CUstreamAttrValue is a CUDA C union whose all-zero bit pattern is a valid value (no access policy set).
     let mut val = unsafe { std::mem::zeroed::<CUstreamAttrValue>() };
+    // SAFETY: the zeroed union is populated with the access-policy window, then read by the driver call that follows.
     unsafe {
         val.accessPolicyWindow = win;
         let rc = cuStreamSetAttribute(
@@ -96,7 +99,9 @@ pub(super) fn apply_w_l2_stream(gpu: &CudaGpu, stream: &CudaStream, chunk: usize
         hitProp: CUaccessProperty::CU_ACCESS_PROPERTY_STREAMING,
         missProp: CUaccessProperty::CU_ACCESS_PROPERTY_STREAMING,
     };
+    // SAFETY: CUstreamAttrValue is a CUDA C union whose all-zero bit pattern is a valid value (no access policy set).
     let mut val = unsafe { std::mem::zeroed::<CUstreamAttrValue>() };
+    // SAFETY: the zeroed union is populated with the access-policy window, then read by the driver call that follows.
     unsafe {
         val.accessPolicyWindow = win;
         let _ = cuStreamSetAttribute(

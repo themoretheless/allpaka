@@ -515,7 +515,7 @@ impl Turn<'_> {
                     })
                     .unwrap_or_else(|| {
                         s.lock()
-                            .unwrap()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .file_checkpoints
                             .iter()
                             .rev()

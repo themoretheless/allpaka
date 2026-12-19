@@ -27,6 +27,9 @@ fn kernels_are_correct_past_the_4_gib_offset() {
     const PAGE: usize = 16384;
     let len: usize = 5 << 30;
     let layout = std::alloc::Layout::from_size_align(len, PAGE).unwrap();
+    // SAFETY: the layout has a non-zero size and a power-of-two alignment; the
+    // pointer is checked for null below and only used to build slices/regions
+    // that do not outlive the allocation.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
     assert!(!ptr.is_null());
     // SAFETY: `ptr` is a non-null (asserted) `alloc_zeroed` allocation of exactly `len` bytes at

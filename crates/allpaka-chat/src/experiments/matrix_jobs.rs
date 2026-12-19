@@ -909,7 +909,11 @@ mod tests {
         assert_eq!(recovered.status, JobStatus::Interrupted);
         assert_eq!(recovered.run_ids, job.run_ids);
         assert_eq!(recovered.matrix_id, job.matrix_id);
-        assert!(reopened.active.lock().unwrap().is_empty());
+        assert!(reopened
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty());
         let view = recovered.view();
         assert_eq!(view["automatic_replay"], false);
         assert!(view.get("request").is_none());

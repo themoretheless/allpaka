@@ -185,7 +185,7 @@ pub(crate) fn import_bundle_req(app: &App, req: BundleImportRequest) -> Result<V
     let project_exists = app
         .projects
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .any(|p| p.id == project_id);
     if !project_exists {

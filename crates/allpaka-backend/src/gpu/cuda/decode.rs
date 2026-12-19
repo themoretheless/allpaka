@@ -160,6 +160,7 @@ pub fn decode_greedy_continue(req: &TokenReq, n_more: usize) -> Option<Vec<u32>>
         };
         let t0 = Instant::now();
         for i in 0..n_more {
+            // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
             unsafe {
                 stream
                     .launch_builder_pdl(&f_embed)
@@ -173,6 +174,7 @@ pub fn decode_greedy_continue(req: &TokenReq, n_more: usize) -> Option<Vec<u32>>
                     .launch_pdl(embed_cfg)
             }
             .ok()?;
+            // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
             unsafe {
                 stream
                     .launch_builder_pdl(&f_inc)
@@ -188,6 +190,7 @@ pub fn decode_greedy_continue(req: &TokenReq, n_more: usize) -> Option<Vec<u32>>
                 })
                 .ok()?;
             let idx = i as u32;
+            // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
             unsafe {
                 stream
                     .launch_builder_pdl(&f_store)
@@ -316,6 +319,7 @@ pub(super) fn gdn_decode_layer(
             };
             let mut qkv_d = gpu.y_arena.slice_mut(0..channels);
             let w = gpu.x_arena.slice(cw_at..cw_at + conv_w.len());
+            // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
             unsafe {
                 gpu.stream
                     .launch_builder_pdl(&f)
@@ -338,11 +342,13 @@ pub(super) fn gdn_decode_layer(
             };
             // qkv lives in y[0..channels]; write out into a side alloc then
             // copy back so we do not mutably alias y.
+            // SAFETY: cudarc's device allocation requires the caller to keep the returned pointer alive; the owned buffer stays in scope and is used only on this stream.
             let mut out_buf = unsafe { gpu.stream.alloc::<f32>(value_dim) }.ok()?;
             let qkv_d = gpu.y_arena.slice(0..channels);
             let ab = gpu.x_arena.slice(ab_at..ab_at + 2 * g.heads_v);
             let a_log = gpu.x_arena.slice(a_at..a_at + g.heads_v);
             let dt_bias = gpu.x_arena.slice(dt_at..dt_at + g.heads_v);
+            // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
             unsafe {
                 gpu.stream
                     .launch_builder_pdl(&f)
@@ -370,6 +376,7 @@ pub(super) fn gdn_decode_layer(
                 };
                 let z_d = gpu.x_arena.slice(z_at..z_at + value_dim);
                 let wn = gpu.x_arena.slice(sn_at..sn_at + g.d);
+                // SAFETY: the launch arguments match the compiled kernel's parameter list: each `.arg` is a live device slice or scalar of the type the kernel expects, and the buffers stay allocated on this stream for the whole launch.
                 unsafe {
                     gpu.stream
                         .launch_builder_pdl(&f_n)

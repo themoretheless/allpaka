@@ -255,13 +255,13 @@ pub(super) fn spawn(app: App, id: String) {
             .harness_jobs
             .running
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&task_id);
     });
     manager
         .running
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(id, handle.abort_handle());
 }
 
@@ -287,7 +287,7 @@ pub(super) async fn execute(app: &App, id: &str) -> Result<()> {
     let project = app
         .projects
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .find(|p| p.id == job.project_id)
         .cloned()
@@ -311,7 +311,7 @@ pub(super) async fn execute(app: &App, id: &str) -> Result<()> {
     let proposer_provider = app
         .providers
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .find(|p| p.id == proposer.provider)
         .cloned()

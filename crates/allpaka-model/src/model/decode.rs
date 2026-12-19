@@ -4,7 +4,7 @@ use super::attention::{AttnInputs, AttnLayer, AttnMode};
 use super::moe::RoutingPolicy;
 use super::{
     attn_zero_enabled, moe::Ffn, moe_zero_enabled, skip_host_rope_enabled, tokenbuf_debug_enabled,
-    Model, Session,
+    Mixer, Model, Session,
 };
 use crate::config::{Gating, RopeStyle};
 use crate::profile;
@@ -423,6 +423,8 @@ impl<'a> Model<'a> {
                         shared_gate,
                     }
                 }
+                // Nemotron-H blocks were ruled out at load (token_path_decline).
+                Ffn::Relu2(_) | Ffn::Relu2Moe(_) | Ffn::None => return Ok(None),
             };
             let gdn = layer.mixer.gdn().map(|g| {
                 let (at, ab) = g.alpha.raw();
@@ -581,12 +583,25 @@ impl<'a> Model<'a> {
             .take(end_layer - self.layer_start)
             .skip(first_layer - self.layer_start)
         {
+            // A Nemotron-H feed-forward block mixes no tokens: its one norm
+            // feeds the FFN directly.
+            if matches!(layer.mixer, Mixer::None) {
+                ffn_residual(layer, &mut x, &mut h, c.rms_eps, moe_zero_enabled())?;
+                continue;
+            }
             // Attention.
             {
                 let _s = profile::span(profile::Phase::AttnNorm);
                 ops::rmsnorm_into(&mut h, &x, &layer.attn_norm, c.rms_eps);
             }
 
+            // The Mamba2 branch (Nemotron-H's recurrent blocks): the whole
+            // block, there is no FFN behind it.
+            if let Some(mamba) = layer.mixer.mamba() {
+                let projected = self.mamba_forward(li, mamba, &h, 1, s)?;
+                ops::add_assign_slice(&mut x, &projected);
+                continue;
+            }
             // The gated-delta-net branch (linear-attention layers).
             if let Some(g) = layer.mixer.gdn() {
                 let projected = self.gdn_forward(li, g, &h, 1, s)?;
@@ -606,8 +621,11 @@ impl<'a> Model<'a> {
             // the GPU's own clock, five short buffers cost more in driver
             // scheduling than in execution, so the win here is the merge
             // itself. Declines (non-NEOX rope, no GPU) fall through to the
-            // step-by-step path below.
+            // step-by-step path below. The block rotates q and k and has no
+            // output bias, so a model without RoPE (Nemotron-H) skips it.
             if matches!(c.rope_style, RopeStyle::Neox)
+                && c.rope_dim > 0
+                && layer.attn_out_bias.is_none()
                 && !cpu_attn
                 && pos < s.kv.capacity()
                 && allpaka_backend::gpu::decode_attention_capacity_safe(s.kv.capacity())
@@ -687,6 +705,9 @@ impl<'a> Model<'a> {
                     cpu_attn,
                 },
             )?;
+            if let Some(b) = &layer.attn_out_bias {
+                ops::add_assign_slice(&mut projected, b);
+            }
             if attn_zero_enabled() {
                 projected.iter_mut().for_each(|v| *v = 0.0);
             }
@@ -941,6 +962,10 @@ fn ffn_residual(
     eps: f32,
     zero_ffn: bool,
 ) -> Result<()> {
+    // A Nemotron-H mixer block ends at its residual add.
+    if matches!(layer.ffn, Ffn::None) {
+        return Ok(());
+    }
     {
         let _s = profile::span(profile::Phase::FfnNorm);
         ops::rmsnorm_into(h, x, &layer.ffn_norm, eps);

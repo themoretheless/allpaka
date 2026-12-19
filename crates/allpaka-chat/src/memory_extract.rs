@@ -244,7 +244,7 @@ pub(crate) async fn extract(
                     .context("Conversation not found")?
                     .0
                     .lock()
-                    .unwrap();
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if source.status == SessionStatus::Running
                     || source.settings.project_id != input.settings.project_id
                 {
@@ -256,7 +256,7 @@ pub(crate) async fn extract(
             let provider = app
                 .providers
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
                 .find(|p| p.id == input.settings.provider)
                 .cloned()
@@ -410,7 +410,7 @@ pub(crate) async fn consolidate(
             let provider = app
                 .providers
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
                 .find(|p| p.id == input.settings.provider)
                 .cloned()
@@ -786,10 +786,18 @@ mod tests {
         assert!(!later.token.is_cancelled(), "a new extraction starts clean");
         drop(first);
         drop(second);
-        assert!(cancels.0.lock().unwrap().contains_key("a"));
+        assert!(cancels
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key("a"));
         drop(later);
         drop(other);
-        assert!(cancels.0.lock().unwrap().is_empty());
+        assert!(cancels
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty());
     }
     #[test]
     fn storage_admission_reserves_both_concurrent_proposals() {

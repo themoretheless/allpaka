@@ -37,8 +37,7 @@ pub async fn list(State(app): State<App>, Query(search): Query<Search>) -> ApiRe
         let query = search.q.to_lowercase();
         let sessions: Vec<_> = app
             .sessions
-            .lock()
-            .unwrap()
+            .lock().unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
             .map(|(session, _)| session.clone())
             .collect();
@@ -161,7 +160,7 @@ pub async fn import(State(app): State<App>, Json(input): Json<Import>) -> ApiRes
         if !app
             .projects
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .any(|p| p.id == input.project_id)
         {
@@ -216,7 +215,7 @@ pub async fn import(State(app): State<App>, Json(input): Json<Import>) -> ApiRes
         if !app
             .providers
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .any(|p| p.id == settings.provider)
         {

@@ -19,6 +19,15 @@ pub enum Architecture {
     DeepSeek3,
     Gemma3,
     Gemma4,
+    /// Nemotron-H hybrids (Nemotron-H 8B/47B/56B, Nemotron Nano 9B v2): every
+    /// block is one operator, a Mamba2 mixer, attention or a ReLU^2 MLP.
+    NemotronH,
+    /// Nemotron 3 (Nano 30B-A3B, Super 120B-A12B, Puzzle 75B-A9B): the same
+    /// hybrid with routed experts in place of the MLP blocks.
+    NemotronHMoe,
+    /// The dense Minitron generation (Nemotron-Mini 4B): LayerNorm with bias
+    /// and a sequential ReLU^2 MLP. Recognised so the refusal can say why.
+    Nemotron,
     /// Any tag this engine does not know; kept verbatim.
     Other(String),
 }
@@ -39,6 +48,9 @@ impl Architecture {
             "deepseek3" => Architecture::DeepSeek3,
             "gemma3" => Architecture::Gemma3,
             "gemma4" => Architecture::Gemma4,
+            "nemotron_h" | "nemotron-h" | "nemotronh" => Architecture::NemotronH,
+            "nemotron_h_moe" | "nemotron-h-moe" | "nemotronhmoe" => Architecture::NemotronHMoe,
+            "nemotron" => Architecture::Nemotron,
             _ => Architecture::Other(tag.to_string()),
         }
     }
@@ -57,6 +69,9 @@ impl Architecture {
             Architecture::DeepSeek3 => "deepseek3",
             Architecture::Gemma3 => "gemma3",
             Architecture::Gemma4 => "gemma4",
+            Architecture::NemotronH => "nemotron_h",
+            Architecture::NemotronHMoe => "nemotron_h_moe",
+            Architecture::Nemotron => "nemotron",
             Architecture::Other(tag) => tag,
         }
     }
@@ -68,6 +83,12 @@ impl Architecture {
             Architecture::Llama | Architecture::Mistral => crate::config::RopeStyle::Norm,
             _ => crate::config::RopeStyle::Neox,
         }
+    }
+
+    /// Nemotron-H blocks hold exactly one operator behind one norm, where
+    /// every other family here pairs a token mixer with an FFN.
+    pub fn single_op_blocks(&self) -> bool {
+        matches!(self, Architecture::NemotronH | Architecture::NemotronHMoe)
     }
 }
 
@@ -104,11 +125,17 @@ mod tests {
             ("deepseek_mla", "deepseek2"),
             ("gemma3", "gemma3"),
             ("gemma4", "gemma4"),
+            ("nemotron_h", "nemotron_h"),
+            ("Nemotron-H", "nemotron_h"),
+            ("nemotron_h_moe", "nemotron_h_moe"),
+            ("nemotron", "nemotron"),
         ] {
             assert_eq!(Architecture::parse(tag).as_str(), want, "{tag}");
         }
         let unknown = Architecture::parse("Phi3");
         assert_eq!(unknown, Architecture::Other("Phi3".into()));
         assert_eq!(unknown.to_string(), "Phi3");
+        assert!(Architecture::parse("nemotron_h_moe").single_op_blocks());
+        assert!(!Architecture::parse("nemotron").single_op_blocks());
     }
 }

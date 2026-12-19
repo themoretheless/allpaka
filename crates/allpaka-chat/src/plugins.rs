@@ -145,7 +145,9 @@ pub fn save(data: &Path, list: &[PluginConfig]) -> Result<()> {
 
 /// Collect instructions from all enabled skill plugins.
 pub fn skill_instructions(registry: &Registry) -> Vec<(String, String)> {
-    let reg = registry.read().unwrap();
+    let reg = registry
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     reg.values()
         .filter(|s| s.config.enabled && s.config.kind == PluginKind::Skill)
         .filter_map(|s| {
@@ -159,7 +161,9 @@ pub fn skill_instructions(registry: &Registry) -> Vec<(String, String)> {
 
 /// Check whether a built-in tool is unlocked by at least one enabled plugin.
 pub fn tool_unlocked(registry: &Registry, tool_name: &str) -> bool {
-    let reg = registry.read().unwrap();
+    let reg = registry
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     reg.values().any(|s| {
         s.config.enabled
             && s.config.kind == PluginKind::Skill
@@ -220,7 +224,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(crate) fn spawn_plugin_connect(app: App, id: String) {
     tokio::spawn(async move {
         let cfg = {
-            let registry = app.plugins.read().unwrap();
+            let registry = app
+                .plugins
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(state) = registry.get(&id) else {
                 return;
             };
@@ -243,14 +250,24 @@ pub(crate) fn spawn_plugin_connect(app: App, id: String) {
         match connected {
             Ok(client) => {
                 let count = client.tools.len();
-                if let Some(state) = app.plugins.write().unwrap().get_mut(&id) {
+                if let Some(state) = app
+                    .plugins
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get_mut(&id)
+                {
                     state.client = Some(Arc::new(client));
                     state.error = None;
                 }
                 eprintln!("plugin {id} connected: {count} tools");
             }
             Err(err) => {
-                if let Some(state) = app.plugins.write().unwrap().get_mut(&id) {
+                if let Some(state) = app
+                    .plugins
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get_mut(&id)
+                {
                     state.client = None;
                     state.error = Some(format!("{err:#}"));
                 }
@@ -262,7 +279,10 @@ pub(crate) fn spawn_plugin_connect(app: App, id: String) {
 
 pub(crate) fn reload_all(app: &App) {
     let ids: Vec<String> = {
-        let mut reg = app.plugins.write().unwrap();
+        let mut reg = app
+            .plugins
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut enabled_ids = Vec::new();
         for (id, state) in reg.iter_mut() {
             state.client = None;
@@ -305,7 +325,7 @@ pub(crate) fn default_true() -> bool {
 }
 pub(crate) async fn list_plugins(State(app): State<App>) -> Json<Value> {
     crate::blocking(move || {
-        let registry = app.plugins.read().unwrap();
+        let registry = app.plugins.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let plugins: Vec<Value> = registry
             .values()
             .map(|state| {
@@ -366,7 +386,10 @@ pub(crate) async fn save_plugin(
         {
             // Persist first, under the write lock, so a failed save leaves the
             // registry unchanged and concurrent saves serialize.
-            let mut registry = app.plugins.write().unwrap();
+            let mut registry = app
+                .plugins
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut configs: Vec<PluginConfig> = registry
                 .values()
                 .filter(|state| state.config.id != config.id)
@@ -412,7 +435,10 @@ pub(crate) async fn delete_plugin(
     AxumPath(id): AxumPath<String>,
 ) -> ApiResult<Value> {
     crate::blocking(move || {
-        let mut registry = app.plugins.write().unwrap();
+        let mut registry = app
+            .plugins
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !registry.contains_key(&id) {
             return Err(error(StatusCode::NOT_FOUND, "Plugin not found"));
         }
@@ -434,7 +460,10 @@ pub(crate) async fn reload_plugin(
 ) -> ApiResult<Value> {
     crate::blocking(move || {
         let enabled = {
-            let mut registry = app.plugins.write().unwrap();
+            let mut registry = app
+                .plugins
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(state) = registry.get_mut(&id) else {
                 return Err(error(StatusCode::NOT_FOUND, "Plugin not found"));
             };
@@ -560,7 +589,10 @@ pub(crate) fn execute_manager(app: &App, args: &Value) -> Result<Value> {
     let action = args["action"].as_str().context("Missing `action`")?;
     match action {
         "list" => {
-            let reg = app.plugins.read().unwrap();
+            let reg = app
+                .plugins
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let list: Vec<Value> = reg
                 .values()
                 .map(|s| {
@@ -587,7 +619,10 @@ pub(crate) fn execute_manager(app: &App, args: &Value) -> Result<Value> {
                 .as_bool()
                 .context("`toggle` requires boolean `enabled`")?;
             let configs = {
-                let mut reg = app.plugins.write().unwrap();
+                let mut reg = app
+                    .plugins
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let state = reg
                     .get_mut(id)
                     .with_context(|| format!("Unknown plugin `{id}`"))?;
@@ -611,7 +646,10 @@ pub(crate) fn execute_manager(app: &App, args: &Value) -> Result<Value> {
                 .filter(|s| !s.is_empty());
             if let Some(id) = pid {
                 let enabled = {
-                    let mut reg = app.plugins.write().unwrap();
+                    let mut reg = app
+                        .plugins
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let state = reg
                         .get_mut(id)
                         .with_context(|| format!("Unknown plugin `{id}`"))?;
@@ -683,7 +721,11 @@ mod tests {
         assert_eq!(res["ok"], true);
         assert_eq!(res["tools"], 1);
         assert_eq!(res["tool_names"], json!(["ping_tool"]));
-        assert!(app.plugins.read().unwrap().is_empty());
+        assert!(app
+            .plugins
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

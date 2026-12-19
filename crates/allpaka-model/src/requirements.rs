@@ -12,6 +12,8 @@ pub enum ModelFamily {
     Gemma3,
     Glm4Moe,
     DeepSeekMla,
+    NemotronH,
+    NemotronHMoe,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,7 +110,28 @@ impl ModelRequirements {
                 vec![Feature::SparseMoe, Feature::MlaAttention, Feature::F16Kv],
                 vec![Feature::PagedKv],
             ),
-            A::Gemma4 | A::Other(_) => return None,
+            // The Mamba2 recurrence is a host loop over backend projections,
+            // so it asks nothing of the backend beyond what its attention
+            // and FFN blocks do.
+            A::NemotronH => (
+                ModelFamily::NemotronH,
+                vec![
+                    Feature::DenseFfn,
+                    Feature::GqaAttention,
+                    Feature::StandardKv,
+                ],
+                vec![Feature::PagedKv],
+            ),
+            A::NemotronHMoe => (
+                ModelFamily::NemotronHMoe,
+                vec![
+                    Feature::SparseMoe,
+                    Feature::GqaAttention,
+                    Feature::StandardKv,
+                ],
+                vec![Feature::PagedKv],
+            ),
+            A::Gemma4 | A::Nemotron | A::Other(_) => return None,
         };
         Some(Self {
             family,
@@ -136,6 +159,23 @@ mod tests {
         assert!(!BackendCapabilities::current_metal()
             .coverage(&deepseek.required)
             .is_supported());
+    }
+
+    #[test]
+    fn nemotron_hybrids_are_registered_and_the_dense_generation_is_not() {
+        let dense = ModelRequirements::for_architecture("nemotron_h").unwrap();
+        assert_eq!(dense.family, super::ModelFamily::NemotronH);
+        assert!(dense.required.contains(&Feature::DenseFfn));
+        let moe = ModelRequirements::for_architecture("nemotron_h_moe").unwrap();
+        assert_eq!(moe.family, super::ModelFamily::NemotronHMoe);
+        assert!(moe.required.contains(&Feature::SparseMoe));
+        for family in [&dense, &moe] {
+            assert!(!family.required.contains(&Feature::GatedDeltaNet));
+            assert!(BackendCapabilities::current_metal()
+                .coverage(&family.required)
+                .is_supported());
+        }
+        assert!(ModelRequirements::for_architecture("nemotron").is_none());
     }
 
     #[test]

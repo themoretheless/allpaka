@@ -5,6 +5,8 @@
 //! - [`loader`]: GGUF weight loading, stage slicing, and BF16 router weight ownership.
 //! - [`moe`]: Dense & Mixture-of-Experts FFNs and top-k routing.
 //! - [`gdn`]: Gated Delta Net linear-attention recurrence (`qwen35moe`).
+//! - [`mamba`]: Mamba2 selective state space mixer (`nemotron_h`).
+//! - [`relu2`]: Gateless ReLU^2 MLP and routed experts (`nemotron_h`).
 //! - [`mtp`]: Multi-Token Prediction (`nextn`) speculative draft block.
 //! - [`attention`]: Causal grouped-query attention (`GQA`), QK-norm, RoPE, and KV store.
 //! - [`prefill`]: Batched prompt prefill and GPU-fused prefill passes.
@@ -14,10 +16,12 @@ pub(crate) mod attention;
 pub(crate) mod decode;
 pub(crate) mod gdn;
 pub(crate) mod loader;
+pub(crate) mod mamba;
 pub(crate) mod moe;
 pub(crate) mod mtp;
 pub(crate) mod multi;
 pub(crate) mod prefill;
+pub(crate) mod relu2;
 pub(crate) mod session;
 
 pub use moe::route;
@@ -26,6 +30,7 @@ pub use session::Session;
 use crate::config::Config;
 use allpaka_backend::QuantMat;
 use gdn::GdnLayer;
+use mamba::MambaLayer;
 use moe::Ffn;
 use mtp::MtpLayer;
 
@@ -43,10 +48,15 @@ pub(crate) struct Layer<'a> {
     /// tensor is not plain F32 and the whole-token path then declines).
     pub(crate) attn_norm_raw: &'a [u8],
     pub(crate) ffn_norm_raw: &'a [u8],
-    /// The token mixer: full attention, or a gated delta net (qwen35moe's
-    /// linear-attention layers). Exactly one per layer.
+    /// The token mixer: full attention, a gated delta net (qwen35moe's
+    /// linear-attention layers) or Mamba2 (Nemotron-H). A Nemotron-H block
+    /// holds one operator only: either a mixer with [`Ffn::None`], or
+    /// [`Mixer::None`] with an FFN. Its single norm is `attn_norm` in the
+    /// first case and `ffn_norm` in the second; the other is left empty.
     pub(crate) mixer: Mixer<'a>,
     pub(crate) bias: Option<AttnBias<'a>>,
+    /// Bias of the attention output projection (Nemotron-H, optional).
+    pub(crate) attn_out_bias: Option<Vec<f32>>,
     /// Qwen3 per-head norms, absent on Llama/Mistral.
     pub(crate) q_norm: Option<Vec<f32>>,
     pub(crate) k_norm: Option<Vec<f32>>,
@@ -65,23 +75,38 @@ pub(crate) struct Layer<'a> {
     pub(crate) window: Option<usize>,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Mixer<'a> {
     Attention(AttnWeights<'a>),
     Gdn(GdnLayer<'a>),
+    Mamba2(MambaLayer<'a>),
+    /// A Nemotron-H feed-forward block mixes no tokens.
+    None,
 }
 
 impl<'a> Mixer<'a> {
     pub(crate) fn attn(&self) -> Option<&AttnWeights<'a>> {
         match self {
             Mixer::Attention(aw) => Some(aw),
-            Mixer::Gdn(_) => None,
+            _ => None,
         }
     }
     pub(crate) fn gdn(&self) -> Option<&GdnLayer<'a>> {
         match self {
             Mixer::Gdn(g) => Some(g),
-            Mixer::Attention(_) => None,
+            _ => None,
         }
+    }
+    pub(crate) fn mamba(&self) -> Option<&MambaLayer<'a>> {
+        match self {
+            Mixer::Mamba2(m) => Some(m),
+            _ => None,
+        }
+    }
+    /// Whether the layer keeps a conv window and a recurrence state in the
+    /// session's `SsmCache`.
+    pub(crate) fn is_recurrent(&self) -> bool {
+        matches!(self, Mixer::Gdn(_) | Mixer::Mamba2(_))
     }
 }
 

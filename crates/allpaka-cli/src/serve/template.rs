@@ -39,6 +39,16 @@ pub(crate) enum Template {
         im_end: u32,
         think: Option<u32>,
         force_think: bool,
+        /// The opening marker, for a file whose tokenizer puts one in front
+        /// of every prompt (`add_bos_token`); the template text names none.
+        bos: Option<u32>,
+        /// Nemotron 3 opens every conversation with a system turn, an empty
+        /// one when the client sent no system message.
+        system_always: bool,
+        /// Nemotron 3 again: `<think>` and `</think>`, written as an empty
+        /// block in front of every past answer, whose own reasoning is
+        /// dropped.
+        closed_think: Option<(u32, u32)>,
     },
     /// `<|start_header_id|>role<|end_header_id|>\n\n...<|eot_id|>` - Llama 3.
     Llama3 {
@@ -54,6 +64,18 @@ pub(crate) enum Template {
         system: u32,
         user: u32,
         assistant: u32,
+    },
+    /// Nemotron Nano v2, the Mamba2 hybrid:
+    /// `<SPECIAL_10>System\n...\n\n<SPECIAL_11>User\n...\n<SPECIAL_11>Assistant\n...\n<SPECIAL_12>\n`.
+    /// The assistant turn is primed with `<think>\n`, the template's
+    /// default; its `/think` and `/no_think` switches inside a message are
+    /// not interpreted. Nemotron 3 speaks ChatML instead.
+    Nemotron {
+        bos: Option<u32>,
+        system: u32,
+        turn: u32,
+        end: u32,
+        think: Option<u32>,
     },
 }
 
@@ -83,6 +105,23 @@ impl Template {
                 end,
             });
         }
+        // The marker tokens are unused slots of a Mistral-family vocabulary,
+        // so the template text has to say they carry the turns.
+        if source.contains("<SPECIAL_11>User") {
+            if let (Some(system), Some(turn), Some(end)) = (
+                tok.piece_id("<SPECIAL_10>"),
+                tok.piece_id("<SPECIAL_11>"),
+                tok.piece_id("<SPECIAL_12>"),
+            ) {
+                return Ok(Self::Nemotron {
+                    bos: tok.bos,
+                    system,
+                    turn,
+                    end,
+                    think: tok.piece_id("<think>"),
+                });
+            }
+        }
         if source.contains("[INST]") && source.contains("[/INST]") {
             return Ok(Self::Mistral {
                 bos: tok.bos.context("Mistral needs BOS")?,
@@ -104,14 +143,31 @@ impl Template {
         if let (Some(im_start), Some(im_end)) =
             (tok.piece_id("<|im_start|>"), tok.piece_id("<|im_end|>"))
         {
-            if source.contains("system_message is defined") && source.contains("<|im_start|>user") {
+            // Yi writes the system text bare and has no system turn at all;
+            // Nemotron 3 shares the other two markers and is ChatML proper.
+            let system_turn = source.contains("<|im_start|>system");
+            if source.contains("system_message is defined")
+                && source.contains("<|im_start|>user")
+                && !system_turn
+            {
                 return Ok(Self::Yi { end: im_end });
             }
+            // Nemotron 3 defaults the system text to "" and renders the turn
+            // whenever that text is defined, which is always.
+            let nemotron3 = system_turn
+                && source.contains("system_message is defined")
+                && source.contains("set system_message = \"\"");
+            let think = tok.piece_id("<think>");
             return Ok(Template::ChatMl {
                 im_start,
                 im_end,
-                think: tok.piece_id("<think>"),
+                think,
                 force_think: false,
+                bos: tok.bos.filter(|_| tok.add_bos),
+                system_always: nemotron3,
+                closed_think: think
+                    .zip(tok.piece_id("</think>"))
+                    .filter(|_| nemotron3 && source.contains("<think></think>")),
             });
         }
         if let (Some(start_header), Some(end_header), Some(eot)) = (
@@ -152,6 +208,7 @@ impl Template {
             Self::Zephyr { .. } => "zephyr",
             Self::Yi { .. } => "yi",
             Self::DeepSeek { .. } => "deepseek",
+            Self::Nemotron { .. } => "nemotron",
         }
     }
 
@@ -162,7 +219,8 @@ impl Template {
         match self {
             Template::ChatMl {
                 force_think: true, ..
-            } => "<think>\n",
+            }
+            | Template::Nemotron { .. } => "<think>\n",
             _ => "",
         }
     }
@@ -283,11 +341,45 @@ impl Template {
                 im_end,
                 think,
                 force_think,
+                bos,
+                system_always,
+                closed_think,
             } => {
                 let nl = tok.encode("\n")?;
+                ids.extend(*bos);
+                if *system_always && messages.first().is_none_or(|(role, _)| role != "system") {
+                    ids.push(*im_start);
+                    ids.extend(tok.encode("system\n")?);
+                    ids.push(*im_end);
+                    ids.extend_from_slice(&nl);
+                }
                 for (role, content) in messages {
                     ids.push(*im_start);
-                    ids.extend(tok.encode(&format!("{role}\n{content}"))?);
+                    // A past answer keeps what follows its reasoning, behind
+                    // an empty block, as the template does by default
+                    // (`truncate_history_thinking`); one whose block is
+                    // broken is passed through as it is.
+                    match closed_think.filter(|_| role == "assistant") {
+                        Some((open, close)) => {
+                            let answer = match (
+                                content.contains("<think>"),
+                                content.rsplit_once("</think>"),
+                            ) {
+                                (true, Some((_, answer))) => Some(answer),
+                                (false, None) => Some(content.as_str()),
+                                _ => None,
+                            };
+                            ids.extend(tok.encode("assistant\n")?);
+                            match answer {
+                                Some(answer) => {
+                                    ids.extend([open, close]);
+                                    ids.extend(tok.encode(answer.trim_end())?);
+                                }
+                                None => ids.extend(tok.encode(content.trim())?),
+                            }
+                        }
+                        None => ids.extend(tok.encode(&format!("{role}\n{content}"))?),
+                    }
                     ids.push(*im_end);
                     ids.extend_from_slice(&nl);
                 }
@@ -349,6 +441,53 @@ impl Template {
                 ids.push(*assistant);
                 ids.extend(tok.encode("\n")?);
             }
+            Self::Nemotron {
+                bos,
+                system,
+                turn,
+                end,
+                think,
+            } => {
+                // The system turn is always written, empty when the
+                // conversation has none.
+                let (instructions, turns) = match messages.split_first() {
+                    Some(((role, content), rest)) if role == "system" => (content.trim(), rest),
+                    _ => ("", messages),
+                };
+                ids.extend(*bos);
+                ids.push(*system);
+                ids.extend(tok.encode(&format!("System\n{instructions}\n\n"))?);
+                for (role, content) in turns {
+                    match role.as_str() {
+                        "user" => {
+                            ids.push(*turn);
+                            ids.extend(tok.encode(&format!("User\n{}\n", content.trim()))?);
+                        }
+                        "assistant" => {
+                            // History carries the answer without its reasoning.
+                            let reply = content
+                                .split_once("</think>")
+                                .map_or(content.as_str(), |(_, reply)| reply);
+                            ids.push(*turn);
+                            ids.extend(tok.encode(&format!("Assistant\n{}\n", reply.trim()))?);
+                            ids.push(*end);
+                            ids.extend(tok.encode("\n")?);
+                        }
+                        // The template renders a system message only first.
+                        "system" => {}
+                        _ => bail!("Nemotron requires text chat roles"),
+                    }
+                }
+                ids.push(*turn);
+                ids.extend(tok.encode("Assistant\n")?);
+                match think {
+                    Some(t) => {
+                        ids.push(*t);
+                        ids.extend(tok.encode("\n")?);
+                    }
+                    None => ids.extend(tok.encode("<think>\n")?),
+                }
+            }
         }
         Ok(ids)
     }
@@ -368,6 +507,7 @@ impl Template {
             Template::ChatMl { im_end, .. } => stops.push(*im_end),
             Template::Llama3 { eot, .. } => stops.push(*eot),
             Template::Glm { user, .. } => stops.push(*user),
+            Template::Nemotron { end, .. } => stops.push(*end),
         }
         if let Some(eos) = tok.eos {
             if !stops.contains(&eos) {
@@ -458,6 +598,132 @@ mod tests {
         )?;
         assert_eq!(ids, [256, 258, 81, 259, 65, 257, 258, 63, 259]);
         assert_eq!(template.stop_tokens(&tok), [257]);
+        Ok(())
+    }
+
+    /// The markers Yi is recognised by also occur in Nemotron 3's template,
+    /// which is ChatML with a system turn that is always written.
+    #[test]
+    fn nemotron3_is_chatml_with_a_standing_system_turn_and_not_yi() -> Result<()> {
+        let pieces = [
+            "<s>",
+            "</s>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<think>",
+            "</think>",
+        ];
+        let yi = tok(&pieces).with_chat_template(
+            "{% if system_message is defined %}{{ system_message }}{% endif %}\
+             {{ '<|im_start|>user\\n' + content }}",
+        );
+        assert_eq!(Template::detect(&yi)?.name(), "yi");
+
+        let mut tok = tok(&pieces).with_chat_template(
+            "{%- set system_message = \"\" %}\
+             {%- if system_message is defined %}\
+             {{- \"<|im_start|>system\\n\" + system_message }}{%- endif %}\
+             {%- set content = \"<think></think>\" ~ content -%}\
+             {{- '<|im_start|>user\\n' }}{{- '<|im_start|>assistant\\n<think>\\n' }}",
+        );
+        // Without `add_bos_token` a ChatML prompt opens with its first turn.
+        let user = ("user".to_string(), "Hi".to_string());
+        assert_eq!(
+            tok.decode(&Template::detect(&tok)?.prompt(&tok, std::slice::from_ref(&user))?),
+            "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n\
+             <|im_start|>assistant\n"
+        );
+        tok.add_bos = true;
+        let mut template = Template::detect(&tok)?;
+        assert_eq!(template.name(), "chatml");
+        // As the server does for a template that primes the reasoning block.
+        if let Template::ChatMl { force_think, .. } = &mut template {
+            *force_think = true;
+        }
+        assert_eq!(
+            tok.decode(&template.prompt(&tok, std::slice::from_ref(&user))?),
+            "<s><|im_start|>system\n<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n\
+             <|im_start|>assistant\n<think>\n"
+        );
+        let system = ("system".to_string(), "Be brief".to_string());
+        assert_eq!(
+            tok.decode(&template.prompt(&tok, &[system.clone(), user.clone()])?),
+            "<s><|im_start|>system\nBe brief<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n\
+             <|im_start|>assistant\n<think>\n"
+        );
+
+        // A past answer: its reasoning goes, an empty block marks the place.
+        let history = |answer: &str| -> Result<String> {
+            let turns = [
+                user.clone(),
+                ("assistant".to_string(), answer.to_string()),
+                user.clone(),
+            ];
+            let text = tok.decode(&template.prompt(&tok, &turns)?);
+            let (_, rest) = text.split_once("Hi<|im_end|>\n").unwrap();
+            let (past, _) = rest.split_once("<|im_start|>user").unwrap();
+            Ok(past.to_string())
+        };
+        assert_eq!(
+            history(" Hello. ")?,
+            "<|im_start|>assistant\n<think></think> Hello.<|im_end|>\n"
+        );
+        assert_eq!(
+            history("<think>\nA greeting.\n</think>\n\nHello.\n")?,
+            "<|im_start|>assistant\n<think></think>\n\nHello.<|im_end|>\n"
+        );
+        for broken in ["<think>\ncut off", "no opening</think>Hello."] {
+            assert_eq!(
+                history(&format!(" {broken} "))?,
+                format!("<|im_start|>assistant\n{broken}<|im_end|>\n")
+            );
+        }
+        // The empty block is two special tokens, not their spelling.
+        let ids = template.prompt(&tok, &[user.clone(), ("assistant".into(), "Hello.".into())])?;
+        let (open, close) = (
+            tok.piece_id("<think>").unwrap(),
+            tok.piece_id("</think>").unwrap(),
+        );
+        assert!(ids.windows(2).any(|pair| pair == [open, close]));
+        Ok(())
+    }
+
+    #[test]
+    fn nemotron_turns_ride_on_special_slots_named_by_the_template() -> Result<()> {
+        let pieces = [
+            "<s>",
+            "</s>",
+            "<SPECIAL_10>",
+            "<SPECIAL_11>",
+            "<SPECIAL_12>",
+        ];
+        // The slots alone do not make a Nemotron: a Mistral-family
+        // vocabulary has them too.
+        assert!(Template::detect(&tok(&pieces)).is_err());
+        let tok = tok(&pieces).with_chat_template("{{- '<SPECIAL_11>User\n' + content }}");
+        let template = Template::detect(&tok)?;
+        assert_eq!(template.name(), "nemotron");
+        let turns = [
+            ("system".into(), " Be brief ".into()),
+            ("user".into(), " Hi ".into()),
+            ("assistant".into(), "<think>\nhm\n</think>\n\nHello".into()),
+            ("user".into(), "Bye".into()),
+        ];
+        let ids = template.prompt(&tok, &turns)?;
+        assert_eq!(
+            tok.decode(&ids),
+            "<s><SPECIAL_10>System\nBe brief\n\n<SPECIAL_11>User\nHi\n\
+             <SPECIAL_11>Assistant\nHello\n<SPECIAL_12>\n\
+             <SPECIAL_11>User\nBye\n<SPECIAL_11>Assistant\n<think>\n"
+        );
+        // Without a system message the system turn is still there, empty.
+        let ids = template.prompt(&tok, &turns[1..2])?;
+        assert_eq!(
+            tok.decode(&ids),
+            "<s><SPECIAL_10>System\n\n\n<SPECIAL_11>User\nHi\n<SPECIAL_11>Assistant\n<think>\n"
+        );
+        assert_eq!(template.think_prefix(), "<think>\n");
+        assert_eq!(template.stop_tokens(&tok), [260, 257]);
         Ok(())
     }
 

@@ -63,7 +63,10 @@ pub(crate) async fn dispatch_rpc(app: &App, req: &Value) -> Option<Value> {
                 "schedule_create",
                 "schedule_list",
             ];
-            let reg = app.plugins.read().unwrap();
+            let reg = app
+                .plugins
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let plugin_count = reg.values().filter(|s| s.client.is_some()).count();
             tools.sort_unstable();
             Some(rpc_ok(
@@ -116,7 +119,7 @@ pub(crate) async fn dispatch_rpc(app: &App, req: &Value) -> Option<Value> {
             let tx = app
                 .sessions
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(sid)
                 .map(|(_, tx)| tx.clone());
             if let Some(tx) = tx {

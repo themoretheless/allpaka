@@ -60,6 +60,29 @@ impl FileBuilder {
         self
     }
 
+    pub fn bool_kv(mut self, k: &str, v: bool) -> Self {
+        self.key(k);
+        self.kvs.extend_from_slice(&7u32.to_le_bytes());
+        self.kvs.push(u8::from(v));
+        self.kv_count += 1;
+        self
+    }
+
+    /// An INT32 array, which is how gguf-py writes a Python list of ints
+    /// (per-block head counts and FFN widths).
+    pub fn i32_array_kv(mut self, k: &str, items: &[i32]) -> Self {
+        self.key(k);
+        self.kvs.extend_from_slice(&9u32.to_le_bytes());
+        self.kvs.extend_from_slice(&5u32.to_le_bytes());
+        self.kvs
+            .extend_from_slice(&(items.len() as u64).to_le_bytes());
+        for v in items {
+            self.kvs.extend_from_slice(&v.to_le_bytes());
+        }
+        self.kv_count += 1;
+        self
+    }
+
     pub fn f32_kv(mut self, k: &str, v: f32) -> Self {
         self.key(k);
         self.kvs.extend_from_slice(&6u32.to_le_bytes());

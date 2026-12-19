@@ -463,6 +463,9 @@ pub fn ffn_batch_grouped(req: &GroupedFfnReq) -> Option<Vec<f32>> {
                 if gpu.pf_failed {
                     return None;
                 }
+                // SAFETY: `prefill_drain` waited for every GPU writer, and the
+                // planner reserved `n_logits` f32 at `r_at` in y_arena and at
+                // `rl.logits` in route_buf.
                 unsafe {
                     let rb = gpu.route_buf.contents() as *mut f32;
                     let src = (gpu.y_arena.contents() as *const f32).add(r_at);
@@ -483,6 +486,10 @@ pub fn ffn_batch_grouped(req: &GroupedFfnReq) -> Option<Vec<f32>> {
             .new_buffer((x_total * 4) as u64, MTLResourceOptions::StorageModeShared)
     });
     let tables = tail_table.as_ref().unwrap_or(&gpu.x_arena);
+    // SAFETY: the bump plan above sized the arena for every offset used below
+    // (x_at, table_at, tok_at, off_at, hrow_at, hw_at); every write stays in
+    // its reserved range, the head table is not resized, and no command buffer
+    // reads these regions yet.
     unsafe {
         let xp = tables.contents() as *mut f32;
         if indexed {
@@ -578,7 +585,10 @@ pub fn ffn_batch_grouped(req: &GroupedFfnReq) -> Option<Vec<f32>> {
                         staged.push(($label, cmd.to_owned()));
                     } else {
                         cmd.wait_until_completed();
+                        // SAFETY: `cmd` completed and is a live command
+                        // buffer; both properties return f64 seconds.
                         let gs: f64 = unsafe { msg_send![cmd, GPUStartTime] };
+                        // SAFETY: same completed command buffer; f64 result.
                         let ge: f64 = unsafe { msg_send![cmd, GPUEndTime] };
                         eprintln!("ffn {}: {:.3} ms", $label, (ge - gs) * 1e3);
                     }
@@ -1118,13 +1128,19 @@ pub fn ffn_batch_grouped(req: &GroupedFfnReq) -> Option<Vec<f32>> {
             let mut prev_ke: Option<f64> = None;
             for (label, c) in &staged {
                 let c: &metal::CommandBufferRef = c;
+                // SAFETY: each staged command buffer was committed and
+                // waited above; these properties return f64 seconds.
                 let ks: f64 = unsafe { msg_send![c, kernelStartTime] };
+                // SAFETY: same staged command buffer; f64 result.
                 let ke: f64 = unsafe { msg_send![c, kernelEndTime] };
                 let gap = prev_ke.map_or(0.0, |p| (ks - p).max(0.0) * 1e3);
                 eprintln!("ffn {}: {:.3} ms (gap {:.3})", label, (ke - ks) * 1e3, gap);
                 prev_ke = Some(ke);
             }
+            // SAFETY: the tail command buffer was committed and waited above;
+            // the kernel time properties return f64 seconds.
             let ks: f64 = unsafe { msg_send![cmd, kernelStartTime] };
+            // SAFETY: same completed tail command buffer; f64 result.
             let ke: f64 = unsafe { msg_send![cmd, kernelEndTime] };
             let gap = prev_ke.map_or(0.0, |p| (ks - p).max(0.0) * 1e3);
             eprintln!("ffn tail: {:.3} ms (gap {:.3})", (ke - ks) * 1e3, gap);
@@ -1137,7 +1153,10 @@ pub fn ffn_batch_grouped(req: &GroupedFfnReq) -> Option<Vec<f32>> {
         WAIT_NS.fetch_add(t_wait.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if !defer && !onebuf && policy.ffn_time {
             use objc::{msg_send, sel, sel_impl};
+            // SAFETY: `cmd` was committed and waited above; the GPU time
+            // properties return f64 seconds.
             let gs: f64 = unsafe { msg_send![cmd, GPUStartTime] };
+            // SAFETY: same completed command buffer; f64 result.
             let ge: f64 = unsafe { msg_send![cmd, GPUEndTime] };
             eprintln!("ffnbuf: {:.3} ms", (ge - gs) * 1e3);
         }
@@ -1153,6 +1172,9 @@ pub fn ffn_batch_grouped(req: &GroupedFfnReq) -> Option<Vec<f32>> {
             req.total_rows
         };
         let mut out = vec![0f32; out_rows * req.hidden];
+        // SAFETY: the final command completed and the arena is still locked;
+        // `out` has exactly `out_rows * hidden` f32 values, matching the
+        // reserved `out_at` region read here.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 (gpu.y_arena.contents() as *const f32).add(out_at),
