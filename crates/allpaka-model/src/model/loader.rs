@@ -285,6 +285,8 @@ impl<'a> Model<'a> {
             layers,
             mtp,
             output,
+            #[cfg(target_os = "macos")]
+            hybrid: std::sync::OnceLock::new(),
             rope_inv_freq,
             cpu_rope,
             rope_inv_freq_swa: match &config.gemma {

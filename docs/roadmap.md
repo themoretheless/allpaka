@@ -150,15 +150,17 @@ decode (`18.3` vs `25.3 tok/s`), а `gpu_ffnbench` локализовал узк
 2. **MTP-35B на CUDA** — проверка greedy/verify паритета спекулятивного блока
    `nextn` против монолита.
 3. **Nemotron-H (`nemotron_h`, `nemotron_h_moe`)** — гибрид Mamba2 / внимание /
-   ReLU²-MLP и MoE считается на послойном пути (`Experimental`). Nemotron 3
+   ReLU²-MLP (`Experimental`). На Metal плотный вариант считает все блоки
+   одним командным буфером (`gpu/metal/hybrid.rs`), MoE-вариант и CUDA идут
+   послойно. До слияния буферов Nemotron 3
    Nano 4B на Metal проходит `allpaka verify --decode 32` на пяти промптах
    (argmax 160/160, расхождение до 0,03) при 68% prefill и 65% decode от
    llama.cpp: `docs/benchmarks/2026-12-20-verify-nemotron3-nano-4b-m4max.md`,
    там же порядок запуска на RTX 5090. Осталось: прогон на CUDA; `verify`
    для `nemotron_h_moe` на настоящем GGUF (Nemotron 3 Nano 30B-A3B, пока
    сверен только на синтетических файлах,
-   `crates/allpaka-model/tests/nemotron_h.rs`); GPU-ядра для свёртки и скана
-   Mamba2 и для ReLU², без которых порог P8 по скорости недостижим;
+   `crates/allpaka-model/tests/nemotron_h.rs`); слитый проход для MoE-блоков
+   и для CUDA; замер P8 на свободной машине;
    пре-токенизатор по регулярному выражению (пробелы подряд и отступы
    режутся не как у llama.cpp); черновая голова MTP; выбор экспертов по
    группам (`expert_group_count > 1`). Плотный `nemotron` (Minitron,

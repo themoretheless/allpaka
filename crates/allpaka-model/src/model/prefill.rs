@@ -191,6 +191,12 @@ impl<'a> Model<'a> {
         }
         let hidden = self.config.hidden as usize;
         #[cfg(target_os = "macos")]
+        if dump.is_none() && m > 1 {
+            if let Some(logits) = self.hybrid_prompt(tokens, s)? {
+                return Ok(logits);
+            }
+        }
+        #[cfg(target_os = "macos")]
         let _prompt = allpaka_backend::gpu::prompt_projection_scope(s.pos(), m);
         let output = BatchOutput::Last;
         // A dump needs the residual, and recording or recurrent layers
@@ -310,6 +316,11 @@ impl<'a> Model<'a> {
         let prefill_fused_ok =
             attn_block_ok && window_ok && !s.ssm.as_ref().is_some_and(|st| st.needs_host_slots());
         drop(embed_span);
+
+        #[cfg(target_os = "macos")]
+        if let Some(rows) = self.hybrid_rows(&xs, m, s, false)? {
+            return Ok(BatchValue::Residual(rows.into()));
+        }
 
         // The fully fused prefill: xs lives on the GPU for the whole chunk,
         // norms / residual adds / router / combine all run there, and the

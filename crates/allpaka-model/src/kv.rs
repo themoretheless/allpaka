@@ -33,7 +33,7 @@ impl std::error::Error for GpuViewError {}
 /// A `Vec` would do for the CPU, but `newBufferWithBytesNoCopy` insists on a
 /// page-aligned pointer over whole pages, and the attention kernel reads the
 /// cache the CPU just wrote. One allocation covers every layer's K and V.
-struct Region {
+pub(crate) struct Region {
     ptr: *mut u16,
     elems: usize,
     layout: std::alloc::Layout,
@@ -54,7 +54,7 @@ impl Region {
     /// whole region, and a reference to uninitialised integers is undefined
     /// behaviour. At least one page, because a zero-sized `alloc` is too
     /// (an empty cache, e.g. `capacity == 0`, still gets a valid region).
-    fn zeroed(elems: usize) -> Self {
+    pub(crate) fn zeroed(elems: usize) -> Self {
         let bytes = (elems * 2).div_ceil(Self::PAGE).max(1) * Self::PAGE;
         let layout =
             std::alloc::Layout::from_size_align(bytes, Self::PAGE).expect("kv cache layout");
@@ -82,12 +82,12 @@ impl Region {
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.elems) }
     }
 
-    fn as_bytes(&self) -> &[u8] {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
         // SAFETY: the same `elems * 2` initialised bytes viewed as u8 (align 1).
         unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.elems * 2) }
     }
 
-    fn as_bytes_mut(&mut self) -> &mut [u8] {
+    pub(crate) fn as_bytes_mut(&mut self) -> &mut [u8] {
         // SAFETY: as `as_bytes`, unique through `&mut self`.
         unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut u8, self.elems * 2) }
     }
@@ -505,6 +505,13 @@ impl SsmCache {
             // outlives `shared`.
             self.shared = unsafe { allpaka_backend::gpu::wrap_region(self.store.as_bytes()) };
         }
+        self.shared.as_ref()
+    }
+
+    /// The region as `gpu_view` wrapped it, for callers that already hold
+    /// a shared borrow.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn gpu_view_ref(&self) -> Option<&allpaka_backend::gpu::SharedRegion> {
         self.shared.as_ref()
     }
 
