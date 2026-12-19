@@ -5,21 +5,26 @@
 //! so there is no external tokenizer file to drift out of sync with the
 //! weights.
 //!
-//! One honest simplification: real byte-level BPE first splits text with a
-//! regex pre-tokenizer before merging. This implementation splits on
-//! whitespace boundaries only (space attached to the following word, GPT-2
-//! style). Merges learned by the reference tokenizer almost never cross the
-//! boundaries the regex would have introduced within such a segment, so the
-//! ids agree on ordinary text; pathological inputs (long digit runs, mixed
-//! scripts) can tokenise differently. The forward pass is indifferent - it
-//! sees ids either way - but byte-exact parity with llama.cpp tokenisation is
-//! not claimed.
+//! Byte-level BPE cuts a text into pieces before it merges anything, and
+//! merges never cross a cut. Which cuts is a property of the vocabulary: the
+//! file names its rule set in `tokenizer.ggml.pre`, and the `pretokenizer`
+//! module applies the rules llama.cpp does for that name, down to runs of
+//! spaces, indentation and digit grouping, so plain text gets the ids the
+//! reference gives it. A name this module does not know falls back to
+//! cutting at whitespace only, which agrees on ordinary prose and not beyond.
+//! Special tokens are not looked for in the text: templates insert them by id.
 
 use crate::id_hash::{id_map, IdMap};
 use anyhow::{bail, Context, Result};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+mod pretokenizer;
+#[cfg(test)]
+mod reference;
 mod sentencepiece;
+mod unicode;
+
+use pretokenizer::PreTokenizer;
 
 /// One entry of the merge queue: the rank that queued it, the two positions, and the
 /// two symbols that were adjacent there. A stale entry is dropped by comparing the
@@ -44,6 +49,11 @@ pub struct Tokenizer {
     byte_sym: [u32; 256],
     /// Precomputed vocabulary token ID for each raw byte `0..256` (`u32::MAX` if absent).
     byte_vocab_id: [u32; 256],
+    /// Where a text is cut before merging: the file's `tokenizer.ggml.pre`.
+    pre: PreTokenizer,
+    /// A piece that is a vocabulary entry as a whole is that token, whatever
+    /// the merge table would have made of it. Set by the same rule name.
+    whole_pieces: bool,
     pub eos: Option<u32>,
     pub bos: Option<u32>,
     /// The file's `add_bos_token`: every prompt opens with [`Self::bos`]. A
@@ -118,7 +128,10 @@ impl Tokenizer {
                 let merge_rules = f
                     .merges()
                     .context("GGUF carries no tokenizer.ggml.merges")?;
-                Self::assemble(pieces, merge_rules.to_vec())?
+                let mut tokenizer = Self::assemble(pieces, merge_rules.to_vec())?;
+                (tokenizer.pre, tokenizer.whole_pieces) =
+                    PreTokenizer::from_name(f.meta_str("tokenizer.ggml.pre"));
+                tokenizer
             }
         };
         tokenizer.chat_template = f.meta_str("tokenizer.chat_template").map(Into::into);
@@ -136,6 +149,9 @@ impl Tokenizer {
     /// behind it. Tests in this workspace and in the CLI need a real merge table -
     /// nothing else exercises the encoding path - and writing a GGUF for each of
     /// them would be the slower way to say the same thing.
+    ///
+    /// It cuts text at whitespace only, as a file with an unknown
+    /// `tokenizer.ggml.pre` does; [`Self::with_pre_tokenizer`] picks a rule set.
     pub fn for_testing(pieces: &[String], merge_rules: &[String]) -> Result<Self> {
         Self::assemble(pieces.to_vec(), merge_rules.to_vec())
     }
@@ -146,6 +162,15 @@ impl Tokenizer {
     #[must_use]
     pub fn with_chat_template(mut self, source: &str) -> Self {
         self.chat_template = Some(source.into());
+        self
+    }
+
+    /// The rule set a GGUF with this `tokenizer.ggml.pre` would have selected
+    /// (`None` for a file without the key), for a tokenizer built by
+    /// [`Self::for_testing`].
+    #[must_use]
+    pub fn with_pre_tokenizer(mut self, name: Option<&str>) -> Self {
+        (self.pre, self.whole_pieces) = PreTokenizer::from_name(name);
         self
     }
 
@@ -239,6 +264,8 @@ impl Tokenizer {
             merges,
             byte_sym,
             byte_vocab_id,
+            pre: PreTokenizer::Whitespace,
+            whole_pieces: false,
         })
     }
 
@@ -277,9 +304,12 @@ impl Tokenizer {
         }
         let mut out = Vec::new();
         let mut scratch = Scratch::default();
-        for segment in segments(text) {
-            self.encode_segment(segment, &mut out, &mut scratch)?;
-        }
+        let mut kinds = Vec::new();
+        unicode::classify(text, &mut kinds);
+        let raw = text.as_bytes();
+        self.pre.split(raw, &kinds, |lo, hi| {
+            self.encode_segment(&raw[lo..hi], &mut out, &mut scratch)
+        })?;
         Ok(out)
     }
 
@@ -293,13 +323,7 @@ impl Tokenizer {
         }
     }
 
-    fn encode_segment(
-        &self,
-        segment: &str,
-        out: &mut Vec<u32>,
-        scratch: &mut Scratch,
-    ) -> Result<()> {
-        let raw = segment.as_bytes();
+    fn encode_segment(&self, raw: &[u8], out: &mut Vec<u32>, scratch: &mut Scratch) -> Result<()> {
         let n = raw.len();
         if n == 0 {
             return Ok(());
@@ -312,6 +336,16 @@ impl Tokenizer {
             }
             out.push(vid);
             return Ok(());
+        }
+        if self.whole_pieces {
+            // The vocabulary is keyed by the printable spelling of a piece.
+            let spelling = &mut scratch.spelling;
+            spelling.clear();
+            spelling.extend(raw.iter().map(|&b| BYTE_TO_CHAR[b as usize]));
+            if let Some(&id) = self.ids.get(spelling.as_str()) {
+                out.push(id);
+                return Ok(());
+            }
         }
 
         let mut syms = std::mem::take(&mut scratch.syms);
@@ -461,37 +495,16 @@ impl Tokenizer {
     }
 }
 
-/// Split text into BPE segments: a run of whitespace is attached to the word
-/// that follows it, which is how the GPT-2 alphabet expects spaces to travel.
-fn segments(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut seg_start = 0;
-    let mut in_word = false;
-    for (idx, ch) in text.char_indices() {
-        if ch.is_whitespace() {
-            if in_word && idx > seg_start {
-                out.push(&text[seg_start..idx]);
-                seg_start = idx;
-            }
-            in_word = false;
-        } else {
-            in_word = true;
-        }
-    }
-    if seg_start < text.len() {
-        out.push(&text[seg_start..]);
-    }
-    out
-}
-
-/// Reusable workspace for one encode call: the symbol list, the neighbour links and
-/// the merge queue. A prompt is thousands of whitespace-delimited segments, and
-/// allocating three vectors per segment cost more than the merging itself.
+/// Reusable workspace for one encode call: the symbol list, the neighbour links,
+/// the merge queue and the spelling of the piece being looked up. A prompt is
+/// thousands of pieces, and allocating three vectors per piece cost more than the
+/// merging itself.
 #[derive(Default)]
 struct Scratch {
     syms: Vec<u32>,
     links: Vec<[u32; 3]>,
     heap: MergeQueue,
+    spelling: String,
 }
 
 /// The GPT-2 byte-to-printable-character bijection: printable ASCII and two
@@ -542,13 +555,6 @@ mod tests {
         assert_eq!(table[b'a' as usize], 'a');
         assert_eq!(table[b' ' as usize], '\u{120}'); // 'Ġ'
         assert_eq!(table[b'\n' as usize], '\u{10a}'); // 'Ċ'
-    }
-
-    #[test]
-    fn whitespace_travels_with_the_following_word() {
-        assert_eq!(segments("a b  c"), vec!["a", " b", "  c"]);
-        assert_eq!(segments("  lead"), vec!["  lead"]);
-        assert_eq!(segments("tail "), vec!["tail", " "]);
     }
 }
 
@@ -709,6 +715,32 @@ mod fixture {
                 encode * 1e3,
                 prose.len() as f64 / encode / 1e6
             );
+            // The fixture names no rule set, so the line above is the default
+            // one. These are the ones real models name, on prose and on text
+            // that is mostly indentation, digits and punctuation.
+            let code = "    if (x[i] >= 1024) {\n\t\treturn fooBar(x, 3.14159);  // ok\n    }\n\n"
+                .repeat(700);
+            let mut tokenizer = tokenizer;
+            for name in [
+                "no-such-rule-set",
+                "qwen2",
+                "llama-bpe",
+                "tekken",
+                "deepseek-v3",
+            ] {
+                tokenizer = tokenizer.with_pre_tokenizer(Some(name));
+                let mut line = format!("  {name}:");
+                for text in [&prose, &code] {
+                    let mut best = f64::MAX;
+                    for _ in 0..5 {
+                        let t = Instant::now();
+                        std::hint::black_box(tokenizer.encode(text).unwrap());
+                        best = best.min(t.elapsed().as_secs_f64());
+                    }
+                    line += &format!(" {:.1} MB/s", text.len() as f64 / best / 1e6);
+                }
+                println!("{line} (prose, code)");
+            }
             std::fs::remove_file(&path).ok();
         }
         std::fs::remove_dir_all(&dir).ok();
@@ -769,6 +801,54 @@ mod fixture {
             tokenizer.encode("the the the").unwrap(),
             vec![the, space, the, space, the]
         );
+    }
+
+    /// The rule set is the file's to name: the same vocabulary gives other ids
+    /// under another `tokenizer.ggml.pre`, and none of this may come from
+    /// anywhere but the key.
+    #[test]
+    fn from_gguf_reads_the_rule_name() {
+        let mut pieces = single_pieces();
+        let merges: Vec<String> = ["b c", "a b", "ab c", "1 2"].map(String::from).to_vec();
+        pieces.extend(["bc", "ab", "abc", "12"].map(String::from));
+        let id = |piece: &str| pieces.iter().position(|p| p == piece).unwrap() as u32;
+        let dir = std::env::temp_dir().join(format!("allpaka-pre-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let load = |pre: Option<&str>| {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(b"GGUF");
+            bytes.extend_from_slice(&3u32.to_le_bytes());
+            bytes.extend_from_slice(&0u64.to_le_bytes());
+            bytes.extend_from_slice(&(3 + u64::from(pre.is_some())).to_le_bytes());
+            kv_string(&mut bytes, "tokenizer.ggml.model", "gpt2");
+            if let Some(pre) = pre {
+                kv_string(&mut bytes, "tokenizer.ggml.pre", pre);
+            }
+            kv_string_array(&mut bytes, "tokenizer.ggml.tokens", &pieces);
+            kv_string_array(&mut bytes, "tokenizer.ggml.merges", &merges);
+            let path = dir.join("pre.gguf");
+            std::fs::write(&path, &bytes).unwrap();
+            Tokenizer::from_gguf(&allpaka_gguf::GgufFile::open(&path).unwrap()).unwrap()
+        };
+        let encode = |pre: Option<&str>| load(pre).encode("abc 12").unwrap();
+        let space = id(chr_space());
+        // Merging takes `b c` first and never arrives at `abc`.
+        let merged = [id("a"), id("bc")];
+        // Qwen cuts every digit off; Llama 3 keeps up to three together and
+        // takes a piece that is in the vocabulary as it stands.
+        assert_eq!(
+            encode(Some("qwen2")),
+            [merged[0], merged[1], space, id("1"), id("2")]
+        );
+        assert_eq!(encode(Some("llama-bpe")), [id("abc"), space, id("12")]);
+        // No key: digits part from their space, and merge.
+        assert_eq!(encode(None), [merged[0], merged[1], space, id("12")]);
+        // A name nobody knows: whitespace boundaries only.
+        assert_eq!(
+            encode(Some("no-such-rule-set")),
+            [merged[0], merged[1], space, id("12")]
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn chr_space() -> &'static str {

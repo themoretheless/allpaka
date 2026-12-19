@@ -92,6 +92,9 @@ impl Tokenizer {
             merges: id_map(0),
             byte_sym: [0; 256],
             byte_vocab_id,
+            // A scored vocabulary has cutting rules of its own.
+            pre: super::PreTokenizer::Whitespace,
+            whole_pieces: false,
             eos: None,
             bos: None,
             add_bos: false,
