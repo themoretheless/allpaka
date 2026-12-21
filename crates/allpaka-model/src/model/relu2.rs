@@ -68,6 +68,50 @@ pub(crate) struct Relu2Moe<'a> {
 }
 
 impl Relu2Moe<'_> {
+    /// Every routed expert of the chunk in one GPU submission, then the
+    /// weighted combine on the host. `None` when the GPU declines.
+    fn grouped(
+        &self,
+        latent: &[f32],
+        m: usize,
+        groups: &[Vec<(usize, f32)>],
+        used: &[usize],
+    ) -> Option<Vec<f32>> {
+        let width = self.width;
+        let mut table = Vec::with_capacity(used.len());
+        let mut tok = Vec::new();
+        for &e in used {
+            table.push([e as u32, tok.len() as u32, groups[e].len() as u32]);
+            tok.extend(groups[e].iter().map(|&(i, _)| i as u32));
+        }
+        let outs = QuantMat::relu2_grouped(
+            &self.up_exps,
+            &self.down_exps,
+            self.router.n_out,
+            width,
+            self.expert_ffn,
+            &table,
+            &latent[..m * width],
+            &tok,
+        )?;
+        if outs.len() != tok.len() * width {
+            return None;
+        }
+        let mut mixed = vec![0f32; m * width];
+        let mut row = 0;
+        for &e in used {
+            for &(i, weight) in &groups[e] {
+                ops::add_scaled_slice(
+                    &mut mixed[i * width..(i + 1) * width],
+                    &outs[row * width..(row + 1) * width],
+                    weight,
+                );
+                row += 1;
+            }
+        }
+        Some(mixed)
+    }
+
     pub(crate) fn forward_batch(&self, hs: &[f32], m: usize) -> Result<Vec<f32>> {
         let width = self.width;
         let n_expert = self.router.n_out;
@@ -104,6 +148,16 @@ impl Relu2Moe<'_> {
             Some(w) => Cow::Owned(w.matmul(hs, m)?),
             None => Cow::Borrowed(hs),
         };
+        if let Some(mixed) = self.grouped(&latent, m, &groups, &used) {
+            let mut out = match &self.latent_up {
+                Some(w) => w.matmul(&mixed, m)?,
+                None => mixed,
+            };
+            if let Some(shared) = &self.shared {
+                ops::add_assign_slice(&mut out, &shared.forward_batch(hs, m)?);
+            }
+            return Ok(out);
+        }
         let mut ups = Vec::with_capacity(used.len());
         let mut downs = Vec::with_capacity(used.len());
         let mut gathered = Vec::with_capacity(used.len());

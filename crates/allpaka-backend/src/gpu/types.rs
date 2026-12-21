@@ -500,6 +500,9 @@ pub struct GroupedFfnReq<'a> {
     pub shared: Option<GroupedShared<'a>>,
     /// Optional GPU-side routing (fused path).
     pub route: Option<GroupedRoute<'a>>,
+    /// Nemotron-H: `relu(up)^2` without a gate projection (`gate` is
+    /// ignored). Host-routed, unfused chunks only.
+    pub relu2: bool,
 }
 
 #[cfg(any(test, target_os = "macos", feature = "cuda"))]

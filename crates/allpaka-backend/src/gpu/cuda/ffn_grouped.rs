@@ -181,6 +181,9 @@ pub fn ffn_batch(reqs: &[FfnReq]) -> Option<Vec<Vec<f32>>> {
 }
 
 pub fn ffn_batch_grouped(req: &GroupedFfnReq) -> Option<Vec<f32>> {
+    if req.relu2 {
+        return None;
+    }
     if crate::gpu::types::dense_identity(req) {
         return try_dense_ffn_pf(req);
     }

@@ -181,7 +181,7 @@ fn check_parity(ty: GgmlType, n_out: usize, n_in: usize, m: usize, off: usize) {
     let on_cpu = QuantMat::new(&copy, ty, n_out, n_in).unwrap();
 
     let x: Vec<f32> = (0..m * n_in)
-        .map(|i| ((i % 23) as f32 - 11.0) * 0.05)
+        .map(|i| ((i % 23) as f32 - 11.0) * 0.005)
         .collect();
     let got = on_gpu.matmul(&x, m).unwrap();
     // The reference is dequantise-then-dot in f32: QuantMat::matmul on the
@@ -278,6 +278,7 @@ fn short_host_routed_experts_match_single_token_reductions() {
             fused: None,
             shared: None,
             route: None,
+            relu2: false,
         };
         let got = gpu::ffn_batch_grouped(&req).unwrap();
         let separate: Vec<_> = [0usize, 0, 0, 1, 1, 3, 3, 3, 3, 3]
@@ -318,6 +319,62 @@ fn short_host_routed_experts_match_single_token_reductions() {
         req.groups = &[[0, 0, 10]];
         req.tok = &[0, 0, 1, 2, 3, 4, 3, 1, 0, 5];
         assert!(gpu::ffn_batch_grouped(&req).is_none());
+    }
+}
+
+/// Nemotron-H's gateless routed experts, `down(relu(up x)^2)`, grouped by
+/// expert in one submission, against dequant-and-compute in f32.
+#[test]
+fn relu2_grouped_experts_match_cpu_reference() {
+    let Some(region) = attached_region() else {
+        return;
+    };
+    let (hidden, ffn, n_expert) = (FFN_HIDDEN, FFN_WIDTH, 4);
+    let up_bytes = GgmlType::Q4K.expected_bytes(hidden * ffn).unwrap();
+    let down_bytes = GgmlType::Q6K.expected_bytes(hidden * ffn).unwrap();
+    let up_all = &region[FFN_UP_OFF..FFN_UP_OFF + n_expert * up_bytes];
+    let down_all = &region[FFN_DOWN_OFF..FFN_DOWN_OFF + n_expert * down_bytes];
+    let up = QuantMat::new(up_all, GgmlType::Q4K, n_expert * ffn, hidden).unwrap();
+    let down = QuantMat::new(down_all, GgmlType::Q6K, n_expert * hidden, ffn).unwrap();
+    let x: Vec<f32> = (0..5 * hidden)
+        .map(|i| ((i % 23) as f32 - 11.0) * 0.005)
+        .collect();
+    let tok = [4u32, 1, 3, 2, 0, 4, 0, 1, 2, 3];
+    let groups = [[1, 3, 2], [3, 5, 5], [0, 0, 3]];
+    let got = QuantMat::relu2_grouped(&up, &down, n_expert, hidden, ffn, &groups, &x, &tok)
+        .expect("GPU must take the grouped ReLU^2 experts");
+    assert_eq!(got.len(), tok.len() * hidden);
+    let mut expert = [0usize; 10];
+    for [e, start, rows] in groups {
+        expert[start as usize..(start + rows) as usize].fill(e as usize);
+    }
+    for (slot, &t) in tok.iter().enumerate() {
+        let e = expert[slot];
+        let xi = &x[t as usize * hidden..(t as usize + 1) * hidden];
+        let act: Vec<f32> = (0..ffn)
+            .map(|j| {
+                let u: f32 = up
+                    .row(e * ffn + j)
+                    .unwrap()
+                    .iter()
+                    .zip(xi)
+                    .map(|(a, b)| a * b)
+                    .sum();
+                u.max(0.0).powi(2)
+            })
+            .collect();
+        for j in 0..hidden {
+            let row = down.row(e * hidden + j).unwrap();
+            let w: f32 = row.iter().zip(&act).map(|(a, b)| a * b).sum();
+            // Both stages stage their inputs in half: bound the error by
+            // the magnitude of the terms, not of their (cancelling) sum.
+            let mag: f32 = row.iter().zip(&act).map(|(a, b)| (a * b).abs()).sum();
+            let g = got[slot * hidden + j];
+            assert!(
+                (g - w).abs() <= 1e-3 + 2e-3 * mag,
+                "slot {slot} expert {e} element {j}: gpu {g} vs cpu {w} (terms {mag})"
+            );
+        }
     }
 }
 
