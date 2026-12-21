@@ -368,10 +368,18 @@ fn nemotron_h_layer<'a>(
         }
     } else if has("ffn_gate_inp") {
         layer.ffn_norm = norm;
-        layer.ffn = Ffn::Relu2Moe(relu2_moe(f, i, config)?);
+        layer.ffn = Ffn::Relu2Moe(relu2_moe(f, i, config, owned_weights)?);
     } else if has("ffn_up") {
         layer.ffn_norm = norm;
-        layer.ffn = Ffn::Relu2(relu2_mlp(f, i, "ffn_up", "ffn_down", hidden, true)?);
+        layer.ffn = Ffn::Relu2(relu2_mlp(
+            f,
+            i,
+            "ffn_up",
+            "ffn_down",
+            hidden,
+            true,
+            owned_weights,
+        )?);
     } else {
         bail!("blk.{i} carries no Mamba2, attention or feed-forward tensors");
     }
@@ -438,6 +446,7 @@ fn relu2_mlp<'a>(
     down: &str,
     n_in: usize,
     biased: bool,
+    owned_weights: &mut Vec<Box<[f32]>>,
 ) -> Result<Relu2Mlp<'a>> {
     let up_name = format!("blk.{i}.{up}.weight");
     let width = f
@@ -456,8 +465,14 @@ fn relu2_mlp<'a>(
         }
     };
     Ok(Relu2Mlp {
-        up: qmat(f, &up_name, width, n_in)?,
-        down: qmat(f, &format!("blk.{i}.{down}.weight"), n_in, width)?,
+        up: qmat_q5_1_as_q8_0(f, &up_name, width, n_in, owned_weights)?,
+        down: qmat_q5_1_as_q8_0(
+            f,
+            &format!("blk.{i}.{down}.weight"),
+            n_in,
+            width,
+            owned_weights,
+        )?,
         up_bias: bias(up, width)?,
         down_bias: bias(down, n_in)?,
     })
@@ -467,7 +482,12 @@ fn relu2_mlp<'a>(
 /// FFN width come from the stacked tensors rather than the metadata: Puzzle
 /// models size every block differently, and a latent projection narrows
 /// what the experts see.
-fn relu2_moe<'a>(f: &'a GgufFile, i: usize, config: &Config) -> Result<Relu2Moe<'a>> {
+fn relu2_moe<'a>(
+    f: &'a GgufFile,
+    i: usize,
+    config: &Config,
+    owned_weights: &mut Vec<Box<[f32]>>,
+) -> Result<Relu2Moe<'a>> {
     let name = |part: &str| format!("blk.{i}.{part}.weight");
     let moe = config
         .moe
@@ -528,6 +548,7 @@ fn relu2_moe<'a>(f: &'a GgufFile, i: usize, config: &Config) -> Result<Relu2Moe<
                 "ffn_down_shexp",
                 hidden,
                 false,
+                owned_weights,
             )?)
         } else {
             None
@@ -574,6 +595,53 @@ fn qmat_f32ish<'a>(
         n_out,
         n_in,
     )?)
+}
+
+/// A projection that may be Q5_1 (ggml id 7, Nemotron 3 Nano's shared-expert
+/// up projection). No kernel reads Q5_1, so such a tensor is requantised to
+/// Q8_0 at load, which every CPU and GPU path supports and which keeps more
+/// precision than the 5-bit source. The copy lives in `Model::_owned_weights`
+/// like the BF16 conversions in `qmat_f32ish`.
+fn qmat_q5_1_as_q8_0<'a>(
+    f: &'a GgufFile,
+    name: &str,
+    n_out: usize,
+    n_in: usize,
+    owned_weights: &mut Vec<Box<[f32]>>,
+) -> Result<QuantMat<'a>> {
+    let t = f
+        .tensor(name)
+        .with_context(|| format!("GGUF has no tensor {name:?}"))?;
+    if t.ggml_type != allpaka_gguf::GgmlType::Q5_1 {
+        return qmat(f, name, n_out, n_in);
+    }
+    if t.dims.len() != 2 || t.dims[0] != n_in as u64 || t.dims[1] != n_out as u64 {
+        bail!(
+            "tensor {name:?} has shape {:?}, expected [{n_in}, {n_out}]",
+            t.dims
+        );
+    }
+    let values = f.dequant(t)?;
+    let len = values.len() / 32 * 34;
+    // Q8_0 rows are 34 bytes per 32 values; round the f32 backing store up so
+    // the byte view stays inside it and 4-byte aligned.
+    let mut store = vec![0f32; len.div_ceil(4)].into_boxed_slice();
+    // SAFETY: `store` is a live, exclusively owned allocation of at least
+    // `len` bytes; u8 has no alignment or validity requirements.
+    let dst = unsafe { std::slice::from_raw_parts_mut(store.as_mut_ptr() as *mut u8, len) };
+    allpaka_dtype::dequant::quantize_q8_0(&values, dst);
+    // SAFETY: as in `qmat_f32ish`: the boxed slice moves into
+    // `Model::_owned_weights`, dropped after every `QuantMat<'a>` of the model,
+    // and moving the outer Vec never relocates this heap allocation.
+    let bytes: &'a [u8] = unsafe { std::slice::from_raw_parts(store.as_ptr() as *const u8, len) };
+    allpaka_backend::gpu::attach(bytes);
+    owned_weights.push(store);
+    let mat = QuantMat::new(bytes, allpaka_gguf::GgmlType::Q8_0, n_out, n_in)?;
+    Ok(if super::arm_cpu() {
+        mat.for_cpu_inference()
+    } else {
+        mat
+    })
 }
 
 /// q/k/v/o projections of one full-attention block. qwen35moe fuses the

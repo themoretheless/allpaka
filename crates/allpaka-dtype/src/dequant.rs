@@ -43,6 +43,11 @@ pub fn dequant_into(ty: GgmlType, data: &[u8], dst: &mut [f32]) -> Result<(), Dt
                 dequant_q5_0_block_slice(block, out);
             }
         }
+        GgmlType::Q5_1 => {
+            for (block, out) in data.chunks_exact(24).zip(dst.chunks_exact_mut(32)) {
+                dequant_q5_1_block_slice(block, out);
+            }
+        }
         GgmlType::Q8_0 => {
             for (block, out) in data.chunks_exact(34).zip(dst.chunks_exact_mut(32)) {
                 dequant_q8_0_block_slice(block, out);
@@ -135,6 +140,36 @@ pub fn dequant_q5_0_block_slice(block: &[u8], out: &mut [f32]) {
         let x1 = ((qs[j] >> 4) as u32 | (((qh >> (j + 16)) & 1) << 4)) as i32 - 16;
         out[j] = d * x0 as f32;
         out[j + 16] = d * x1 as f32;
+    }
+}
+
+/// Q5_1: an f16 scale, an f16 minimum, a 32-bit high-bit mask, then 16
+/// bytes of nibbles; each value is `d * q + m` with `q` in `0..32`.
+pub fn dequant_q5_1_block_slice(block: &[u8], out: &mut [f32]) {
+    let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+    let m = f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
+    let qh = u32::from_le_bytes(block[4..8].try_into().unwrap());
+    let qs = &block[8..24];
+    for j in 0..16 {
+        let x0 = (qs[j] & 0x0f) as u32 | (((qh >> j) & 1) << 4);
+        let x1 = (qs[j] >> 4) as u32 | (((qh >> (j + 16)) & 1) << 4);
+        out[j] = d * x0 as f32 + m;
+        out[j + 16] = d * x1 as f32 + m;
+    }
+}
+
+/// Quantise `src` (a multiple of 32 values) into Q8_0 blocks, the way ggml's
+/// reference quantiser does: per block `d = amax / 127`, `q = round(x / d)`.
+pub fn quantize_q8_0(src: &[f32], dst: &mut [u8]) {
+    assert!(src.len() % 32 == 0 && dst.len() == src.len() / 32 * 34);
+    for (xs, block) in src.chunks_exact(32).zip(dst.chunks_exact_mut(34)) {
+        let amax = xs.iter().fold(0.0f32, |a, x| a.max(x.abs()));
+        let d = amax / 127.0;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        block[..2].copy_from_slice(&crate::f32_to_f16(d).to_le_bytes());
+        for (q, &x) in block[2..].iter_mut().zip(xs) {
+            *q = (x * id).round() as i8 as u8;
+        }
     }
 }
 
@@ -504,5 +539,47 @@ mod tests {
         assert!(dequant(GgmlType::Q8_0, &[0u8; 33], 32).is_err());
         assert!(dequant(GgmlType::Q2K, &[0u8; 84], 255).is_err());
         assert!(dequant(GgmlType::Other(99), &[0u8; 4], 1).is_err());
+    }
+
+    #[test]
+    fn q5_1_adds_the_block_minimum() {
+        // d = 0.5, m = -2.0; element j gets q = j (low nibble j & 15, high bit j >> 4).
+        let mut block = [0u8; 24];
+        block[0..2].copy_from_slice(&crate::f32_to_f16(0.5).to_le_bytes());
+        block[2..4].copy_from_slice(&crate::f32_to_f16(-2.0).to_le_bytes());
+        let mut qh = 0u32;
+        for j in 0..32 {
+            if j >> 4 & 1 == 1 {
+                qh |= 1 << j;
+            }
+        }
+        block[4..8].copy_from_slice(&qh.to_le_bytes());
+        for j in 0..16 {
+            block[8 + j] = (j as u8 & 15) | (((j + 16) as u8 & 15) << 4);
+        }
+        let out = dequant(GgmlType::Q5_1, &block, 32).unwrap();
+        for (j, v) in out.iter().enumerate() {
+            assert_eq!(*v, 0.5 * j as f32 - 2.0, "element {j}");
+        }
+        assert!(dequant(GgmlType::Q5_1, &[0u8; 23], 32).is_err());
+    }
+
+    #[test]
+    fn q8_0_requantisation_round_trips_within_half_a_step() {
+        let src: Vec<f32> = (0..64)
+            .map(|i| ((i * 37 % 64) as f32 - 31.5) * 0.013)
+            .collect();
+        let mut q = vec![0u8; 2 * 34];
+        quantize_q8_0(&src, &mut q);
+        let back = dequant(GgmlType::Q8_0, &q, 64).unwrap();
+        for (b, (x, y)) in src.chunks(32).zip(back.chunks(32)).enumerate() {
+            let amax = x.iter().fold(0f32, |a, v| a.max(v.abs()));
+            // Half a quantisation step, plus the f16 rounding of the scale
+            // (relative 2^-11) carried by up to 127 steps.
+            let bound = amax / 127.0 * 0.5 + amax * 2f32.powi(-11);
+            for (a, c) in x.iter().zip(y) {
+                assert!((a - c).abs() <= bound, "block {b}: {a} vs {c}");
+            }
+        }
     }
 }

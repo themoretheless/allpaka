@@ -60,6 +60,9 @@ pub enum GgmlType {
     /// Nonlinear 4-bit codebook, one half scale per 32 values.
     Iq4Nl,
     Q5_0,
+    /// Q5_0 with a per-block minimum (ggml id 7): f16 scale, f16 min,
+    /// 32-bit high-bit mask, 16 bytes of nibbles; value `d * q + m`.
+    Q5_1,
     Q8_0,
     Q2K,
     Q3K,
@@ -83,6 +86,7 @@ impl GgmlType {
             1 => GgmlType::F16,
             30 => GgmlType::BF16,
             6 => GgmlType::Q5_0,
+            7 => GgmlType::Q5_1,
             8 => GgmlType::Q8_0,
             10 => GgmlType::Q2K,
             11 => GgmlType::Q3K,
@@ -99,7 +103,7 @@ impl GgmlType {
     pub const fn block_elements(self) -> Option<u64> {
         match self {
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 => Some(1),
-            GgmlType::Iq4Nl | GgmlType::Q5_0 | GgmlType::Q8_0 => Some(32),
+            GgmlType::Iq4Nl | GgmlType::Q5_0 | GgmlType::Q5_1 | GgmlType::Q8_0 => Some(32),
             GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K => {
                 Some(256)
             }
@@ -117,6 +121,7 @@ impl GgmlType {
             GgmlType::Q8_0 => Some(34),
             GgmlType::Iq4Nl => Some(18),
             GgmlType::Q5_0 => Some(22),
+            GgmlType::Q5_1 => Some(24),
             GgmlType::Q2K => Some(84),
             GgmlType::Q3K => Some(110),
             GgmlType::Q4K => Some(144),

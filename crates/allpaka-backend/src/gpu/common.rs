@@ -57,7 +57,7 @@ pub const fn dq_fmt(ty: GgmlType) -> Option<u32> {
         GgmlType::F32 => 8,
         GgmlType::BF16 => 9,
         GgmlType::Iq4Nl => 10,
-        GgmlType::MlxQ4 | GgmlType::MlxQ8 | GgmlType::Other(_) => return None,
+        GgmlType::Q5_1 | GgmlType::MlxQ4 | GgmlType::MlxQ8 | GgmlType::Other(_) => return None,
     })
 }
 
