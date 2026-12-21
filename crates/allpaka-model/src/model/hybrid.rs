@@ -1,8 +1,7 @@
 //! Nemotron-H over the fused Metal pass: one submission for every block of a
-//! token or a prompt chunk. Routed blocks join it for single-row decode; a
-//! prompt chunk with routed blocks, and anything else the pass cannot express
-//! (biases, latent experts, armed rollback slots), declines to the per-layer
-//! path.
+//! token or a prompt chunk, routed blocks included. Anything the pass cannot
+//! express (biases, latent experts, armed rollback slots) declines to the
+//! per-layer path.
 
 use super::{moe::Ffn, trace_enabled, Mixer, Model, Session};
 use crate::config::Gating;
@@ -194,9 +193,6 @@ impl Model<'_> {
                     up: mat(&mlp.up),
                     down: mat(&mlp.down),
                 },
-                // The routed block runs one row at a time on the pass; a
-                // prompt chunk takes the per-layer path.
-                (Mixer::None, Ffn::Relu2Moe(_), _) if m != 1 => return Ok(None),
                 (Mixer::None, Ffn::Relu2Moe(moe), _) => gpu::HybridOp::Relu2Moe {
                     router: mat(&moe.router),
                     bias,

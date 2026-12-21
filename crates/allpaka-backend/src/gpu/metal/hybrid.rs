@@ -169,12 +169,102 @@ enum Op {
         norm: bool,
         scale: f32,
     },
+    /// A routed block over a prompt chunk: device routing into a tile table,
+    /// grouped expert matmuls, then a CSR combine into the residual.
+    Relu2MoeBatch {
+        router: Proj,
+        bias: Option<usize>,
+        up: Grouped,
+        down: Grouped,
+        shared: Option<(Proj, Proj)>,
+        n_expert: usize,
+        n_used: usize,
+        expert_ffn: usize,
+        norm: bool,
+        scale: f32,
+    },
     Attention {
         qkv: [Proj; 3],
         wo: Proj,
         k_off: usize,
         v_off: usize,
     },
+}
+
+/// The device routing kernels' parameters, as `ffn_grouped` binds them.
+#[repr(C)]
+struct RouteParams {
+    m: u32,
+    n_expert: u32,
+    n_used: u32,
+    norm: u32,
+    has_bias: u32,
+    sigmoid: u32,
+    shared: u32,
+    scale: f32,
+    total_rows: u32,
+    tile_bound: u32,
+    tile_w: u32,
+}
+
+/// Stacked expert weights multiplied a tile of routed rows at a time.
+struct Grouped {
+    mat: MatRef,
+    state: ComputePipelineState,
+    /// Output columns per threadgroup.
+    bm: usize,
+    stride: u64,
+}
+
+fn resolve_grouped(
+    gpu: &mut Gpu,
+    w: &HybridMat,
+    n_in: usize,
+    n_out: usize,
+    n_expert: usize,
+    gather: bool,
+) -> Option<Grouped> {
+    let &(ty, bytes, width, rows) = w;
+    if width != n_in || rows != n_out.checked_mul(n_expert)? {
+        return None;
+    }
+    let mat = resolve(gpu, ty, bytes)?;
+    let (name, bm) = mmid_kernel_for(ty, gather, false)?;
+    Some(Grouped {
+        mat,
+        state: gpu.pipeline(name, 1, 1)?.to_owned(),
+        bm,
+        stride: (n_out * row_bytes(ty, n_in)?) as u64,
+    })
+}
+
+/// An F32 projection (the router) for `m` rows.
+fn resolve_proj_f32(gpu: &mut Gpu, w: &HybridMat, n_in: usize, m: usize) -> Option<Proj> {
+    let &(ty, bytes, width, n_out) = w;
+    if ty != GgmlType::F32 || width != n_in {
+        return None;
+    }
+    let mat = resolve_f32(gpu, bytes, n_in)?;
+    let tile = ProjectionTile::for_batch(ty, n_in, m);
+    let mut states = Vec::new();
+    match &tile {
+        Some(tile) => states.push(gpu.pipeline(tile.kernel, 1, 1)?.to_owned()),
+        None => {
+            for (_, rows) in tiles_for(m) {
+                states.push(
+                    gpu.pipeline(mat.kernel, rows, lanes_per_row(ty, n_in))?
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    Some(Proj {
+        mat,
+        n_in,
+        n_out,
+        tile,
+        states,
+    })
 }
 
 /// Stacked expert weights read through the expert ids.
@@ -473,9 +563,9 @@ fn plan(gpu: &mut Gpu, req: &HybridReq) -> Option<(Vec<Op>, Option<Proj>)> {
             } => {
                 let (n_expert, n_used, ffn) = (*n_expert, *n_used, *expert_ffn);
                 // router_topk_scaled: one threadgroup, 256 experts and 8
-                // picks at most, float4 loads of the activations.
-                if m != 1
-                    || router.0 != GgmlType::F32
+                // picks at most, float4 loads of the activations. The batch
+                // routing (route_select, route_fused) shares the bounds.
+                if router.0 != GgmlType::F32
                     || (router.2, router.3) != (hidden, n_expert)
                     || !(1..=256).contains(&n_expert)
                     || !(1..=8.min(n_expert)).contains(&n_used)
@@ -487,24 +577,47 @@ fn plan(gpu: &mut Gpu, req: &HybridReq) -> Option<(Vec<Op>, Option<Proj>)> {
                 let shared = match shared {
                     Some((up, down)) if up.2 == hidden && down.2 == up.3 && down.3 == hidden => {
                         Some((
-                            resolve_proj(gpu, up, hidden, 1)?,
-                            resolve_proj(gpu, down, up.3, 1)?,
+                            resolve_proj(gpu, up, hidden, m)?,
+                            resolve_proj(gpu, down, up.3, m)?,
                         ))
                     }
                     Some(_) => return None,
                     None => None,
                 };
-                Op::Relu2Moe {
-                    router: resolve_f32(gpu, router.1, hidden)?,
-                    bias: *bias,
-                    up: resolve_indexed(gpu, up_exps, hidden, ffn, n_expert)?,
-                    down: resolve_indexed(gpu, down_exps, ffn, hidden, n_expert)?,
-                    shared,
-                    n_expert,
-                    n_used,
-                    expert_ffn: ffn,
-                    norm: *norm,
-                    scale: *scale,
+                if m > 1 {
+                    // The tile table is built for the 32-row kernels of the
+                    // grouped path.
+                    if !(mm_ll() && mm_pipe() && !mm_k64() && !mmid_k64()) {
+                        return None;
+                    }
+                    for name in ["route_select", "route_fused", "combine_rows"] {
+                        gpu.pipeline(name, 1, 1)?;
+                    }
+                    Op::Relu2MoeBatch {
+                        router: resolve_proj_f32(gpu, router, hidden, m)?,
+                        bias: *bias,
+                        up: resolve_grouped(gpu, up_exps, hidden, ffn, n_expert, true)?,
+                        down: resolve_grouped(gpu, down_exps, ffn, hidden, n_expert, false)?,
+                        shared,
+                        n_expert,
+                        n_used,
+                        expert_ffn: ffn,
+                        norm: *norm,
+                        scale: *scale,
+                    }
+                } else {
+                    Op::Relu2Moe {
+                        router: resolve_f32(gpu, router.1, hidden)?,
+                        bias: *bias,
+                        up: resolve_indexed(gpu, up_exps, hidden, ffn, n_expert)?,
+                        down: resolve_indexed(gpu, down_exps, ffn, hidden, n_expert)?,
+                        shared,
+                        n_expert,
+                        n_used,
+                        expert_ffn: ffn,
+                        norm: *norm,
+                        scale: *scale,
+                    }
                 }
             }
             HybridOp::Attention {
@@ -591,6 +704,20 @@ fn run(
                 128 + n_used * expert_ffn + shared.as_ref().map_or(0, |(up, _)| up.n_out),
                 (n_used + 1) * hidden,
             ),
+            // Logits, the routed rows' activations then the shared ones';
+            // the routed rows' outputs then the shared ones'.
+            Op::Relu2MoeBatch {
+                shared,
+                n_expert,
+                n_used,
+                expert_ffn,
+                ..
+            } => (
+                align(m * n_expert)
+                    + align(m * n_used * expert_ffn)
+                    + m * shared.as_ref().map_or(0, |(up, _)| up.n_out),
+                (m * n_used + m) * hidden,
+            ),
             Op::Attention { qkv, .. } => (
                 qkv.iter().map(|p| align(m * p.n_out)).sum(),
                 m * qkv[0].n_out,
@@ -605,6 +732,19 @@ fn run(
     let a_at = out_at + align(m * hidden);
     let b_at = a_at + wide;
     let logits_at = b_at + second;
+    // The device routing tables, shared by every routed block in turn.
+    let route = ops.iter().find_map(|op| match op {
+        Op::Relu2MoeBatch {
+            shared,
+            n_expert,
+            n_used,
+            ..
+        } => Some(route_layout(m, *n_expert, *n_used, shared.is_some(), 32)),
+        _ => None,
+    });
+    if let Some(rl) = &route {
+        gpu.ensure_route(rl.total);
+    }
     gpu.ensure_arenas(
         4,
         (logits_at + align(head.map_or(0, |head| head.n_out))) * 4,
@@ -632,7 +772,8 @@ fn run(
         let pipe = |name: &'static str| {
             enc.set_compute_pipeline_state(&gpu.pipelines[&(name, 1, 1)]);
         };
-        let sync = || enc.memory_barrier_with_resources(&[y]);
+        let rb = &gpu.route_buf;
+        let sync = || enc.memory_barrier_with_resources(&[y, rb]);
         // Adds the previous block's output to the residual, then norms it.
         let norm = |weights: usize, add: bool| {
             pipe("norm_rows");
@@ -646,8 +787,11 @@ fn run(
             enc.dispatch_thread_groups(group(m), group(256));
             sync();
         };
-        for (i, (layer, op)) in req.layers.iter().zip(ops).enumerate() {
-            norm(layer.norm, i > 0);
+        // A routed batch block adds its experts straight into the residual.
+        let mut pending = false;
+        for (layer, op) in req.layers.iter().zip(ops) {
+            norm(layer.norm, pending);
+            pending = true;
             match op {
                 Op::Mamba { w_in, w_out, args } => {
                     let channels = args.channels as usize;
@@ -765,6 +909,115 @@ fn run(
                     enc.dispatch_thread_groups(group(hidden.div_ceil(256)), group(256));
                     dispatches += 6 + 2 * u64::from(shared.is_some());
                 }
+                Op::Relu2MoeBatch {
+                    router,
+                    bias,
+                    up,
+                    down,
+                    shared,
+                    n_expert,
+                    n_used,
+                    expert_ffn,
+                    norm,
+                    scale,
+                } => {
+                    let rl = route.as_ref().expect("planned with the routed block");
+                    let (ne, k, ffn) = (*n_expert, *n_used, *expert_ffn);
+                    let total = m * k;
+                    let lg_at = a_at;
+                    let act_at = lg_at + align(m * ne);
+                    let sh_at = act_at + align(total * ffn);
+                    let rows_at = b_at;
+                    router.encode(enc, gpu, h_at, lg_at, m);
+                    if let Some((sh_up, _)) = shared {
+                        sh_up.encode(enc, gpu, h_at, sh_at, m);
+                    }
+                    sync();
+                    let params = RouteParams {
+                        m: m as u32,
+                        n_expert: ne as u32,
+                        n_used: k as u32,
+                        norm: u32::from(*norm),
+                        has_bias: u32::from(bias.is_some()),
+                        sigmoid: 1,
+                        shared: u32::from(shared.is_some()),
+                        scale: *scale,
+                        total_rows: total as u32,
+                        tile_bound: rl.tile_bound as u32,
+                        tile_w: 32,
+                    };
+                    pipe("route_select");
+                    enc.set_buffer(0, Some(y), at(lg_at));
+                    match bias {
+                        Some(off) => enc.set_buffer(1, Some(&req.consts.buf), at(*off)),
+                        None => enc.set_buffer(1, Some(rb), 0),
+                    }
+                    enc.set_buffer(2, Some(rb), at(rl.picks));
+                    enc.set_buffer(3, Some(rb), at(rl.pickw));
+                    set(enc, 9, &params);
+                    enc.dispatch_thread_groups(group(m.div_ceil(4)), group(128));
+                    sync();
+                    pipe("route_fused");
+                    enc.set_buffer(4, Some(rb), at(rl.table));
+                    enc.set_buffer(5, Some(rb), at(rl.tok));
+                    enc.set_buffer(6, Some(rb), at(rl.hit_row));
+                    enc.set_buffer(7, Some(rb), at(rl.hit_w));
+                    enc.set_buffer(8, Some(rb), at(rl.tok_off));
+                    enc.set_buffer(10, Some(rb), at(rl.tiles));
+                    enc.dispatch_thread_groups(group(1), group(256));
+                    sync();
+                    let grouped =
+                        |g: &Grouped, (n_in, n_out): (usize, usize), x_at: usize, y_at: usize| {
+                            enc.set_compute_pipeline_state(&g.state);
+                            enc.set_buffer(0, Some(&gpu.chunks[g.mat.chunk].buf), 0);
+                            enc.set_buffer(1, Some(y), at(x_at));
+                            enc.set_buffer(2, Some(y), at(y_at));
+                            set(enc, 3, &(n_in as u32));
+                            set(enc, 4, &(n_out as u32));
+                            set(enc, 5, &g.mat.w_off);
+                            enc.set_buffer(6, Some(rb), at(rl.tiles));
+                            set(enc, 7, &g.stride);
+                            enc.set_buffer(8, Some(rb), at(rl.tok));
+                            enc.dispatch_thread_groups(
+                                MTLSize::new(n_out.div_ceil(g.bm) as u64, 1, rl.tile_bound as u64),
+                                group(128),
+                            );
+                        };
+                    grouped(up, (hidden, ffn), h_at, act_at);
+                    sync();
+                    pipe("relu_sqr");
+                    for (from, n) in [
+                        (act_at, total * ffn),
+                        (
+                            sh_at,
+                            m * shared.as_ref().map_or(0, |(sh_up, _)| sh_up.n_out),
+                        ),
+                    ] {
+                        if n > 0 {
+                            enc.set_buffer(0, Some(y), at(from));
+                            set(enc, 1, &(n as u32));
+                            enc.dispatch_thread_groups(group(n.div_ceil(256)), group(256));
+                        }
+                    }
+                    sync();
+                    grouped(down, (ffn, hidden), act_at, rows_at);
+                    if let Some((_, sh_down)) = shared {
+                        sh_down.encode(enc, gpu, sh_at, rows_at + total * hidden, m);
+                    }
+                    sync();
+                    pipe("combine_rows");
+                    enc.set_buffer(0, Some(y), at(x_at));
+                    enc.set_buffer(1, Some(y), at(rows_at));
+                    enc.set_buffer(2, Some(rb), at(rl.tok_off));
+                    enc.set_buffer(3, Some(rb), at(rl.hit_row));
+                    enc.set_buffer(4, Some(rb), at(rl.hit_w));
+                    set(enc, 5, &(hidden as u32));
+                    enc.set_buffer(9, Some(rb), 0);
+                    set(enc, 10, &0u32);
+                    enc.dispatch_thread_groups(group(m), group(256));
+                    pending = false;
+                    dispatches += 9 + 3 * u64::from(shared.is_some());
+                }
                 Op::Attention {
                     qkv,
                     wo,
@@ -842,7 +1095,7 @@ fn run(
             }
             sync();
         }
-        norm(req.output_norm, !ops.is_empty());
+        norm(req.output_norm, pending);
         if let Some(head) = head {
             head.encode(enc, gpu, h_at + (m - 1) * hidden, logits_at, 1);
         }
