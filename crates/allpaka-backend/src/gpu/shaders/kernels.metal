@@ -2755,6 +2755,48 @@ kernel void router_topk(
     select_experts(logits, rbias, ids, wts, n, k, sigmoid, has_bias, true, 1.f, lane);
 }
 
+// router_topk with renormalised and scaled weights: Nemotron-H's routed
+// blocks multiply the normalised sigmoid weights by expert_weights_scale.
+kernel void router_topk_scaled(
+    device const float* w [[buffer(0)]],
+    device const float* h [[buffer(1)]],
+    device uint* ids [[buffer(2)]],
+    device float* wts [[buffer(3)]],
+    constant uint& hidden [[buffer(4)]],
+    constant uint& n [[buffer(5)]],
+    constant uint& k [[buffer(6)]],
+    constant ulong& w_off [[buffer(7)]],
+    device const float* rbias [[buffer(8)]],
+    constant uint& sigmoid [[buffer(9)]],
+    constant uint& has_bias [[buffer(10)]],
+    constant float& scale [[buffer(11)]],
+    constant uint& norm [[buffer(12)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float logits[256];
+    device const float* wr = (device const float*)((device const uchar*)w + w_off);
+    for (uint e = sg; e < n; e += 8) {
+        device const float* row = wr + (ulong)e * hidden;
+        float acc = 0.0f;
+        for (uint i = lane * 4; i + 3 < hidden; i += 128) {
+            float4 a = *(device const float4*)(row + i);
+            float4 b = *(device const float4*)(h + i);
+            acc += dot(a, b);
+        }
+        float s = simd_sum(acc);
+        if (lane == 0) {
+            logits[e] = s;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0) {
+        return;
+    }
+    select_experts(logits, rbias, ids, wts, n, k, sigmoid, has_bias, norm != 0, scale, lane);
+}
+
 // residual_norm + router matvec + gating top-k in ONE dispatch: both halves
 // are single-threadgroup kernels and the router reads the h the norm just
 // wrote, so the boundary between them was pure launch and drain latency.

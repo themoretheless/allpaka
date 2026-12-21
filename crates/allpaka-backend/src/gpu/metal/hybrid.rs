@@ -44,6 +44,24 @@ pub enum HybridOp<'a> {
         up: HybridMat<'a>,
         down: HybridMat<'a>,
     },
+    /// A routed ReLU^2 block (Nemotron-H MoE): a sigmoid router with a
+    /// selection-only bias, `n_used` experts out of stacked `[n_expert *
+    /// expert_ffn, hidden]` / `[n_expert * hidden, expert_ffn]` weights, and
+    /// an optional shared ReLU^2 MLP added unweighted. One row only.
+    Relu2Moe {
+        /// F32 `hidden -> n_expert`.
+        router: HybridMat<'a>,
+        /// Constants offset of the `n_expert` selection bias.
+        bias: Option<usize>,
+        up_exps: HybridMat<'a>,
+        down_exps: HybridMat<'a>,
+        shared: Option<(HybridMat<'a>, HybridMat<'a>)>,
+        n_expert: usize,
+        n_used: usize,
+        expert_ffn: usize,
+        norm: bool,
+        scale: f32,
+    },
     /// Attention without RoPE, biases or QK norms.
     Attention {
         wq: HybridMat<'a>,
@@ -139,12 +157,97 @@ enum Op {
         up: Proj,
         down: Proj,
     },
+    Relu2Moe {
+        router: MatRef,
+        bias: Option<usize>,
+        up: Indexed,
+        down: Indexed,
+        shared: Option<(Proj, Proj)>,
+        n_expert: usize,
+        n_used: usize,
+        expert_ffn: usize,
+        norm: bool,
+        scale: f32,
+    },
     Attention {
         qkv: [Proj; 3],
         wo: Proj,
         k_off: usize,
         v_off: usize,
     },
+}
+
+/// Stacked expert weights read through the expert ids.
+struct Indexed {
+    mat: MatRef,
+    state: ComputePipelineState,
+    /// Bytes from one expert's rows to the next.
+    stride: u64,
+}
+
+fn resolve_indexed(
+    gpu: &mut Gpu,
+    w: &HybridMat,
+    n_in: usize,
+    n_out: usize,
+    n_expert: usize,
+) -> Option<Indexed> {
+    let &(ty, bytes, width, rows) = w;
+    if width != n_in || rows != n_out.checked_mul(n_expert)? {
+        return None;
+    }
+    let mut mat = resolve(gpu, ty, bytes)?;
+    let lpr = lanes_per_row(ty, n_in);
+    mat.kernel = indexed_kernel(mat.kernel, lpr, n_out, false);
+    let state = gpu
+        .pipeline_full(mat.kernel, 1, lpr, true, false)?
+        .to_owned();
+    Some(Indexed {
+        mat,
+        state,
+        stride: (n_out * row_bytes(ty, n_in)?) as u64,
+    })
+}
+
+impl Indexed {
+    /// `y[slot] = w[ids[slot]] * x[slot]` for `slots` slots; `x_stride` is 0
+    /// when every slot reads the same row. Offsets in floats.
+    #[allow(clippy::too_many_arguments)]
+    fn encode(
+        &self,
+        enc: &metal::ComputeCommandEncoderRef,
+        gpu: &Gpu,
+        (n_in, n_out): (usize, usize),
+        x_at: usize,
+        x_stride: usize,
+        y_at: usize,
+        ids_at: usize,
+        slots: usize,
+    ) {
+        let y = &gpu.y_arena;
+        enc.set_compute_pipeline_state(&self.state);
+        enc.set_buffer(0, Some(&gpu.chunks[self.mat.chunk].buf), 0);
+        enc.set_buffer(1, Some(y), (x_at * 4) as u64);
+        enc.set_buffer(2, Some(y), (y_at * 4) as u64);
+        set(enc, 3, &(n_in as u32));
+        set(enc, 4, &(n_out as u32));
+        set(enc, 5, &self.mat.w_off);
+        enc.set_buffer(6, Some(y), (ids_at * 4) as u64);
+        set(
+            enc,
+            7,
+            &GpuIdxArgs {
+                stride: self.stride,
+                slots: slots as u32,
+                x_stride: x_stride as u32,
+                ids_stride: 0,
+                x_row_stride: 0,
+                y_row_stride: 0,
+                n_rows: 0,
+            },
+        );
+        dispatch_mv_indexed(enc, &self.mat, n_in, n_out, slots);
+    }
 }
 
 fn set<T>(enc: &metal::ComputeCommandEncoderRef, index: u64, value: &T) {
@@ -356,6 +459,54 @@ fn plan(gpu: &mut Gpu, req: &HybridReq) -> Option<(Vec<Op>, Option<Proj>)> {
                     down: resolve_proj(gpu, down, up.3, m)?,
                 }
             }
+            HybridOp::Relu2Moe {
+                router,
+                bias,
+                up_exps,
+                down_exps,
+                shared,
+                n_expert,
+                n_used,
+                expert_ffn,
+                norm,
+                scale,
+            } => {
+                let (n_expert, n_used, ffn) = (*n_expert, *n_used, *expert_ffn);
+                // router_topk_scaled: one threadgroup, 256 experts and 8
+                // picks at most, float4 loads of the activations.
+                if m != 1
+                    || router.0 != GgmlType::F32
+                    || (router.2, router.3) != (hidden, n_expert)
+                    || !(1..=256).contains(&n_expert)
+                    || !(1..=8.min(n_expert)).contains(&n_used)
+                    || hidden % 4 != 0
+                    || bias.is_some_and(|at| !fits(req.consts, at, n_expert, 4))
+                {
+                    return None;
+                }
+                let shared = match shared {
+                    Some((up, down)) if up.2 == hidden && down.2 == up.3 && down.3 == hidden => {
+                        Some((
+                            resolve_proj(gpu, up, hidden, 1)?,
+                            resolve_proj(gpu, down, up.3, 1)?,
+                        ))
+                    }
+                    Some(_) => return None,
+                    None => None,
+                };
+                Op::Relu2Moe {
+                    router: resolve_f32(gpu, router.1, hidden)?,
+                    bias: *bias,
+                    up: resolve_indexed(gpu, up_exps, hidden, ffn, n_expert)?,
+                    down: resolve_indexed(gpu, down_exps, ffn, hidden, n_expert)?,
+                    shared,
+                    n_expert,
+                    n_used,
+                    expert_ffn: ffn,
+                    norm: *norm,
+                    scale: *scale,
+                }
+            }
             HybridOp::Attention {
                 wq,
                 wk,
@@ -400,6 +551,8 @@ fn plan(gpu: &mut Gpu, req: &HybridReq) -> Option<(Vec<Op>, Option<Proj>)> {
         "mamba_scan",
         "mamba_group_norm",
         "relu_sqr",
+        "router_topk_scaled",
+        "moe_combine",
         "store_kv_rows",
         attend_kernel(req.head_dim),
         attend_tile(req).0,
@@ -427,6 +580,17 @@ fn run(
                 m * args.d_inner as usize,
             ),
             Op::Relu2 { up, .. } => (m * up.n_out, 0),
+            // Ids and weights, the experts' activations then the shared
+            // one's; the experts' outputs then the shared one's.
+            Op::Relu2Moe {
+                shared,
+                n_used,
+                expert_ffn,
+                ..
+            } => (
+                128 + n_used * expert_ffn + shared.as_ref().map_or(0, |(up, _)| up.n_out),
+                (n_used + 1) * hidden,
+            ),
             Op::Attention { qkv, .. } => (
                 qkv.iter().map(|p| align(m * p.n_out)).sum(),
                 m * qkv[0].n_out,
@@ -543,6 +707,63 @@ fn run(
                     sync();
                     down.encode(enc, gpu, a_at, out_at, m);
                     dispatches += 4;
+                }
+                Op::Relu2Moe {
+                    router,
+                    bias,
+                    up,
+                    down,
+                    shared,
+                    n_expert,
+                    n_used,
+                    expert_ffn,
+                    norm,
+                    scale,
+                } => {
+                    let (k, ffn) = (*n_used, *expert_ffn);
+                    let (ids_at, wts_at, act_at) = (a_at, a_at + 64, a_at + 128);
+                    let sh_at = act_at + k * ffn;
+                    pipe("router_topk_scaled");
+                    enc.set_buffer(0, Some(&gpu.chunks[router.chunk].buf), 0);
+                    enc.set_buffer(1, Some(y), at(h_at));
+                    enc.set_buffer(2, Some(y), at(ids_at));
+                    enc.set_buffer(3, Some(y), at(wts_at));
+                    set(enc, 4, &(hidden as u32));
+                    set(enc, 5, &(*n_expert as u32));
+                    set(enc, 6, &(k as u32));
+                    set(enc, 7, &router.w_off);
+                    enc.set_buffer(8, Some(&req.consts.buf), at(bias.unwrap_or(0)));
+                    set(enc, 9, &1u32);
+                    set(enc, 10, &u32::from(bias.is_some()));
+                    set(enc, 11, scale);
+                    set(enc, 12, &u32::from(*norm));
+                    enc.dispatch_thread_groups(group(1), group(256));
+                    if let Some((sh_up, _)) = shared {
+                        sh_up.encode(enc, gpu, h_at, sh_at, 1);
+                    }
+                    sync();
+                    up.encode(enc, gpu, (hidden, ffn), h_at, 0, act_at, ids_at, k);
+                    sync();
+                    let n = k * ffn + shared.as_ref().map_or(0, |(sh_up, _)| sh_up.n_out);
+                    pipe("relu_sqr");
+                    enc.set_buffer(0, Some(y), at(act_at));
+                    set(enc, 1, &(n as u32));
+                    enc.dispatch_thread_groups(group(n.div_ceil(256)), group(256));
+                    sync();
+                    down.encode(enc, gpu, (ffn, hidden), act_at, ffn, b_at, ids_at, k);
+                    if let Some((_, sh_down)) = shared {
+                        sh_down.encode(enc, gpu, sh_at, b_at + k * hidden, 1);
+                    }
+                    sync();
+                    pipe("moe_combine");
+                    enc.set_buffer(0, Some(y), at(b_at));
+                    enc.set_buffer(1, Some(y), at(wts_at));
+                    enc.set_buffer(2, Some(y), at(out_at));
+                    set(enc, 3, &(hidden as u32));
+                    set(enc, 4, &((k + usize::from(shared.is_some())) as u32));
+                    set(enc, 5, &(if shared.is_some() { 2u32 } else { 0 }));
+                    enc.dispatch_thread_groups(group(hidden.div_ceil(256)), group(256));
+                    dispatches += 6 + 2 * u64::from(shared.is_some());
                 }
                 Op::Attention {
                     qkv,

@@ -6,8 +6,6 @@ use super::{
     attn_zero_enabled, moe::Ffn, moe_zero_enabled, skip_host_rope_enabled, tokenbuf_debug_enabled,
     Mixer, Model, Session,
 };
-#[cfg(target_os = "macos")]
-use crate::arch::Architecture;
 use crate::config::{Gating, RopeStyle};
 use crate::profile;
 use allpaka_backend::{gpu::BatchHead, ops, quantmat::QuantMat};
@@ -511,7 +509,7 @@ impl<'a> Model<'a> {
         let pos = s.pos();
 
         #[cfg(target_os = "macos")]
-        if c.architecture == Architecture::NemotronH && pos < s.capacity() {
+        if c.architecture.single_op_blocks() && pos < s.capacity() {
             let row = self.embed_token(token)?;
             return self.hybrid_rows(&row, 1, s, true);
         }

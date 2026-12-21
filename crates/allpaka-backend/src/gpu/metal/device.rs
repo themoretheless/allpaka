@@ -385,6 +385,7 @@ pub(super) fn init_device() -> Option<Gpu> {
         "softmax_topk",
         "sigmoid_topk",
         "router_topk",
+        "router_topk_scaled",
         "moe_combine",
         "moe_combine_rows",
         "combine_resnorm",

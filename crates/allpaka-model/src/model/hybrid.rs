@@ -1,9 +1,11 @@
 //! Nemotron-H over the fused Metal pass: one submission for every block of a
-//! token or a prompt chunk. Anything the pass cannot express (routed blocks,
-//! biases, armed rollback slots) declines to the per-layer path.
+//! token or a prompt chunk. Routed blocks join it for single-row decode; a
+//! prompt chunk with routed blocks, and anything else the pass cannot express
+//! (biases, latent experts, armed rollback slots), declines to the per-layer
+//! path.
 
 use super::{moe::Ffn, trace_enabled, Mixer, Model, Session};
-use crate::arch::Architecture;
+use crate::config::Gating;
 use crate::kv::Region;
 use allpaka_backend::{gpu, quantmat::QuantMat};
 use anyhow::{bail, Context, Result};
@@ -14,8 +16,9 @@ pub(crate) struct HybridWeights {
     // Declared before `_store` so the GPU wrapper drops before its memory.
     region: gpu::SharedRegion,
     _store: Region,
-    /// Per block: the norm and, for a Mamba2 block, its vectors.
-    layers: Vec<(usize, Option<gpu::MambaConsts>)>,
+    /// Per block: the norm, a Mamba2 block's vectors, and a routed block's
+    /// selection bias.
+    layers: Vec<(usize, Option<gpu::MambaConsts>, Option<usize>)>,
     output_norm: usize,
 }
 
@@ -38,7 +41,7 @@ fn mat<'b>(w: &'b QuantMat<'_>) -> gpu::HybridMat<'b> {
 
 impl HybridWeights {
     fn new(model: &Model) -> Option<Self> {
-        if model.config.architecture != Architecture::NemotronH
+        if !model.config.architecture.single_op_blocks()
             || !gpu::is_attached()
             || model.output_norm.is_empty()
             || model.embd.is_none()
@@ -52,7 +55,19 @@ impl HybridWeights {
                 (Mixer::None, Ffn::Relu2(mlp))
                     if mlp.up_bias.is_none() && mlp.down_bias.is_none() =>
                 {
-                    (pack.put(&layer.ffn_norm), None)
+                    (pack.put(&layer.ffn_norm), None, None)
+                }
+                (Mixer::None, Ffn::Relu2Moe(moe))
+                    if moe.latent_down.is_none()
+                        && moe.latent_up.is_none()
+                        && moe.routing.gating == Gating::Sigmoid
+                        && moe
+                            .shared
+                            .as_ref()
+                            .is_none_or(|sh| sh.up_bias.is_none() && sh.down_bias.is_none()) =>
+                {
+                    let norm = pack.put(&layer.ffn_norm);
+                    (norm, None, moe.select_bias.as_deref().map(|b| pack.put(b)))
                 }
                 (Mixer::Attention(aw), Ffn::None)
                     if layer.bias.is_none()
@@ -62,7 +77,7 @@ impl HybridWeights {
                         && layer.window.is_none()
                         && !aw.gate_in_q =>
                 {
-                    (pack.put(&layer.attn_norm), None)
+                    (pack.put(&layer.attn_norm), None, None)
                 }
                 (Mixer::Mamba2(b), Ffn::None) => {
                     let norm = pack.put(&layer.attn_norm);
@@ -74,7 +89,7 @@ impl HybridWeights {
                         d: pack.put(&b.d),
                         norm: pack.put(&b.norm),
                     };
-                    (norm, Some(consts))
+                    (norm, Some(consts), None)
                 }
                 _ => return None,
             });
@@ -103,7 +118,7 @@ impl Model<'_> {
         tokens: &[u32],
         s: &mut Session,
     ) -> Result<Option<Vec<f32>>> {
-        if self.config.architecture != Architecture::NemotronH
+        if !self.config.architecture.single_op_blocks()
             || tokens.len() > s.capacity().saturating_sub(s.pos())
             || tokens.iter().any(|&t| t >= self.config.vocab)
         {
@@ -129,7 +144,7 @@ impl Model<'_> {
         logits: bool,
     ) -> Result<Option<Vec<f32>>> {
         let c = &self.config;
-        if c.architecture != Architecture::NemotronH
+        if !c.architecture.single_op_blocks()
             || s.decode.cpu_attn
             || s.decode.no_tokenbuf
             || trace_enabled()
@@ -153,7 +168,9 @@ impl Model<'_> {
         }
         let ssm = &*ssm;
         let mut layers = Vec::with_capacity(self.layers.len());
-        for (li, (layer, &(norm, consts))) in self.layers.iter().zip(&weights.layers).enumerate() {
+        for (li, (layer, &(norm, consts, bias))) in
+            self.layers.iter().zip(&weights.layers).enumerate()
+        {
             let op = match (&layer.mixer, &layer.ffn, consts) {
                 (Mixer::Mamba2(b), _, Some(consts)) => gpu::HybridOp::Mamba {
                     w_in: mat(&b.w_in),
@@ -176,6 +193,21 @@ impl Model<'_> {
                 (Mixer::None, Ffn::Relu2(mlp), _) => gpu::HybridOp::Relu2 {
                     up: mat(&mlp.up),
                     down: mat(&mlp.down),
+                },
+                // The routed block runs one row at a time on the pass; a
+                // prompt chunk takes the per-layer path.
+                (Mixer::None, Ffn::Relu2Moe(_), _) if m != 1 => return Ok(None),
+                (Mixer::None, Ffn::Relu2Moe(moe), _) => gpu::HybridOp::Relu2Moe {
+                    router: mat(&moe.router),
+                    bias,
+                    up_exps: mat(&moe.up_exps),
+                    down_exps: mat(&moe.down_exps),
+                    shared: moe.shared.as_ref().map(|sh| (mat(&sh.up), mat(&sh.down))),
+                    n_expert: moe.router.n_out,
+                    n_used: moe.routing.n_used,
+                    expert_ffn: moe.expert_ffn,
+                    norm: moe.routing.weights_norm,
+                    scale: moe.routing.weights_scale,
                 },
                 _ => return Ok(None),
             };
