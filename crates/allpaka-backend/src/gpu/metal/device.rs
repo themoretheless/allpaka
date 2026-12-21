@@ -414,6 +414,7 @@ pub(super) fn init_device() -> Option<Gpu> {
         "mmllpg_id_q5_k",
         "mmllpg_id_q6_k",
         "mmllpg_id_q8_0",
+        "mmllpg_id_q5_0",
         "mmllp_id_q5_0",
         "mmllp_id_iq4_nl",
         "mmllps_id_q2_k",

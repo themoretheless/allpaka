@@ -598,6 +598,7 @@ pub(super) fn mmid_kernel_for(
             return Some((name, 64));
         }
         let name = match (ty, gather, k64) {
+            (GgmlType::Q8_0, false, false) if pipe => "mmllp_id_q8_0",
             (GgmlType::Q8_0, false, false) => "mmll_id_q8_0",
             (GgmlType::Q2K, false, false) => "mmll_id_q2_k",
             (GgmlType::Q3K, false, false) => "mmll_id_q3_k",
@@ -650,6 +651,7 @@ pub(super) fn mmid_kernel_for(
                     "mmllg_id_q6_k"
                 }
             }
+            (GgmlType::Q5_0, true, false) if pipe => "mmllpg_id_q5_0",
             (GgmlType::Q5_0, true, false) => "mmllg_id_q5_0",
             (GgmlType::Iq4Nl, true, false) => "mmllg_id_iq4_nl",
             (GgmlType::Q8_0, false, true) => "mm64ll_id_q8_0",

@@ -7763,6 +7763,7 @@ DEFINE_MM_ID_PIPE(mmllpg_id_q4_k, BlkQ4K, 16, (n_in / 256) * 144, 1, 0, 0)
 DEFINE_MM_ID_PIPE(mmllpg_id_q5_k, BlkQ5K, 16, (n_in / 256) * 176, 1, 0, 0)
 DEFINE_MM_ID_PIPE(mmllpg_id_q6_k, BlkQ6K, 16, (n_in / 256) * 210, 1, 0, 0)
 DEFINE_MM_ID_PIPE(mmllpg_id_q8_0, BlkQ8_0, 2, (n_in / 32) * 34, 1, 0, 0)
+DEFINE_MM_ID_PIPE(mmllpg_id_q5_0, BlkQ5_0, 2, (n_in / 32) * 22, 1, 0, 0)
 
 DEFINE_MM_ID_PIPE(mmllp_gate_up_id_q2_k, BlkQ2K, 16, (n_in / 256) * 84, 1, 0, 1)
 DEFINE_MM_ID_PIPE(mmllp_gate_up_id_q4_k, BlkQ4K, 16, (n_in / 256) * 144, 1, 0, 1)
