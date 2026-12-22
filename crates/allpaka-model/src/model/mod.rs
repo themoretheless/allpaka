@@ -284,11 +284,17 @@ pub(crate) fn trace(name: &str, li: usize, v: &[f32]) {
             head.join(" "),
             tail.join(" ")
         );
-        if let Some(hook) = TRACE_HOOK.get() {
-            hook(&line);
-        } else {
-            eprintln!("{line}");
-        }
+        trace_line(&line);
+    }
+}
+
+/// One `ALLPAKA_TRACE` line: to the hook when one is installed, to stderr
+/// otherwise.
+pub(crate) fn trace_line(line: &str) {
+    if let Some(hook) = TRACE_HOOK.get() {
+        hook(line);
+    } else {
+        eprintln!("{line}");
     }
 }
 

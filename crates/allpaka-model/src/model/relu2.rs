@@ -9,9 +9,32 @@
 
 use super::loader::add_bias_rows;
 use super::moe::{route_gated_into_slice, RoutingPolicy};
+use super::{trace_enabled, trace_line};
+use crate::config::Gating;
 use allpaka_backend::{ops, quantmat::QuantMat};
 use anyhow::Result;
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// The experts one row picks, ascending, and how far the weakest of them
+/// sits above the best expert left out, in the units of the selection (the
+/// gated score plus the selection-only bias). A margin near zero is a pick
+/// that numeric noise can flip.
+fn route_margin(row: &[f32], k: usize, gating: Gating, bias: Option<&[f32]>) -> (Vec<usize>, f32) {
+    let k = k.min(row.len());
+    let mut top = vec![(0usize, 0f32); (k + 1).min(row.len())];
+    // Unnormalised and unscaled, so every weight is the gated score itself.
+    route_gated_into_slice(row, top.len(), gating, false, 1.0, bias, &mut top);
+    let selection = |&(e, score): &(usize, f32)| score + bias.map_or(0.0, |b| b[e]);
+    let margin = if k > 0 && top.len() > k {
+        selection(&top[k - 1]) - selection(&top[k])
+    } else {
+        f32::INFINITY
+    };
+    let mut picks: Vec<usize> = top[..k].iter().map(|&(e, _)| e).collect();
+    picks.sort_unstable();
+    (picks, margin)
+}
 
 /// `x <- relu(x)^2`, the activation of every Nemotron FFN.
 #[inline]
@@ -131,6 +154,20 @@ impl Relu2Moe<'_> {
                 );
             }
         }
+        if m > 0 && trace_enabled() {
+            static CALL: AtomicUsize = AtomicUsize::new(0);
+            let call = CALL.fetch_add(1, Ordering::Relaxed);
+            // The last row is the position whose logits the caller reads.
+            let (picks, margin) = route_margin(
+                &logits[(m - 1) * n_expert..m * n_expert],
+                k,
+                self.routing.gating,
+                self.select_bias.as_deref(),
+            );
+            trace_line(&format!(
+                "trace relu2_route-{call} picks={picks:?} margin={margin:.6}"
+            ));
+        }
 
         // Tokens that picked the same expert share its matmuls, so an
         // expert's weights are read once per chunk.
@@ -207,5 +244,44 @@ impl Relu2Moe<'_> {
             ops::add_assign_slice(&mut out, &shared.forward_batch(hs, m)?);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{route_margin, Gating};
+
+    fn sigmoid(x: f32) -> f32 {
+        1.0 / (1.0 + (-x).exp())
+    }
+
+    #[test]
+    fn the_margin_is_the_gap_to_the_best_expert_left_out() {
+        let row = [0.0, 2.0, 1.9, -1.0];
+        let (picks, margin) = route_margin(&row, 2, Gating::Sigmoid, None);
+        assert_eq!(picks, [1, 2]);
+        assert!(
+            (margin - (sigmoid(1.9) - sigmoid(0.0))).abs() < 1e-6,
+            "{margin}"
+        );
+    }
+
+    #[test]
+    fn the_selection_bias_moves_both_the_picks_and_the_margin() {
+        let row = [0.0, 2.0, 1.9, -1.0];
+        let bias = [0.4, 0.0, 0.0, 0.0];
+        let (picks, margin) = route_margin(&row, 2, Gating::Sigmoid, Some(&bias));
+        assert_eq!(picks, [0, 1]);
+        assert!(
+            (margin - (sigmoid(2.0) - sigmoid(1.9))).abs() < 1e-6,
+            "{margin}"
+        );
+    }
+
+    #[test]
+    fn picking_every_expert_leaves_nothing_to_flip() {
+        let (picks, margin) = route_margin(&[0.5, -0.5], 2, Gating::Sigmoid, None);
+        assert_eq!(picks, [0, 1]);
+        assert_eq!(margin, f32::INFINITY);
     }
 }

@@ -258,9 +258,10 @@ impl<'a> Model<'a> {
         };
 
         let token_path_decline = if config.architecture.single_op_blocks() {
-            // No whole-token kernel knows a block of one operator, Mamba2 or
-            // the ReLU^2 FFNs.
-            Some("Nemotron-H blocks run on the per-layer path")
+            // The whole-token kernel knows no block of one operator, Mamba2 or
+            // the ReLU^2 FFNs. They take the fused hybrid pass on Metal and
+            // the per-layer path elsewhere.
+            Some("Nemotron-H blocks are outside the whole-token kernel")
         } else {
             super::decode::token_path_decline(&layers)
         };
