@@ -203,7 +203,7 @@ impl Config {
             },
             A::NemotronHMoe => ModelCapability {
                 support: ModelSupport::Experimental,
-                reason: "Mamba2, attention and ReLU^2 MLP/MoE blocks on the per-layer path",
+                reason: "Mamba2, attention and ReLU^2 MLP/MoE blocks, fused into one pass on Metal",
             },
             A::Nemotron => ModelCapability {
                 support: ModelSupport::Unsupported,

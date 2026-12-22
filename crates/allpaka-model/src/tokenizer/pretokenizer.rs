@@ -38,7 +38,8 @@ pub(super) enum PreTokenizer {
     /// DeepSeek Coder: line breaks, words, punctuation, CJK runs, single
     /// number characters.
     DeepSeekCoder,
-    /// DeepSeek V3: numbers in threes, Han and kana runs, then words.
+    /// DeepSeek V3, and the Hunyuan and JoyAI names that share its rules:
+    /// numbers in threes, Han and kana runs, then words.
     DeepSeekV3,
 }
 
@@ -140,7 +141,7 @@ impl PreTokenizer {
             | "minerva-7b" | "mellum2" => (Self::DigitsGpt2, false),
             "deepseek-llm" => (Self::DeepSeekLlm, false),
             "deepseek-coder" => (Self::DeepSeekCoder, false),
-            "deepseek-v3" => (Self::DeepSeekV3, false),
+            "deepseek-v3" | "hunyuan-dense" | "joyai-llm" | "hy_v4" => (Self::DeepSeekV3, false),
             _ => (Self::Whitespace, false),
         }
     }

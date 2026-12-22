@@ -394,7 +394,7 @@ const RULE_NAMES: &[(&str, [&[u32]; 2])] = &[
         ],
     ),
     (
-        "deepseek-v3",
+        "deepseek-v3 hunyuan-dense joyai-llm hy_v4",
         [
             &[
                 32, 2432, 1948, 2083, 44, 32, 2866, 1850, 1423, 1536, 76, 2867, 1478, 108,
