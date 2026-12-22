@@ -4,10 +4,12 @@
 //! does the tokenisation too, so both sides are guaranteed to see the same
 //! token ids and the comparison isolates exactly one thing: the forward pass.
 //!
-//! What "passing" means here: same argmax token, and log-probabilities of the
-//! reference's top tokens within a tolerance. Bit-equality is not expected -
-//! llama.cpp keeps its KV cache in f16 and orders its reductions differently -
-//! but disagreement beyond a few centinats means a real bug, not noise.
+//! What "passing" means here: same argmax token, or a different one that the
+//! reference itself rates within the tolerance of its own pick, and
+//! log-probabilities of the reference's top tokens within a tolerance.
+//! Bit-equality is not expected - llama.cpp keeps its KV cache in f16 and
+//! orders its reductions differently - but disagreement beyond a few
+//! centinats means a real bug, not noise.
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -139,6 +141,18 @@ fn log_softmax(logits: &[f32]) -> Vec<f64> {
     logits.iter().map(|&v| v as f64 - log_z).collect()
 }
 
+/// How far below its own top pick the reference rates `pick`, by its
+/// log-probs. Infinite when `pick` is outside the reference's list. A
+/// different argmax is a near-tie, not a bug, while this stays within the
+/// tolerance of the position.
+fn reference_gap(theirs: &[(u32, f64)], pick: u32) -> f64 {
+    let top = theirs.first().map_or(f64::INFINITY, |&(_, lp)| lp);
+    theirs
+        .iter()
+        .find(|&&(id, _)| id == pick)
+        .map_or(f64::INFINITY, |&(_, lp)| (top - lp).abs())
+}
+
 /// The decode-step tolerance. Dense models deeper than 32 layers get 0.9:
 /// on Qwen3-32B llama.cpp's own decode and batch paths (same GPU, same
 /// weights) disagree by up to 0.87 at a position, and allpaka's GPU path sits
@@ -249,12 +263,21 @@ pub fn run(
 
     println!();
     if our_argmax as u64 != ref_argmax as u64 {
-        bail!(
-            "argmax disagrees: llama.cpp picks token {ref_argmax}, we pick {our_argmax}. \
-             That is a bug, not tolerance."
+        // The rule of a decode step and of `--replay`: a different pick is
+        // drift only while the reference itself rates the two tokens within
+        // the tolerance of each other.
+        if reference_gap(&theirs, our_argmax as u32) > tolerance {
+            bail!(
+                "argmax disagrees: llama.cpp picks token {ref_argmax}, we pick {our_argmax}. \
+                 That is a bug, not tolerance."
+            );
+        }
+        println!(
+            "near-tie argmax split (reference {ref_argmax}, ours {our_argmax}) - within tolerance"
         );
+    } else {
+        println!("argmax agrees: token {ref_argmax}");
     }
-    println!("argmax agrees: token {ref_argmax}");
     println!(
         "max |log-prob diff| over the reference's top {}: {max_diff:.4}",
         theirs.len()
@@ -287,7 +310,7 @@ pub fn run(
         let (step_log_z, step_argmax) = log_partition_and_argmax(&logits);
         let our_argmax = step_argmax as u32;
         let theirs = reference_top(addr, &context, top)?;
-        let (ref_argmax, ref_top_lp) = *theirs.first().context("reference returned nothing")?;
+        let (ref_argmax, _) = *theirs.first().context("reference returned nothing")?;
 
         let mut step_diff = 0f64;
         for &(id, ref_lp) in &theirs {
@@ -304,12 +327,7 @@ pub fn run(
         // A different argmax on a genuine near-tie is legitimate MoE drift;
         // a different argmax with a wide gap is a bug.
         if our_argmax != ref_argmax {
-            let our_pick_ref_lp = theirs
-                .iter()
-                .find(|&&(id, _)| id == our_argmax)
-                .map(|&(_, lp)| lp)
-                .unwrap_or(f64::NEG_INFINITY);
-            if (ref_top_lp - our_pick_ref_lp).abs() > decode_tolerance {
+            if reference_gap(&theirs, our_argmax) > decode_tolerance {
                 bail!(
                     "decode step {step}: argmax diverged beyond tolerance \
                      (reference {ref_argmax}, ours {our_argmax})"
@@ -437,7 +455,7 @@ pub fn replay(model_path: &Path, file: &Path, tolerance: Option<f64>) -> Result<
     let mut worst = (0f64, 0f64);
     for (step, theirs) in steps.iter().enumerate() {
         let (log_z, ours) = log_partition_and_argmax(&logits);
-        let (ref_argmax, ref_top_lp) = *theirs.first().context("empty step")?;
+        let (ref_argmax, _) = *theirs.first().context("empty step")?;
         let (mut diff, mut at) = (0f64, (0u32, 0f64, 0f64));
         for &(id, lp) in theirs {
             let our_lp = logits
@@ -461,11 +479,7 @@ pub fn replay(model_path: &Path, file: &Path, tolerance: Option<f64>) -> Result<
             at.2
         );
         if ours as u32 != ref_argmax {
-            let our_pick_lp = theirs
-                .iter()
-                .find(|&&(id, _)| id == ours as u32)
-                .map_or(f64::NEG_INFINITY, |&(_, lp)| lp);
-            if (ref_top_lp - our_pick_lp).abs() > limit {
+            if reference_gap(theirs, ours as u32) > limit {
                 bail!("position {step}: argmax diverged beyond tolerance (reference {ref_argmax}, ours {ours})");
             }
             println!("    near-tie argmax split, within tolerance");
@@ -487,4 +501,39 @@ pub fn replay(model_path: &Path, file: &Path, tolerance: Option<f64>) -> Result<
         worst.0, worst.1
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reference_gap;
+
+    // The reference's top of Nemotron 3 Nano 30B-A3B on `def fibonacci(n):`,
+    // where allpaka picked 1850 over 1256.
+    const TOP: &[(u32, f64)] = &[(1256, -2.1544), (1850, -2.2533), (2121, -2.6291)];
+
+    #[test]
+    fn a_pick_the_reference_rates_close_is_a_near_tie() {
+        let gap = reference_gap(TOP, 1850);
+        assert!((gap - 0.0989).abs() < 1e-9, "{gap}");
+        assert!(gap <= 0.5);
+    }
+
+    #[test]
+    fn the_reference_pick_has_no_gap() {
+        assert_eq!(reference_gap(TOP, 1256), 0.0);
+    }
+
+    #[test]
+    fn a_pick_outside_the_reference_list_never_passes() {
+        assert_eq!(reference_gap(TOP, 7), f64::INFINITY);
+        assert_eq!(reference_gap(&[], 7), f64::INFINITY);
+    }
+
+    #[test]
+    fn the_tolerance_of_the_model_decides() {
+        // 0.4747: a tie for a MoE (0.5), a bug for a shallow dense model (0.15).
+        let gap = reference_gap(TOP, 2121);
+        assert!(gap <= 0.5);
+        assert!(gap > 0.15);
+    }
 }
