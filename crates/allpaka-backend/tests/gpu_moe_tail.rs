@@ -3951,6 +3951,7 @@ fn multi_layer_router_bias_restaging_does_not_clobber_earlier_layers() {
                 bias: Some(bias),
                 sigmoid: true,
             }),
+            relu2: false,
         })
         .expect("fused ffn_batch_grouped must succeed");
         assert!(ffn_out.is_empty());

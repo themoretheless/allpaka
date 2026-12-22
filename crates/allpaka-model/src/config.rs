@@ -197,7 +197,11 @@ impl Config {
                 support: ModelSupport::Unsupported,
                 reason: "head_dim=512 attention kernels are not implemented",
             },
-            A::NemotronH | A::NemotronHMoe => ModelCapability {
+            A::NemotronH => ModelCapability {
+                support: ModelSupport::Experimental,
+                reason: "Mamba2, attention and ReLU^2 MLP blocks, fused into one pass on Metal",
+            },
+            A::NemotronHMoe => ModelCapability {
                 support: ModelSupport::Experimental,
                 reason: "Mamba2, attention and ReLU^2 MLP/MoE blocks on the per-layer path",
             },

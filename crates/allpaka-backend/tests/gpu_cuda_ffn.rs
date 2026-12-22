@@ -75,6 +75,7 @@ fn dense_experts_and_shared_gate_match_diagonal_reference() {
             tok: &tok,
             fused: None,
             route: None,
+            relu2: false,
             shared: None,
         };
         let y = gpu::ffn_batch_grouped(&grouped).unwrap();

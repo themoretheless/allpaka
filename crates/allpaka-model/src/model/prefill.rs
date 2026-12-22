@@ -191,6 +191,12 @@ impl<'a> Model<'a> {
         }
         let hidden = self.config.hidden as usize;
         #[cfg(target_os = "macos")]
+        if dump.is_none() && m > 1 {
+            if let Some(logits) = self.hybrid_prompt(tokens, s)? {
+                return Ok(logits);
+            }
+        }
+        #[cfg(target_os = "macos")]
         let _prompt = allpaka_backend::gpu::prompt_projection_scope(s.pos(), m);
         let output = BatchOutput::Last;
         // A dump needs the residual, and recording or recurrent layers
@@ -310,6 +316,11 @@ impl<'a> Model<'a> {
         let prefill_fused_ok =
             attn_block_ok && window_ok && !s.ssm.as_ref().is_some_and(|st| st.needs_host_slots());
         drop(embed_span);
+
+        #[cfg(target_os = "macos")]
+        if let Some(rows) = self.hybrid_rows(&xs, m, s, false)? {
+            return Ok(BatchValue::Residual(rows.into()));
+        }
 
         // The fully fused prefill: xs lives on the GPU for the whole chunk,
         // norms / residual adds / router / combine all run there, and the
@@ -698,18 +709,23 @@ impl<'a> Model<'a> {
                 Ffn::Relu2(_) | Ffn::Relu2Moe(_) | Ffn::None => return None,
             };
             let (cache, k_off, v_off) = s.kv.gpu_view(li)?;
-            // Every position still reaches the cache. On dense Q4_K
-            // layers only the final output tile is needed after that.
-            // Keep the original schedules for routed and Q8_0 batches.
+            // Every position still reaches the cache. On dense layers only
+            // the final output tile is needed after that, whatever the
+            // weight format. Routed batches keep the original schedule.
             let final_attention = cfg!(target_os = "macos")
                 && output != BatchOutput::All
                 && li + 1 == self.layers.len()
                 && layer.mixer.attn().is_some();
             let last_dense = final_attention
-                && head_dim == 128
-                && matches!(&layer.ffn, Ffn::Dense { w_gate, .. }
-                    if w_gate.raw().0 == allpaka_gguf::GgmlType::Q4K);
-            let first = if last_dense { m.saturating_sub(32) } else { 0 };
+                && matches!(head_dim, 64 | 128)
+                && matches!(&layer.ffn, Ffn::Dense { .. });
+            // Up to two tiles the suffix would take another attention kernel
+            // and round differently, which only a discarded output allows.
+            let first = if last_dense && (m > 64 || output == BatchOutput::Cache) {
+                m.saturating_sub(32)
+            } else {
+                0
+            };
             #[cfg(target_os = "macos")]
             if first != 0 {
                 allpaka_backend::gpu::prefill_final_rows(first)?;
@@ -997,7 +1013,13 @@ mod tests {
         let dim = model.config.head_dim as usize;
         // Cross a tile, start at an unaligned position, exercise padded
         // and exact-fit cache storage and reuse the session after prefill.
-        for (base, count, pad) in [(0, 33, 7), (19, 67, 0), (32, 96, 8)] {
+        for (base, count, pad) in [
+            (0, 33, 7),
+            (0, 64, 8),
+            (19, 65, 8),
+            (19, 67, 0),
+            (32, 96, 8),
+        ] {
             let end = base + count;
             let tokens: Vec<_> = (0..end)
                 .map(|i| (733 * i as u32 + 17) % model.config.vocab.min(30000))

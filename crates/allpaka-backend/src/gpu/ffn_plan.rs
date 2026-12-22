@@ -150,6 +150,7 @@ mod tests {
             tok: &[0, 1],
             shared: None,
             route: None,
+            relu2: false,
             fused: Some(GroupedCombine {
                 m: 2,
                 tok_off: &[0, 1, 2],

@@ -313,6 +313,7 @@ pub(super) fn mm_kernel_for(
             }
             // Plain (non-indexed) Q5_0 mm: GLM shared / dense projections that
             // are not expert-indexed. Indexed MoE already had mmll_id_q5_0.
+            (GgmlType::Q5_0, false) if mm_pipe() => "mmllp_q5_0",
             (GgmlType::Q5_0, false) => "mmll_q5_0",
             (GgmlType::Iq4Nl, false) if mm_pipe() => "mmllp_iq4_nl",
             (GgmlType::Iq4Nl, false) => "mmll_iq4_nl",

@@ -16,7 +16,7 @@ pub fn matvec_kernel(ty: GgmlType) -> Option<&'static str> {
         GgmlType::Q4K => "matvec_q4_k",
         GgmlType::Q5K => "matvec_q5_k",
         GgmlType::Q6K => "matvec_q6_k",
-        GgmlType::MlxQ4 | GgmlType::MlxQ8 | GgmlType::Other(_) => return None,
+        GgmlType::Q5_1 | GgmlType::MlxQ4 | GgmlType::MlxQ8 | GgmlType::Other(_) => return None,
     })
 }
 

@@ -16,7 +16,8 @@
 2. Число без ссылки на артефакт не считается результатом.
 3. Сделанный пункт удаляется из плана, а не помечается «done».
 
-Сверено с рабочим деревом 22 декабря 2026 (поверх `975f1b2`).
+Сверено с рабочим деревом 22 декабря 2026 (поверх `b4ac6ac` со слиянием
+`dense-prefill-tail`).
 
 ---
 
@@ -42,7 +43,11 @@
   за пределами 1024 токенов, `docs/benchmarks/2026-11-15-verify-gemma3-12b-rtx5090.md`).
 - **Metal (M4 Max):** Qwen3.6-35B prefill 1.03× / decode 1.35×; Qwen3-30B
   prefill ~0.90× (+`MMID_NARROW`), GLM-Air decode ~0.86×, Qwen3-235B Q2_K_XL
-  decode ~0.72× (`docs/benchmarks/allpaka-vs-llama-metal-status.md`). Все 10
+  decode ~0.72× (`docs/benchmarks/allpaka-vs-llama-metal-status.md`). Перемер
+  20–21 декабря на `b847562` этих отставаний не воспроизвёл: Qwen3-30B-A3B
+  prefill 1,24× / decode 1,26×, Qwen3-235B prefill 1,02–1,09× / decode
+  1,23–1,35× на занятой машине
+  (`docs/benchmarks/2026-12-20-lagging-models-m4max.md`). Все 10
   форматов GGUF поддерживают GPU-эмбеддинги, `MM_PIPE` и `RopeStyle::Norm`.
 - **Сервинг (`allpaka serve`):** изолированные и параллельные именованные
   сессии, отмена, дедлайны, backpressure, блочный `PrefixCache`, чередование до
@@ -111,7 +116,11 @@ decode (`18.3` vs `25.3 tok/s`), а `gpu_ffnbench` локализовал узк
 `matvec_q3_k_mv` даёт лишь `169.8 GB/s` против `294.4 GB/s` у `Q4_K` (`0.58×`
 по байтам). В новом ядре `matvec_q3_k_mv` одна SIMD-группа обрабатывает
 четыре строки. Обе битовые плоскости загружаются парами 16-битных слов
-с учётом 110-байтового шага блока. Остался замер 235B на тихой машине.
+с учётом 110-байтового шага блока. Три парные серии 21 декабря дали prefill
+1,02–1,09× и decode 1,23–1,35× (decode выигран в 11 раундах из 12, prefill
+в 9 из 12), но машина не была тихой ни в одной из них, а разброс prefill по
+раундам большой (`docs/benchmarks/2026-12-20-lagging-models-m4max.md`).
+Остался замер 235B на тихой машине.
 
 Для закрытия P5 нужны prefill ≥ 1,01× и decode ≥ 1,15× llama.cpp на холодной
 машине с парным артефактом в `docs/benchmarks/`.
@@ -120,8 +129,13 @@ decode (`18.3` vs `25.3 tok/s`), а `gpu_ffnbench` локализовал узк
 
 `ALLPAKA_PF_FQK` переведён в opt-in (`false` по умолчанию в
 `crates/allpaka-backend/src/runtime.rs`), `MM_SANE=1` для `q6_k` (блок 210
-байт) в `mmbench.rs` исправлен. Остаток in-graph на 8B/30B составляет ~8–9%
-(`0.92×` и `0.91×` против llama.cpp); осталось снять quiet-machine GPU capture.
+байт) в `mmbench.rs` исправлен. Остаток in-graph на 8B/30B составлял ~8–9%
+(`0.92×` и `0.91×` против llama.cpp). После обрезки последнего плотного слоя
+до последнего тайла (`b847562`) Qwen3-30B-A3B на 709 токенах даёт prefill
+1,235× и decode 1,264× при load average 5–7
+(`docs/benchmarks/2026-12-20-lagging-models-m4max.md`); Qwen3-8B в том замере
+не было. Осталось перемерить 8B, подтвердить 30B на тихой машине и, если
+разрыв останется, снять GPU capture.
 
 Для закрытия P6 нужно объяснить разрыв между полным графом и микробенчем
 через GPU capture на тихой машине и достичь ≥ 1,01× в prefill и ≥ 1,15× в decode
@@ -151,23 +165,24 @@ decode (`18.3` vs `25.3 tok/s`), а `gpu_ffnbench` локализовал узк
 2. **MTP-35B на CUDA** — проверка greedy/verify паритета спекулятивного блока
    `nextn` против монолита.
 3. **Nemotron-H (`nemotron_h`, `nemotron_h_moe`)** — гибрид Mamba2 / внимание /
-   ReLU²-MLP и MoE считается на послойном пути (`Experimental`). Nemotron 3
-   Nano 4B на Metal проходит `allpaka verify --decode 32` на пяти промптах
-   (argmax 160/160, расхождение до 0,03) при 68% prefill и 65% decode от
-   llama.cpp: `docs/benchmarks/2026-12-20-verify-nemotron3-nano-4b-m4max.md`,
-   там же порядок запуска на RTX 5090. Nemotron 3 Nano 30B-A3B
+   ReLU²-MLP и MoE (`Experimental`). На Metal все блоки токена или куска
+   промпта, включая MoE, идут одним командным буфером
+   (`gpu/metal/hybrid.rs`); CUDA и CPU считают послойно. Nemotron 3 Nano 4B
+   на Metal проходит `allpaka verify --decode 32` на пяти промптах обоими
+   путями (argmax 160/160, расхождение до 0,04). Скорость против llama.cpp
+   снята только для послойного пути: 68% prefill и 65% decode
+   (`docs/benchmarks/2026-12-20-verify-nemotron3-nano-4b-m4max.md`, там же
+   порядок запуска на RTX 5090). Nemotron 3 Nano 30B-A3B
    (`nemotron_h_moe`) сверен на настоящем файле: argmax 161/165 (у llama.cpp
    между её CPU и Metal 160/165), но допуск по умолчанию проходят 3 промпта
    из 5
    (`docs/benchmarks/2026-12-22-verify-nemotron3-nano-30b-m4max.md`).
-   Осталось: прогон на CUDA; влить ветку `dense-prefill-tail`, где лежат
-   поддержка Q5_1 (`805ce06`), без которой файл не загружается, и проход
-   Nemotron-H целиком на Metal (`cc6fdad`, `9cceff5`, `8dec15e`); на CUDA ядра
-   для свёртки и скана Mamba2 и для ReLU², без которых порог P8 по скорости
-   недостижим;
-   черновая голова MTP; выбор экспертов по группам
-   (`expert_group_count > 1`). Плотный `nemotron` (Minitron, LayerNorm со
-   смещением) не поддержан. Байтовый BPE режет текст по правилам из
+   Осталось: прогон на CUDA; парный замер слитого пути против llama.cpp на
+   свободной машине; слитый проход на CUDA (ядра свёртки и скана Mamba2 и
+   ReLU²), без которого порог P8 по скорости там недостижим; черновая голова
+   MTP; выбор экспертов по группам (`expert_group_count > 1`). Плотный
+   `nemotron` (Minitron, LayerNorm со смещением) не поддержан.
+   Байтовый BPE режет текст по правилам из
    `tokenizer.ggml.pre` и вырезает из него токены типа user-defined
    (`<think>`, `<tool_call>`), как llama.cpp: идентификаторы совпали на 30
    эталонных диалогах из 30 и на 3865 пробах `llama-tokenize` по десяти
@@ -176,8 +191,9 @@ decode (`18.3` vs `25.3 tok/s`), а `gpu_ffnbench` локализовал узк
    из них 377 с такими токенами. Поправки типа по имени (концы генерации,
    fill-in-the-middle, harmony) сверены только векторами на искусственном
    словаре (`crates/allpaka-model/src/tokenizer/reference.rs`): локальные
-   файлы их не задевают. Настоящих файлов DeepSeek V3 и GLM для такой же
-   сверки пока не было.
+   файлы их не задевают. Настоящих файлов DeepSeek V3, Hunyuan
+   (`hunyuan-dense`, `joyai-llm` и `hy_v4` идут по правилам DeepSeek V3) и
+   GLM для такой же сверки пока не было.
 
 Для закрытия P8 каждая модель должна пройти `allpaka verify` или проверку
 greedy-паритета и показать ≥ 1,01× в prefill и ≥ 1,15× в decode с парным артефактом.

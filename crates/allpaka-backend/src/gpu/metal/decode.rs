@@ -101,6 +101,7 @@ pub(super) fn resolve_decode_layers(
             GgmlType::MlxQ4 => 11,
             GgmlType::MlxQ8 => 12,
             GgmlType::Iq4Nl => 13,
+            GgmlType::Q5_1 => 14,
             GgmlType::Other(v) => 100 + v as u64,
         }
     }

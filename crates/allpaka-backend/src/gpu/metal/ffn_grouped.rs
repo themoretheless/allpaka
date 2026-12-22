@@ -33,6 +33,9 @@ pub fn ffn_batch_grouped(req: &GroupedFfnReq) -> Option<Vec<f32>> {
         return None;
     }
     let route_mode = req.route.is_some();
+    if req.relu2 && (route_mode || req.fused.is_some() || req.shared.is_some()) {
+        return None;
+    }
     if route_mode {
         let r = req.route.as_ref()?;
         // route_pick holds 8 candidates per token and the fused buffers are
@@ -124,6 +127,7 @@ pub fn ffn_batch_grouped(req: &GroupedFfnReq) -> Option<Vec<f32>> {
     // FP32 reduction as the device-routed prompt. Staging even one repeated
     // expert's input in half can flip a near-tied choice in the next layer.
     let indexed = req.fused.is_none()
+        && !req.relu2
         && req.n_expert > 1
         && req.hidden > 0
         && req.ffn > 0
@@ -204,6 +208,7 @@ pub fn ffn_batch_grouped(req: &GroupedFfnReq) -> Option<Vec<f32>> {
         && mats[2].ty == GgmlType::Q8_0;
     let dense_tile = dense_k || q5_geglu || q8_product;
     let dense = !route_mode
+        && !req.relu2
         && !bn16
         && mm_ll()
         && req.n_expert == 1
@@ -306,7 +311,7 @@ pub fn ffn_batch_grouped(req: &GroupedFfnReq) -> Option<Vec<f32>> {
             let (name, bm, nb) = mm_kernel_for(mat.ty, m_fused, req.hidden)?;
             debug_assert_eq!(nb, bn);
             (name, bm)
-        } else if i == 2 && gelu {
+        } else if i == 2 && (gelu || req.relu2) {
             mmid_kernel_for(mat.ty, false, bn16)?
         } else if i == 2 {
             match mmid_swiglu_kernel_for(mat.ty, bn16) {
@@ -334,6 +339,11 @@ pub fn ffn_batch_grouped(req: &GroupedFfnReq) -> Option<Vec<f32>> {
     }
     let activation = if gelu { "geglu_tanh" } else { "swiglu" };
     let swiglu_state = gpu.pipelines[&(activation, 1, 1)].to_owned();
+    let relu_state = if req.relu2 {
+        Some(gpu.pipeline("relu_sqr", 1, 1)?.to_owned())
+    } else {
+        None
+    };
 
     // Fused gate+up as ONE dual-weight dispatch: same expert stride, 64-wide
     // tiles never straddle the gate/up boundary (ffn % 64 == 0), q4_k only.
@@ -923,7 +933,9 @@ pub fn ffn_batch_grouped(req: &GroupedFfnReq) -> Option<Vec<f32>> {
                 MTLSize::new(128, 1, 1),
             );
         } else {
-            stage(enc, 0, req.hidden, req.ffn, xb, xo, gate_at, None);
+            if !req.relu2 {
+                stage(enc, 0, req.hidden, req.ffn, xb, xo, gate_at, None);
+            }
             cstamp!(gpu, enc, "g");
             if !writes_product {
                 stage(enc, 1, req.hidden, req.ffn, xb, xo, up_at, None);
@@ -961,7 +973,19 @@ pub fn ffn_batch_grouped(req: &GroupedFfnReq) -> Option<Vec<f32>> {
         split_here!("up");
         // Phase 2 consumes the gate product. Only the fallback without
         // fusion in either projection needs a separate SwiGLU pass.
-        if !fused_swiglu && !writes_product {
+        if let Some(relu) = &relu_state {
+            enc.set_compute_pipeline_state(relu);
+            enc.set_buffer(0, Some(y), e(up_at));
+            let n32 = (req.total_rows * req.ffn) as u32;
+            enc.set_bytes(1, 4, &n32 as *const u32 as *const _);
+            enc.dispatch_thread_groups(
+                MTLSize::new((n32 as u64).div_ceil(256), 1, 1),
+                MTLSize::new(256, 1, 1),
+            );
+            if !no_barrier() && !no_stage_barrier() {
+                enc.memory_barrier_with_resources(&[y]);
+            }
+        } else if !fused_swiglu && !writes_product {
             enc.set_compute_pipeline_state(&swiglu_state);
             enc.set_buffer(0, Some(y), e(gate_at));
             enc.set_buffer(1, Some(y), e(up_at));
@@ -986,7 +1010,7 @@ pub fn ffn_batch_grouped(req: &GroupedFfnReq) -> Option<Vec<f32>> {
                 req.ffn,
                 req.hidden,
                 &gpu.y_arena,
-                gate_at,
+                if req.relu2 { up_at } else { gate_at },
                 out_at,
                 if dual {
                     Some((gate_at + req.ffn, 2 * req.ffn))

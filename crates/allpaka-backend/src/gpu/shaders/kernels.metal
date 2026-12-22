@@ -2755,6 +2755,48 @@ kernel void router_topk(
     select_experts(logits, rbias, ids, wts, n, k, sigmoid, has_bias, true, 1.f, lane);
 }
 
+// router_topk with renormalised and scaled weights: Nemotron-H's routed
+// blocks multiply the normalised sigmoid weights by expert_weights_scale.
+kernel void router_topk_scaled(
+    device const float* w [[buffer(0)]],
+    device const float* h [[buffer(1)]],
+    device uint* ids [[buffer(2)]],
+    device float* wts [[buffer(3)]],
+    constant uint& hidden [[buffer(4)]],
+    constant uint& n [[buffer(5)]],
+    constant uint& k [[buffer(6)]],
+    constant ulong& w_off [[buffer(7)]],
+    device const float* rbias [[buffer(8)]],
+    constant uint& sigmoid [[buffer(9)]],
+    constant uint& has_bias [[buffer(10)]],
+    constant float& scale [[buffer(11)]],
+    constant uint& norm [[buffer(12)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float logits[256];
+    device const float* wr = (device const float*)((device const uchar*)w + w_off);
+    for (uint e = sg; e < n; e += 8) {
+        device const float* row = wr + (ulong)e * hidden;
+        float acc = 0.0f;
+        for (uint i = lane * 4; i + 3 < hidden; i += 128) {
+            float4 a = *(device const float4*)(row + i);
+            float4 b = *(device const float4*)(h + i);
+            acc += dot(a, b);
+        }
+        float s = simd_sum(acc);
+        if (lane == 0) {
+            logits[e] = s;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0) {
+        return;
+    }
+    select_experts(logits, rbias, ids, wts, n, k, sigmoid, has_bias, norm != 0, scale, lane);
+}
+
 // residual_norm + router matvec + gating top-k in ONE dispatch: both halves
 // are single-threadgroup kernels and the router reads the h the norm just
 // wrote, so the boundary between them was pure launch and drain latency.
@@ -5433,6 +5475,7 @@ kernel void dense_mm(DENSE_BINDINGS(float, float), DENSE_GROUP) {
 using dense_mm_t = decltype(dense_mm<BlkQ4K, DenseQ4>);
 template [[host_name("mmllp_q4_k")]] kernel dense_mm_t dense_mm<BlkQ4K, DenseQ4>;
 template [[host_name("mmllp_iq4_nl")]] kernel dense_mm_t dense_mm<BlkIQ4NL, DenseIQ>;
+template [[host_name("mmllp_q5_0")]] kernel dense_mm_t dense_mm<BlkQ5_0, DenseQ50>;
 template [[host_name("mmllp_q2_k")]] kernel dense_mm_t dense_mm<BlkQ2K, StripeQ2>;
 template [[host_name("mmllp_q3_k")]] kernel dense_mm_t dense_mm<BlkQ3K, StripeQ3>;
 template [[host_name("mmllp_q5_k")]] kernel dense_mm_t dense_mm<BlkQ5K, DenseQ5>;
@@ -7720,6 +7763,7 @@ DEFINE_MM_ID_PIPE(mmllpg_id_q4_k, BlkQ4K, 16, (n_in / 256) * 144, 1, 0, 0)
 DEFINE_MM_ID_PIPE(mmllpg_id_q5_k, BlkQ5K, 16, (n_in / 256) * 176, 1, 0, 0)
 DEFINE_MM_ID_PIPE(mmllpg_id_q6_k, BlkQ6K, 16, (n_in / 256) * 210, 1, 0, 0)
 DEFINE_MM_ID_PIPE(mmllpg_id_q8_0, BlkQ8_0, 2, (n_in / 32) * 34, 1, 0, 0)
+DEFINE_MM_ID_PIPE(mmllpg_id_q5_0, BlkQ5_0, 2, (n_in / 32) * 22, 1, 0, 0)
 
 DEFINE_MM_ID_PIPE(mmllp_gate_up_id_q2_k, BlkQ2K, 16, (n_in / 256) * 84, 1, 0, 1)
 DEFINE_MM_ID_PIPE(mmllp_gate_up_id_q4_k, BlkQ4K, 16, (n_in / 256) * 144, 1, 0, 1)
@@ -10997,4 +11041,178 @@ kernel void gemma_merge(
         float4 val = simd_sum(p * factor);
         if (!lane) out[index] = val * inv;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Mamba2 (Nemotron-H). `proj` rows are the input projection: z [d_inner],
+// xBC [channels], dt [n_head]. `consts` holds the small per-layer vectors,
+// addressed by the offsets in the arguments.
+// ---------------------------------------------------------------------------
+struct MambaArgs {
+    uint d_inner;
+    uint d_in;
+    uint channels;
+    uint bc;
+    uint n_head;
+    uint head_dim;
+    uint heads_per_group;
+    uint group_dim;
+    uint d_conv;
+    uint m;
+    float eps;
+    uint taps;      // [d_conv][channels]
+    uint conv_bias; // [channels]
+    uint dt_bias;   // [n_head]
+    uint a;         // [n_head]
+    uint d;         // [n_head]
+    uint norm;      // [d_inner]
+    uint pad;
+    ulong conv_off;
+    ulong state_off;
+};
+
+inline float mamba_silu(float x) { return x / (1.0f + exp(-x)); }
+
+// Depthwise causal conv and SiLU, one thread per (channel, row). Rows before
+// the batch come from the session window.
+kernel void mamba_conv(
+    device const float* proj [[buffer(0)]],
+    device float* xbc [[buffer(1)]],
+    device const float* ssm [[buffer(2)]],
+    device const float* consts [[buffer(3)]],
+    constant MambaArgs& a [[buffer(4)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint i [[thread_index_in_threadgroup]])
+{
+    const uint c = tgp.x * 256 + i;
+    if (c >= a.channels) return;
+    const uint row = tgp.y;
+    const uint kept = a.d_conv - 1;
+    float acc = consts[a.conv_bias + c];
+    for (uint j = 0; j < a.d_conv; j++) {
+        const float v = row + j >= kept
+            ? proj[(ulong)(row + j - kept) * a.d_in + a.d_inner + c]
+            : ssm[a.conv_off + (row + j) * a.channels + c];
+        acc += v * consts[a.taps + j * a.channels + c];
+    }
+    xbc[(ulong)row * a.channels + c] = mamba_silu(acc);
+}
+
+// Move the session window to the last d_conv - 1 raw rows. A channel reads
+// all its old values before it writes, so short batches need no scratch.
+kernel void mamba_window(
+    device const float* proj [[buffer(0)]],
+    device float* ssm [[buffer(1)]],
+    constant MambaArgs& a [[buffer(2)]],
+    uint c [[thread_position_in_grid]])
+{
+    if (c >= a.channels) return;
+    const uint kept = a.d_conv - 1;
+    float v[8];
+    for (uint j = 0; j < kept; j++) {
+        v[j] = a.m + j >= kept
+            ? proj[(ulong)(a.m + j - kept) * a.d_in + a.d_inner + c]
+            : ssm[a.conv_off + (a.m + j) * a.channels + c];
+    }
+    for (uint j = 0; j < kept; j++) {
+        ssm[a.conv_off + j * a.channels + c] = v[j];
+    }
+}
+
+// The selective scan and the output gate. A SIMD group owns eight channels
+// of one head and keeps their state (128 floats each, four per lane) in
+// registers for the whole batch.
+kernel void mamba_scan(
+    device float* ssm [[buffer(0)]],
+    device const float* proj [[buffer(1)]],
+    device const float* xbc [[buffer(2)]],
+    device float* out [[buffer(3)]], // [m][d_inner]
+    device const float* consts [[buffer(4)]],
+    constant MambaArgs& a [[buffer(5)]],
+    uint tgp [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    constexpr ushort rows = 8;
+    const uint first = (tgp * 4 + sg) * rows;
+    if (first >= a.d_inner) return;
+    const uint h = first / a.head_dim;
+    const uint group = h / a.heads_per_group;
+    const uint write = a.d_inner + group * 128 + lane * 4;
+    const uint read = write + a.bc;
+    const float bias = consts[a.dt_bias + h];
+    const float rate = consts[a.a + h];
+    const float skip = consts[a.d + h];
+
+    device float* cell = ssm + a.state_off + (ulong)first * 128 + lane * 4;
+    float4 state[rows];
+    for (ushort c = 0; c < rows; c++) {
+        state[c] = float4(*(device const packed_float4*)(cell + c * 128));
+    }
+    #pragma clang loop unroll(disable)
+    for (uint t = 0; t < a.m; t++) {
+        device const float* p = proj + (ulong)t * a.d_in;
+        device const float* r = xbc + (ulong)t * a.channels;
+        const float step = gdn_softplus(p[a.d_inner + a.channels + h] + bias);
+        const float decay = exp(step * rate);
+        const float4 b = float4(*(device const packed_float4*)(r + write)) * step;
+        const float4 cv = float4(*(device const packed_float4*)(r + read));
+        #pragma clang loop unroll(full)
+        for (ushort c = 0; c < rows; c++) {
+            const float x = r[first + c];
+            const float4 s = state[c] * decay + b * x;
+            state[c] = s;
+            const float sum = simd_sum(dot(s, cv));
+            if (lane == 0) {
+                out[(ulong)t * a.d_inner + first + c] =
+                    (sum + x * skip) * mamba_silu(p[first + c]);
+            }
+        }
+    }
+    for (ushort c = 0; c < rows; c++) {
+        *(device packed_float4*)(cell + c * 128) = packed_float4(state[c]);
+    }
+}
+
+// RMS norm of each channel group of each row, in place.
+kernel void mamba_group_norm(
+    device float* y [[buffer(0)]],
+    device const float* consts [[buffer(1)]],
+    constant MambaArgs& a [[buffer(2)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float partial[4];
+    device float* row = y + (ulong)tgp.y * a.d_inner + tgp.x * a.group_dim;
+    device const float* w = consts + a.norm + tgp.x * a.group_dim;
+    float sum = 0.0f;
+    for (uint i = tid; i < a.group_dim; i += 128) sum += row[i] * row[i];
+    partial[sg] = simd_sum(sum);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float total = partial[0] + partial[1] + partial[2] + partial[3];
+    const float scale = rsqrt(total / (float)a.group_dim + a.eps);
+    for (uint i = tid; i < a.group_dim; i += 128) row[i] = row[i] * scale * w[i];
+}
+
+kernel void relu_sqr(
+    device float* x [[buffer(0)]],
+    constant uint& n [[buffer(1)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= n) return;
+    const float r = max(x[i], 0.0f);
+    x[i] = r * r;
+}
+
+// Store unrotated K or V rows into the half-precision cache.
+kernel void store_kv_rows(
+    device const float* src [[buffer(0)]],
+    device half* cache [[buffer(1)]],
+    constant ulong& offset [[buffer(2)]],
+    constant uint& n [[buffer(3)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= n) return;
+    cache[offset + i] = half(src[i]);
 }

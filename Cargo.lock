@@ -161,6 +161,7 @@ name = "allpaka-model"
 version = "0.1.0"
 dependencies = [
  "allpaka-backend",
+ "allpaka-dtype",
  "allpaka-gguf",
  "anyhow",
  "serde",

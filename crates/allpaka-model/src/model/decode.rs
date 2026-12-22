@@ -508,6 +508,12 @@ impl<'a> Model<'a> {
         }
         let pos = s.pos();
 
+        #[cfg(target_os = "macos")]
+        if c.architecture.single_op_blocks() && pos < s.capacity() {
+            let row = self.embed_token(token)?;
+            return self.hybrid_rows(&row, 1, s, true);
+        }
+
         // The whole token as ONE GPU command buffer: every layer's attention
         // and FFN (routing included, on the GPU), through to the vocabulary
         // logits. Non-NEOX rope, a non-F32 norm or a disabled GPU can

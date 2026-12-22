@@ -934,6 +934,39 @@ impl<'a> QuantMat<'a> {
             fused,
             shared,
             route,
+            relu2: false,
+        })
+    }
+
+    /// Nemotron-H's routed experts for a host-routed chunk in one command
+    /// buffer: `down(relu(up x)^2)` per gathered row, without a gate. Returns
+    /// the down rows in table order, `total_rows * hidden`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn relu2_grouped(
+        up: &QuantMat,
+        down: &QuantMat,
+        n_expert: usize,
+        hidden: usize,
+        ffn: usize,
+        groups: &[[u32; 3]],
+        x: &[f32],
+        tok: &[u32],
+    ) -> Option<Vec<f32>> {
+        crate::gpu::ffn_batch_grouped(&crate::gpu::GroupedFfnReq {
+            gate: up.raw(),
+            up: up.raw(),
+            down: down.raw(),
+            n_expert,
+            hidden,
+            ffn,
+            groups,
+            x,
+            tok,
+            total_rows: tok.len(),
+            fused: None,
+            shared: None,
+            route: None,
+            relu2: true,
         })
     }
 

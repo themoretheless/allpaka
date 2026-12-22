@@ -74,6 +74,9 @@ pub use prefill::*;
 mod ffn_grouped;
 pub use ffn_grouped::*;
 
+mod hybrid;
+pub use hybrid::*;
+
 mod matvec;
 pub use matvec::*;
 

@@ -15,6 +15,8 @@
 pub(crate) mod attention;
 pub(crate) mod decode;
 pub(crate) mod gdn;
+#[cfg(target_os = "macos")]
+mod hybrid;
 pub(crate) mod loader;
 pub(crate) mod mamba;
 pub(crate) mod moe;
@@ -140,6 +142,10 @@ pub struct Model<'a> {
     pub(crate) output_norm: Vec<f32>,
     pub(crate) output_norm_raw: &'a [u8],
     pub(crate) output: Option<QuantMat<'a>>,
+    /// The small per-block vectors of a Nemotron-H model in GPU memory, built
+    /// on first use; `None` inside when the model cannot take the fused pass.
+    #[cfg(target_os = "macos")]
+    pub(crate) hybrid: std::sync::OnceLock<Option<hybrid::HybridWeights>>,
     /// `base^(-2i/d)` per rotary pair, hoisted out of the per-head loops.
     pub(crate) rope_inv_freq: Vec<f32>,
     cpu_rope: Option<session::CpuRope>,
