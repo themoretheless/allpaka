@@ -44,8 +44,7 @@ fn stored(f: &Fixture, s: &SharedSession) -> Session {
 }
 fn finish(f: Fixture) {
     f.server.abort();
-    flush_saves();
-    std::fs::remove_dir_all(&f.root).unwrap();
+    f.remove();
 }
 
 static COMPLETE_SYSTEMS: Mutex<Vec<String>> = Mutex::new(Vec::new());

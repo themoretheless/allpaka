@@ -170,5 +170,7 @@ async fn openai_and_claude_exchange_evidence_with_no_tools_or_workspace_context(
         assert!(calls.iter().all(|(_, body)| !body.contains(forbidden)));
         assert!(!serde_json::to_string(reply).unwrap().contains(forbidden));
     }
+    // A save still in flight would write into the directory being removed.
+    crate::flush_saves();
     std::fs::remove_dir_all(&root).unwrap();
 }

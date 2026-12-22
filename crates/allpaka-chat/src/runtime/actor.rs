@@ -71,10 +71,16 @@ impl SaveGate {
         next
     }
 
-    fn write(&self, snapshot: Snapshot) {
+    /// Write the waiting snapshot, if there is one. It leaves the queue only
+    /// under the file lock: whoever then holds that lock and finds the queue
+    /// empty knows that nothing is left to write.
+    fn write_next(&self, writer: bool) -> bool {
         let io = lock(&self.io);
+        let Some(snapshot) = self.take(writer) else {
+            return false;
+        };
         if self.latest_seq.load(SeqCst) != snapshot.seq {
-            return;
+            return true;
         }
         let result = serde_json::to_vec(&snapshot.state)
             .map_err(anyhow::Error::from)
@@ -89,6 +95,7 @@ impl SaveGate {
                 state.error = Some(format!("History could not be saved: {e}"));
             }
         }
+        true
     }
 }
 
@@ -134,11 +141,7 @@ pub(crate) fn persist(app: &App, s: &SharedSession) {
         drop(queue);
         gate
     };
-    let write = move || {
-        while let Some(snapshot) = gate.take(true) {
-            gate.write(snapshot);
-        }
-    };
+    let write = move || while gate.write_next(true) {};
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn_blocking(write);
     } else {
@@ -151,10 +154,7 @@ pub(crate) fn persist(app: &App, s: &SharedSession) {
 pub fn flush_saves() {
     let gates: Vec<_> = lock(gates()).values().cloned().collect();
     for gate in gates {
-        while let Some(snapshot) = gate.take(false) {
-            gate.write(snapshot);
-        }
-        drop(lock(&gate.io));
+        while gate.write_next(false) {}
     }
 }
 
@@ -375,8 +375,7 @@ mod tests {
     }
     fn finish(f: Fixture) {
         f.server.abort();
-        flush_saves();
-        std::fs::remove_dir_all(&f.root).unwrap();
+        f.remove();
     }
 
     /// While one write is in flight the rest of a burst takes one slot, and
@@ -398,6 +397,25 @@ mod tests {
         flush_saves();
         assert_eq!(stored(&f, &s).messages.len(), 51);
         assert!(lock(&gate.queue).next.is_none());
+        finish(f);
+    }
+
+    /// [`flush_saves`] sees a snapshot either in the queue or behind the file
+    /// lock. A writer that took it out before it held the lock would hide it
+    /// from both, and the process would exit without it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_snapshot_stays_queued_until_its_writer_holds_the_file() {
+        let f = fixture(|_| say("")).await;
+        let s = shared("text");
+        let gate = save_gate(&file(&f, &s));
+        let io = lock(&gate.io);
+        persist(&f.app, &s);
+        // Time for the writer to start and run into the lock.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(lock(&gate.queue).next.is_some());
+        drop(io);
+        flush_saves();
+        assert_eq!(stored(&f, &s).messages.len(), 1);
         finish(f);
     }
 

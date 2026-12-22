@@ -1147,7 +1147,7 @@ async fn pre_tool_blocks_and_post_tool_trims_inside_a_real_turn() {
         shared.lock().unwrap().messages.last().unwrap().content,
         "done"
     );
-    std::fs::remove_dir_all(&f.root).unwrap();
+    f.remove();
 }
 
 /// A Studio app wired to a fake OpenAI-compatible model whose replies
@@ -1160,6 +1160,13 @@ pub(crate) struct Fixture {
     pub(crate) workspace: PathBuf,
     pub(crate) data: PathBuf,
     pub(crate) server: tokio::task::JoinHandle<()>,
+}
+impl Fixture {
+    /// A save still in flight would write into the directory being removed.
+    pub(crate) fn remove(&self) {
+        crate::flush_saves();
+        std::fs::remove_dir_all(&self.root).unwrap();
+    }
 }
 pub(crate) fn say(text: &str) -> Value {
     json!({"choices":[{"delta":{"content":text},"finish_reason":"stop"}]})
@@ -1409,7 +1416,7 @@ async fn studio_engine_probes_on_copies_with_skills_and_hooks() {
         "probe sessions are not saved"
     );
     assert!(!f.root.join("scratch/base1").exists());
-    std::fs::remove_dir_all(&f.root).unwrap();
+    f.remove();
 }
 
 #[test]
@@ -1484,7 +1491,7 @@ async fn rollouts_share_a_frozen_snapshot_and_diff_against_it() {
         "changed later"
     );
     assert!(!f.workspace.join("out.txt").exists());
-    std::fs::remove_dir_all(&f.root).unwrap();
+    f.remove();
 }
 
 fn timeout_model(_request: &Value) -> Value {
@@ -1520,7 +1527,7 @@ async fn timeout_preserves_partial_answer_and_observable_metrics() {
         run.workspace_fingerprint.as_deref(),
         Some(engine.workspace.fingerprint.as_str())
     );
-    std::fs::remove_dir_all(&f.root).unwrap();
+    f.remove();
 }
 
 fn proposer_model(request: &Value) -> Value {
@@ -1594,7 +1601,7 @@ async fn agentic_proposer_edits_files_and_cannot_touch_evidence() {
             .any(|entry| entry.file_name().to_string_lossy().starts_with("propose-")),
         "proposer workspaces are removed; the task snapshot remains"
     );
-    std::fs::remove_dir_all(&f.root).unwrap();
+    f.remove();
 }
 
 fn selector_model(request: &Value) -> Value {
@@ -1659,7 +1666,7 @@ async fn agentic_selector_checks_candidates_against_the_source() {
         "changed after snapshot",
         "the selector read the snapshot, while the original stayed untouched"
     );
-    std::fs::remove_dir_all(&f.root).unwrap();
+    f.remove();
 }
 
 fn transform_model(request: &Value) -> Value {
@@ -1716,7 +1723,7 @@ async fn post_tool_transform_rewrites_results_with_code() {
         shared.lock().unwrap().messages.last().unwrap().content,
         "done"
     );
-    std::fs::remove_dir_all(&f.root).unwrap();
+    f.remove();
 }
 
 fn harness_with_everything() -> Tree {
@@ -1834,7 +1841,7 @@ async fn external_executor_runs_a_cli_on_the_materialized_harness() {
     assert_eq!(timeout.outcome, "timeout");
     assert_eq!(timeout.error_class.as_deref(), Some("timeout"));
     assert!(!timeout.delivered);
-    std::fs::remove_dir_all(&f.root).unwrap();
+    f.remove();
 }
 
 fn delegate_model(request: &Value) -> Value {
@@ -1908,7 +1915,7 @@ async fn delegate_runs_a_nested_subagent_turn() {
         (Some("reader"), Some("Complete"), Some("readme says hello"))
     );
     drop(state);
-    std::fs::remove_dir_all(&f.root).unwrap();
+    f.remove();
 }
 
 fn files_only_model(request: &Value) -> Value {
@@ -2014,7 +2021,7 @@ async fn files_only_blocks_direct_commands_background_scripts_and_subagent_bypas
         "policy enforced"
     );
     assert!(!f.workspace.join("policy-marker.txt").exists());
-    std::fs::remove_dir_all(&f.root).unwrap();
+    f.remove();
 }
 
 #[test]
