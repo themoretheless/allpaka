@@ -17,6 +17,7 @@ airbug = ["dep:airbug-otel", "dep:airbug-bench"]
 allpaka-chat.workspace = true
 allpaka-core.workspace = true
 allpaka-gguf.workspace = true
+allpaka-mlx.workspace = true
 allpaka-model-hub.workspace = true
 allpaka-backend = { workspace = true }
 allpaka-model = { workspace = true }

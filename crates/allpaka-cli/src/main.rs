@@ -221,6 +221,17 @@ enum Command {
         mmproj: bool,
     },
 
+    /// Convert an MLX checkpoint directory into a GGUF this engine runs.
+    ///
+    /// Weights of four bits or fewer become Q4_K, wider ones Q8_0. The
+    /// checkpoint is only read; the output file must not exist.
+    ImportMlx {
+        /// Directory with config.json, tokenizer.json and *.safetensors.
+        checkpoint: PathBuf,
+        /// Path of the .gguf file to write.
+        output: PathBuf,
+    },
+
     /// Measure the network path between two machines.
     ///
     /// Start `allpaka bench --serve` on one machine, then run
@@ -632,6 +643,17 @@ fn dispatch(command: Command) -> Result<()> {
         } => pipeline::generate(&stages, &tokens, context, generate),
         Command::Presets => run_presets(),
         Command::Inspect { model, mmproj } => run_inspect(&model, mmproj),
+        Command::ImportMlx { checkpoint, output } => {
+            let done = allpaka_mlx::import(&checkpoint, &output)?;
+            println!(
+                "{}: {} tensors, {:.2} GiB, architecture {}",
+                output.display(),
+                done.tensors,
+                done.bytes as f64 / (1u64 << 30) as f64,
+                done.architecture
+            );
+            Ok(())
+        }
         Command::Bench {
             serve,
             bind,

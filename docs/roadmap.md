@@ -269,17 +269,18 @@ greedy-паритета и показать ≥ 1,01× в prefill и ≥ 1,15× 
 и выбор между `latency`, `throughput` и `memory` статистически отделим от шума с
 артефактом.
 
-### A7. MLX-формат в рантайме (`MlxQ4`/`MlxQ8`)
+### A7. MLX-формат: гейтинговый прогон
 
-Дефекты контейнера `.safetensors` и дублирующийся `enum GgmlType` в
-`allpaka-mlx` устранены (`container.rs`, `ffi.rs`). Осталось: matmul/matvec
-прямо по блокам `MlxQ4`/`MlxQ8` в `allpaka-backend`/`allpaka-model` (или
-перепаковка при загрузке без полного декванта в F32) + гейтинговый прогон
-`docs/benchmarks/2026-09-27-mlx-qwen-matrix/wait-then-run.sh` (при наличии
-чекпоинта).
+`allpaka import-mlx` превращает каталог MLX в GGUF: коды до 4 бит переходят в `Q4_K`,
+остальные в `Q8_0`, без разворачивания матриц в F32
+(`docs/mlx-format-integration.md`). Фикстуры проверяются в CI
+(`crates/allpaka-model/tests/mlx_import.rs`), настоящий чекпоинт
+`mlx-community/Qwen2.5-0.5B-Instruct-4bit` проходит `verify` против llama.cpp на трёх
+путях (`docs/benchmarks/2026-12-23-mlx-import-m4max.md`). Осталось: гейтинговый прогон
+`docs/benchmarks/2026-09-27-mlx-qwen-matrix/wait-then-run.sh` на Qwen3-30B-A3B 4 бита
+(около 16 ГБ, на машине его нет) при тихой машине.
 
-**DoD:** рабочий инференс MLX-чекпоинта в рантайме, артефакт гейтингового
-прогона и CI-проверка на эталонной фикстуре.
+**DoD:** артефакт гейтингового прогона на Qwen3-30B-A3B.
 
 ---
 

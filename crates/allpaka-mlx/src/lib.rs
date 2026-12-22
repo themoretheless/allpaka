@@ -8,6 +8,7 @@
 //!   weights stored as little-endian u32 words plus one bfloat16 scale and one
 //!   bfloat16 bias per group. Dequantize row-by-row to f32 for the CPU reference;
 //!   GPU kernels can operate directly on the packed layout.
+//! * Import — a whole checkpoint directory as a GGUF the engine runs.
 //! * FFI bindings — raw declarations to libmlxc.dylib for runtime ops like
 //!   repacking weights into allpaka blocks and loading tensors sparsely.
 
@@ -15,6 +16,7 @@ mod container;
 mod dequant;
 pub mod error;
 mod ffi;
+mod import;
 mod shapes;
 
 pub use container::{tensor_data, MlxSafetensors, TensorInfo};
@@ -26,6 +28,7 @@ pub use error::{MlxError, Result};
 pub use ffi::{
     free_mlx_blob, mlx_dtype_t, mlx_load_tensor_sparse, mlx_repack_to_allpaka, GgmlType, MlxBlob,
 };
+pub use import::{import, Imported};
 pub use shapes::{flatten_for_matmul, is_3d_expert_shape, json_to_shape, MlxShape};
 
 /// A quantized tensor dtype in MLX's affine style. Matches GgmlType variants

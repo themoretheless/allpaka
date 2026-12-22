@@ -27,6 +27,7 @@ codegen-units = 1
 
 [workspace.dependencies]
 allpaka-dtype = { path = "crates/allpaka-dtype" }
+allpaka-mlx = { path = "crates/allpaka-mlx" }
 allpaka-core = { path = "crates/allpaka-core" }
 allpaka-chat = { path = "crates/allpaka-chat" }
 allpaka-backend = { path = "crates/allpaka-backend" }

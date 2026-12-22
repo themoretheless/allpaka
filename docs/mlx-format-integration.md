@@ -40,6 +40,26 @@ pub fn free_mlx_blob(...);
 
 These provide runtime operations when libmlxc.dylib is available at `/opt/homebrew/lib/`.
 
+### 4. Import (`allpaka-mlx::import`)
+
+`allpaka import-mlx <checkpoint dir> <out.gguf>` turns a checkpoint into a GGUF, and from there
+on it is a model like any other: `serve`, `bench`, `verify`, GPU kernels and prefix cache all apply.
+
+- **Layout.** A real checkpoint keeps `weight` (packed codes), `scales` and `biases` as three
+  tensors, not as the 36/68-byte blocks of section 2.
+- **Weights.** Codes of 2 to 4 bits become Q4_K. Both formats store `code * scale + offset`, so
+  only the scale and offset are rounded (to six bits). Codes of 5 to 8 bits become Q8_0, and so do
+  narrower ones when the row width is not a multiple of 256, which Q4_K requires. Rows are
+  converted one at a time; no matrix is expanded to f32.
+- **Models.** `qwen2`, `qwen3`, `qwen3_moe` (all layers MoE), `llama` and `mistral`. For the last
+  two, q/k rows are reordered to the pairs a `llama` GGUF rotates.
+- **Tokenizer.** BPE vocabularies with the Qwen or Llama 3 splitting expression.
+- **Refused with a reason:** RoPE scaling, sliding windows, SentencePiece vocabularies, other
+  architectures and quantization modes other than `affine`.
+
+Checked in CI by `crates/allpaka-model/tests/mlx_import.rs` on small random checkpoints; numbers
+for a real model are in `docs/benchmarks/2026-12-23-mlx-import-m4max.md`.
+
 ## Benchmark Gating Validation
 
 The MLX format integration is validated against existing benchmark gates:

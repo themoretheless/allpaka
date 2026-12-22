@@ -25,6 +25,8 @@ pub enum MlxError {
     EmptyContainer,
     /// Tensor byte range overflows `usize`/`u64` or exceeds its shard mapping.
     TensorBounds { name: String, detail: &'static str },
+    /// A checkpoint the import cannot turn into a GGUF, and why.
+    Import(String),
 }
 
 pub type Result<T> = std::result::Result<T, MlxError>;
@@ -51,6 +53,7 @@ impl fmt::Display for MlxError {
             Self::MissingWeightMap => f.write_str("no weight_map object in safetensors index"),
             Self::EmptySafetensors => f.write_str("empty safetensors"),
             Self::InvalidHeader(msg) => f.write_str(msg),
+            Self::Import(why) => f.write_str(why),
             Self::EmptyContainer => f.write_str("no mmaps loaded in container"),
             Self::TensorBounds { name, detail } => write!(f, "tensor {name} {detail}"),
         }
