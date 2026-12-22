@@ -1,4 +1,4 @@
-//! Added tokens that a byte-level vocabulary recognises inside plain text.
+//! Added tokens that a vocabulary recognises inside plain text.
 //!
 //! A vocabulary types its entries in `tokenizer.ggml.token_type`. Control
 //! tokens (`<|im_start|>`) mean something only where a template puts them, so

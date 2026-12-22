@@ -1,13 +1,12 @@
-//! SentencePiece's scored BPE over Unicode symbols. Keep user-defined pieces
-//! intact before replacing spaces, and fall back to raw bytes for unknown text.
+//! SentencePiece's scored BPE over Unicode symbols. User-defined pieces are cut
+//! out by [`super::added`] before spaces are replaced; unknown text falls back
+//! to raw bytes.
 use super::{id_map, PrefixIndex, Tokenizer};
 use anyhow::{ensure, Context, Result};
 use std::{cmp::Reverse, collections::BinaryHeap};
 
 pub(super) struct SentencePiece {
     priorities: Vec<Option<u32>>,
-    // Only the bucket for the current byte is searched, longest pieces first.
-    users: Vec<Vec<u32>>,
     pub(super) add_prefix: bool,
 }
 
@@ -42,7 +41,6 @@ impl Tokenizer {
         );
         let mut ids = id_map(pieces.len());
         let mut priorities = Vec::with_capacity(pieces.len());
-        let mut users = vec![Vec::new(); 256];
         let mut byte_vocab_id = [u32::MAX; 256];
         let mut piece_bytes: Vec<Box<[u8]>> = Vec::with_capacity(pieces.len());
         let mut first_bytes = Vec::with_capacity(pieces.len());
@@ -61,27 +59,16 @@ impl Tokenizer {
                     byte_vocab_id[byte as usize] = i as u32;
                     vec![byte]
                 }
-                4 => {
-                    let first = piece
-                        .as_bytes()
-                        .first()
-                        .context("empty user-defined token")?;
-                    users[*first as usize].push(i as u32);
-                    piece.as_bytes().to_vec()
-                }
+                4 => piece.as_bytes().to_vec(),
                 _ => piece.replace('▁', " ").into_bytes(),
             };
             first_bytes.push(bytes.first().copied().unwrap_or_default());
             piece_bytes.push(bytes.into_boxed_slice());
         }
-        for list in &mut users {
-            list.sort_by_key(|&id| Reverse(pieces[id as usize].len()));
-        }
         Ok(Self {
             chat_template: None,
             sentencepiece: Some(SentencePiece {
                 priorities,
-                users,
                 add_prefix,
             }),
             prefix: PrefixIndex::from_first_bytes(&first_bytes),
@@ -120,24 +107,17 @@ impl SentencePiece {
         add_prefix: bool,
     ) -> Result<Vec<u32>> {
         let mut output = Vec::new();
-        let mut raw = 0;
         let mut at = 0;
-        while at < text.len() {
-            let remaining = &text[at..];
-            let bucket = &self.users[text.as_bytes()[at] as usize];
-            if let Some(&id) = bucket
-                .iter()
-                .find(|&&i| remaining.starts_with(&vocab.pieces[i as usize]))
-            {
-                self.segment(vocab, &text[raw..at], add_prefix && raw == 0, &mut output)?;
-                output.push(id);
-                at += vocab.pieces[id as usize].len();
-                raw = at;
-            } else {
-                at += remaining.chars().next().unwrap().len_utf8();
-            }
+        let mut prefix = add_prefix;
+        for (start, end, id) in vocab.added.find(text) {
+            self.segment(vocab, &text[at..start], prefix, &mut output)?;
+            output.push(id);
+            at = end;
+            // The reference opens the text after an added token as it opens a
+            // new one, also inside a continued fragment.
+            prefix = self.add_prefix;
         }
-        self.segment(vocab, &text[raw..], add_prefix && raw == 0, &mut output)?;
+        self.segment(vocab, &text[at..], prefix, &mut output)?;
         Ok(output)
     }
 
@@ -247,7 +227,58 @@ mod tests {
             scores.push(score);
             kinds.push(kind);
         }
-        Tokenizer::scored_vocab(pieces, &scores, Some(&kinds), prefix).unwrap()
+        Tokenizer::scored_vocab(pieces, &scores, Some(&kinds), prefix)
+            .unwrap()
+            .with_token_types(&kinds)
+    }
+    /// Recorded from `llama-tokenize`, as in [`super::super::reference`]: which
+    /// names count, longest first, and the space after an added token.
+    #[test]
+    fn added_tokens_match_the_reference() {
+        let mut pieces: Vec<_> = (0..256).map(|n| format!("<0x{n:02X}>")).collect();
+        let mut kinds = vec![6; 256];
+        for (piece, kind) in [
+            ("▁", 1),
+            ("a", 1),
+            ("b", 1),
+            ("c", 1),
+            ("ab", 4),
+            ("bcc", 4),
+            ("<x>", 4),
+            ("</s>", 4),
+            ("<|channel|>", 3),
+        ] {
+            pieces.push(piece.into());
+            kinds.push(kind);
+        }
+        let scores = vec![0.0; pieces.len()];
+        for (prefix, cases) in [
+            (
+                false,
+                [
+                    ("abcc", vec![257, 261]),
+                    ("a<x>b", vec![257, 262, 258]),
+                    ("a</s>b", vec![257, 60, 47, 115, 62, 258]),
+                    ("a<|channel|>b", vec![257, 264, 258]),
+                ],
+            ),
+            (
+                true,
+                [
+                    ("abcc", vec![256, 257, 261]),
+                    ("a<x>b", vec![256, 257, 262, 256, 258]),
+                    ("a</s>b", vec![256, 257, 60, 47, 115, 62, 258]),
+                    ("a<|channel|>b", vec![256, 257, 264, 256, 258]),
+                ],
+            ),
+        ] {
+            let tokenizer = Tokenizer::scored_vocab(pieces.clone(), &scores, Some(&kinds), prefix)
+                .unwrap()
+                .with_token_types(&kinds);
+            for (text, ids) in cases {
+                assert_eq!(tokenizer.encode(text).unwrap(), ids, "{prefix}: {text}");
+            }
+        }
     }
     #[test]
     fn priorities_ties_unknown_characters_and_reserved_pieces() {

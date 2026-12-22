@@ -137,14 +137,14 @@ impl Tokenizer {
                 let mut tokenizer = Self::assemble(pieces, merge_rules.to_vec())?;
                 (tokenizer.pre, tokenizer.whole_pieces) =
                     PreTokenizer::from_name(f.meta_str("tokenizer.ggml.pre"));
-                let size = tokenizer.pieces.len();
-                tokenizer.add_tokens(f.meta_u32_arr("tokenizer.ggml.token_type"), |key| {
-                    f.meta_u32(&format!("tokenizer.ggml.{key}"))
-                        .is_some_and(|id| (id as usize) < size)
-                });
                 tokenizer
             }
         };
+        let size = tokenizer.pieces.len();
+        tokenizer.add_tokens(f.meta_u32_arr("tokenizer.ggml.token_type"), |key| {
+            f.meta_u32(&format!("tokenizer.ggml.{key}"))
+                .is_some_and(|id| (id as usize) < size)
+        });
         tokenizer.chat_template = f.meta_str("tokenizer.chat_template").map(Into::into);
         tokenizer.eos = f.meta_u32("tokenizer.ggml.eos_token_id");
         tokenizer.bos = f.meta_u32("tokenizer.ggml.bos_token_id");
