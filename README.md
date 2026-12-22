@@ -390,7 +390,9 @@ allpaka fleet --model models/reasoner.gguf --model models/tools.gguf --model mod
     NVIDIA через `ggml` и заглушка для машины без GPU. Оба бэкенда разложены
     одинаково: устройство (`device.rs`), область KV (`region.rs`), matvec,
     внимание (`attn.rs`), декод (`decode.rs`), prefill (`prefill.rs`) и
-    групповой FFN (`ffn_grouped.rs`). На macOS компилируется только Metal;
+    групповой FFN (`ffn_grouped.rs`). На Metal стадии одного токена вынесены в
+    `token_plan.rs`, `token_encoder.rs` и `token_pass.rs`, а общие с проверкой
+    нескольких токенов (`verify.rs`) в `stages.rs`. На macOS компилируется только Metal;
     остальные две ветки проверяет `scripts/check-backends.sh`.
   - `accel.rs`, `capability.rs`, `memory.rs` - выбор ускорителя, его возможности
     и бюджет памяти.

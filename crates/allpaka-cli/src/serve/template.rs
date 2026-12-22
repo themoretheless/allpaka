@@ -387,7 +387,8 @@ impl Template {
                 ids.extend(tok.encode("assistant\n")?);
                 if *force_think {
                     // The special token by id, exactly as the jinja template
-                    // renders it - plain BPE would split the literal text.
+                    // renders it - a vocabulary that does not type it as
+                    // user-defined would have the literal text split.
                     match think {
                         Some(t) => {
                             ids.push(*t);

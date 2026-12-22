@@ -411,7 +411,7 @@ pub fn body_with_effort(
             if !m.images.is_empty() {
                 let mut content = vec![json!({"type":"text","text":m.content})];
                 for i in &m.images {
-                    content.push(json!({"type":"image_url","image_url":{"url":format!("data:{};base64,{}",i.mime,i.data)}}));
+                    content.push(json!({"type":"image_url","image_url":{"url":format!("data:{};base64,{}",i.mime,&*i.data)}}));
                 }
                 obj.insert("content".into(), Value::Array(content));
             } else {

@@ -34,8 +34,11 @@ impl std::error::Error for GpuViewError {}
 /// page-aligned pointer over whole pages, and the attention kernel reads the
 /// cache the CPU just wrote. One allocation covers every layer's K and V.
 struct Region {
+    /// First whole page inside the allocation.
     ptr: *mut u16,
     elems: usize,
+    /// What the allocator returned, and the layout it was asked for.
+    base: *mut u8,
     layout: std::alloc::Layout,
 }
 
@@ -54,19 +57,36 @@ impl Region {
     /// whole region, and a reference to uninitialised integers is undefined
     /// behaviour. At least one page, because a zero-sized `alloc` is too
     /// (an empty cache, e.g. `capacity == 0`, still gets a valid region).
+    ///
+    /// The alignment is made here instead of asked of the allocator. On Unix
+    /// an over-aligned `alloc_zeroed` is `posix_memalign` and a `memset`, which
+    /// touches every page of a cache whose capacity most sessions never reach:
+    /// 190 ms and 4 GiB resident for 4 GiB. At the default alignment it is
+    /// `calloc`, whose large blocks are fresh zero pages mapped on first use.
     fn zeroed(elems: usize) -> Self {
         let bytes = (elems * 2).div_ceil(Self::PAGE).max(1) * Self::PAGE;
-        let layout =
-            std::alloc::Layout::from_size_align(bytes, Self::PAGE).expect("kv cache layout");
-        // SAFETY: `layout` has a non-zero size (at least one page) and a valid
+        let layout = bytes
+            .checked_add(Self::PAGE)
+            .and_then(|padded| std::alloc::Layout::from_size_align(padded, 16).ok())
+            .expect("kv cache layout");
+        // SAFETY: `layout` has a non-zero size (at least two pages) and a valid
         // power-of-two alignment, as `alloc_zeroed` requires; null is checked below.
-        let ptr = unsafe { std::alloc::alloc_zeroed(layout) } as *mut u16;
-        assert!(!ptr.is_null(), "out of memory for a {bytes}-byte kv cache");
+        let base = unsafe { std::alloc::alloc_zeroed(layout) };
+        assert!(!base.is_null(), "out of memory for a {bytes}-byte kv cache");
+        let skip = base.addr().next_multiple_of(Self::PAGE) - base.addr();
         Self {
-            ptr,
+            // SAFETY: `skip < PAGE`, and the allocation is `bytes + PAGE` long,
+            // so `bytes` bytes follow the aligned pointer inside it.
+            ptr: unsafe { base.add(skip) }.cast(),
             elems: bytes / 2,
+            base,
             layout,
         }
+    }
+
+    /// Bytes the cache can use, without the slack spent on alignment.
+    fn bytes(&self) -> usize {
+        self.elems * 2
     }
 
     fn as_slice(&self) -> &[u16] {
@@ -95,9 +115,9 @@ impl Region {
 
 impl Drop for Region {
     fn drop(&mut self) {
-        // SAFETY: `ptr` came from `alloc_zeroed` with exactly this `layout` and is
+        // SAFETY: `base` came from `alloc_zeroed` with exactly this `layout` and is
         // freed once, here; no view can outlive `self`.
-        unsafe { std::alloc::dealloc(self.ptr as *mut u8, self.layout) }
+        unsafe { std::alloc::dealloc(self.base, self.layout) }
     }
 }
 
@@ -142,7 +162,7 @@ pub struct SsmCache {
 
 impl SsmCache {
     pub(crate) fn backing_bytes(&self) -> usize {
-        self.store.layout.size()
+        self.store.bytes()
     }
 
     pub fn new(
@@ -567,7 +587,7 @@ impl KvCache {
     pub const FORMAT: &'static str = "f16";
 
     pub(crate) fn backing_bytes(&self) -> usize {
-        self.store.layout.size()
+        self.store.bytes()
     }
 
     pub fn new(n_layers: usize, kv_dim: usize, capacity: usize) -> Self {
@@ -920,6 +940,22 @@ mod tests {
     }
 
     use super::*;
+
+    /// The GPU wraps the region in place, so it has to start on a page, end on
+    /// one and read as zero, also where the allocator recycles a dirty block.
+    #[test]
+    fn a_region_is_whole_zeroed_pages() {
+        for elems in [0, 1, Region::PAGE / 2, Region::PAGE / 2 + 1, 3 << 20] {
+            for _ in 0..3 {
+                let mut region = Region::zeroed(elems);
+                assert_eq!(region.ptr.addr() % Region::PAGE, 0, "{elems}");
+                assert_eq!(region.bytes() % Region::PAGE, 0, "{elems}");
+                assert!(region.elems >= elems.max(1), "{elems}");
+                assert!(region.as_slice().iter().all(|&bits| bits == 0), "{elems}");
+                region.as_mut_slice().fill(0xffff);
+            }
+        }
+    }
 
     #[test]
     fn stored_vectors_come_back_from_the_right_layer_position_and_head() {

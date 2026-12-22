@@ -1,12 +1,100 @@
 //! Optional stage timings for ALLPAKA_DECODE_SPLIT.
 
 use super::Gpu;
-use crate::command::{command_failed, CommandScope};
+use crate::command::{command_failed, CommandScope, ComputeEncoderScope};
 use crate::telemetry::{record_global, Phase};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-pub(super) fn warn_incomplete() {
+/// Counter slots of one command: a start and an end per stage.
+const MAX_SAMPLES: u64 = 2048;
+
+/// Timestamps at the stage boundaries of one command. Every stage gets its
+/// own compute encoder, which is what this GPU can sample.
+pub(super) struct StageProfile {
+    counter: metal::CounterSampleBuffer,
+    labels: Vec<&'static str>,
+    next: u64,
+    truncated: bool,
+    /// CPU nanoseconds and GPU ticks when the command was started.
+    start: (u64, u64),
+}
+
+impl StageProfile {
+    /// `None` when the device cannot sample at encoder boundaries.
+    pub(super) fn new(gpu: &Gpu) -> Option<Self> {
+        if !gpu
+            .device
+            .supports_counter_sampling(metal::MTLCounterSamplingPoint::AtStageBoundary)
+        {
+            return None;
+        }
+        let sets = gpu.device.counter_sets();
+        let desc = metal::CounterSampleBufferDescriptor::new();
+        desc.set_storage_mode(metal::MTLStorageMode::Shared);
+        desc.set_sample_count(MAX_SAMPLES);
+        desc.set_counter_set(sets.iter().find(|set| set.name() == "timestamp")?);
+        Some(Self {
+            counter: gpu
+                .device
+                .new_counter_sample_buffer_with_descriptor(&desc)
+                .ok()?,
+            labels: Vec::new(),
+            next: 0,
+            truncated: false,
+            start: (0, 0),
+        })
+    }
+
+    /// Read both clocks and open the encoder of the first stage.
+    pub(super) fn begin<'a>(
+        &mut self,
+        gpu: &Gpu,
+        cmd: &CommandScope<'a>,
+    ) -> ComputeEncoderScope<'a> {
+        gpu.device
+            .sample_timestamps(&mut self.start.0, &mut self.start.1);
+        self.next = 2;
+        self.encoder(cmd, 0)
+    }
+
+    /// Name the stage that just ended. Returns the first sample of the next
+    /// one, or `None` when the buffer is full and the stage keeps going.
+    pub(super) fn close(&mut self, label: &'static str) -> Option<u64> {
+        if self.next + 1 >= MAX_SAMPLES {
+            self.truncated = true;
+            return None;
+        }
+        self.labels.push(label);
+        self.next += 2;
+        Some(self.next - 2)
+    }
+
+    pub(super) fn encoder<'a>(
+        &self,
+        cmd: &CommandScope<'a>,
+        first: u64,
+    ) -> ComputeEncoderScope<'a> {
+        let desc = metal::ComputePassDescriptor::new();
+        let attachment = desc
+            .sample_buffer_attachments()
+            .object_at(0)
+            .expect("Metal compute counter attachment 0");
+        attachment.set_sample_buffer(&self.counter);
+        attachment.set_start_of_encoder_sample_index(first);
+        attachment.set_end_of_encoder_sample_index(first + 1);
+        cmd.compute_command_encoder_with_descriptor(desc)
+    }
+
+    /// Publish the stages of a completed command.
+    pub(super) fn report(self, gpu: &Gpu, steps: usize) {
+        if self.truncated || !record(gpu, &self.counter, self.start, &self.labels, steps) {
+            warn_incomplete();
+        }
+    }
+}
+
+fn warn_incomplete() {
     static WARNED: AtomicBool = AtomicBool::new(false);
     if !WARNED.swap(true, Ordering::Relaxed) {
         eprintln!("decode profile skipped because the GPU counter data was incomplete");
@@ -15,7 +103,7 @@ pub(super) fn warn_incomplete() {
 
 /// The decode command must have completed. A blit in the *same* command
 /// buffer can resolve the final encoder's timestamp pair as two zeroes.
-pub(super) fn record(
+fn record(
     gpu: &Gpu,
     counter: &metal::CounterSampleBufferRef,
     start: (u64, u64),

@@ -131,7 +131,9 @@ impl ComputeEncoderScope<'_> {
         self.finish();
     }
 
-    fn finish(&mut self) {
+    /// End the encoder in place, so that the next one on the same command
+    /// buffer can replace it.
+    pub(crate) fn finish(&mut self) {
         if !self.ended {
             self.encoder.end_encoding();
             self.ended = true;

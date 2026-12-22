@@ -12,18 +12,22 @@
 //! spaces, indentation and digit grouping, so plain text gets the ids the
 //! reference gives it. A name this module does not know falls back to
 //! cutting at whitespace only, which agrees on ordinary prose and not beyond.
-//! Special tokens are not looked for in the text: templates insert them by id.
+//!
+//! Tokens the vocabulary types as user-defined (`<think>`, `<tool_call>`) are
+//! recognised in the text. Control tokens are not: templates insert them by id.
 
 use crate::id_hash::{id_map, IdMap};
 use anyhow::{bail, Context, Result};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+mod added;
 mod pretokenizer;
 #[cfg(test)]
 mod reference;
 mod sentencepiece;
 mod unicode;
 
+use added::AddedTokens;
 use pretokenizer::PreTokenizer;
 
 /// One entry of the merge queue: the rank that queued it, the two positions, and the
@@ -54,6 +58,8 @@ pub struct Tokenizer {
     /// A piece that is a vocabulary entry as a whole is that token, whatever
     /// the merge table would have made of it. Set by the same rule name.
     whole_pieces: bool,
+    /// Tokens cut out of a text as they stand, before it is split.
+    added: AddedTokens,
     pub eos: Option<u32>,
     pub bos: Option<u32>,
     /// The file's `add_bos_token`: every prompt opens with [`Self::bos`]. A
@@ -131,6 +137,11 @@ impl Tokenizer {
                 let mut tokenizer = Self::assemble(pieces, merge_rules.to_vec())?;
                 (tokenizer.pre, tokenizer.whole_pieces) =
                     PreTokenizer::from_name(f.meta_str("tokenizer.ggml.pre"));
+                let size = tokenizer.pieces.len();
+                tokenizer.add_tokens(f.meta_u32_arr("tokenizer.ggml.token_type"), |key| {
+                    f.meta_u32(&format!("tokenizer.ggml.{key}"))
+                        .is_some_and(|id| (id as usize) < size)
+                });
                 tokenizer
             }
         };
@@ -172,6 +183,33 @@ impl Tokenizer {
     pub fn with_pre_tokenizer(mut self, name: Option<&str>) -> Self {
         (self.pre, self.whole_pieces) = PreTokenizer::from_name(name);
         self
+    }
+
+    /// The entry types a GGUF would have carried in `tokenizer.ggml.token_type`,
+    /// for a tokenizer built by [`Self::for_testing`]: 1 normal, 3 control,
+    /// 4 user-defined.
+    #[must_use]
+    pub fn with_token_types(mut self, types: &[u32]) -> Self {
+        self.add_tokens(Some(types), |_| false);
+        self
+    }
+
+    fn add_tokens(&mut self, types: Option<&[u32]>, has_key: impl Fn(&str) -> bool) {
+        self.added = AddedTokens::new(&self.pieces, &self.ids, types, has_key);
+        // An added token is spelled as it reads, not in the byte alphabet.
+        // The two differ only outside ASCII.
+        let mut leads_changed = false;
+        for (text, id) in self.added.iter() {
+            let id = id as usize;
+            if *self.piece_bytes[id] != *text.as_bytes() {
+                self.piece_bytes[id] = text.as_bytes().into();
+                leads_changed |= self.first_bytes[id] != text.as_bytes()[0];
+                self.first_bytes[id] = text.as_bytes()[0];
+            }
+        }
+        if leads_changed {
+            self.prefix = PrefixIndex::from_first_bytes(&self.first_bytes);
+        }
     }
 
     /// The construction behind both entry points: reverse index, symbol numbering,
@@ -266,6 +304,7 @@ impl Tokenizer {
             byte_vocab_id,
             pre: PreTokenizer::Whitespace,
             whole_pieces: false,
+            added: AddedTokens::none(),
         })
     }
 
@@ -296,8 +335,8 @@ impl Tokenizer {
         self.ids.get(piece).copied()
     }
 
-    /// Encode plain text (no special-token recognition; templates insert
-    /// specials by id).
+    /// Encode plain text. User-defined tokens spelled in it are recognised;
+    /// control tokens are not, templates insert those by id.
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
         if let Some(spm) = &self.sentencepiece {
             return spm.encode(self, text, spm.add_prefix);
@@ -307,9 +346,20 @@ impl Tokenizer {
         let mut kinds = Vec::new();
         unicode::classify(text, &mut kinds);
         let raw = text.as_bytes();
-        self.pre.split(raw, &kinds, |lo, hi| {
-            self.encode_segment(&raw[lo..hi], &mut out, &mut scratch)
-        })?;
+        // Each stretch between added tokens is split as a text of its own.
+        let mut plain = |from: usize, to: usize, out: &mut Vec<u32>| {
+            let raw = &raw[from..to];
+            self.pre.split(raw, &kinds[from..to], |lo, hi| {
+                self.encode_segment(&raw[lo..hi], out, &mut scratch)
+            })
+        };
+        let mut at = 0;
+        for (start, end, id) in self.added.find(text) {
+            plain(at, start, &mut out)?;
+            out.push(id);
+            at = end;
+        }
+        plain(at, raw.len(), &mut out)?;
         Ok(out)
     }
 
@@ -741,6 +791,35 @@ mod fixture {
                 }
                 println!("{line} (prose, code)");
             }
+            // What looking for added tokens costs where there are none to find,
+            // and on markup, where every tag opens like one.
+            let markup = "<div class=\"a\"><b>the quick</b> <i>brown fox</i></div>\n".repeat(700);
+            let added = 100;
+            let spelled = |id: usize| match vocab.checked_sub(id + 1) {
+                Some(left) if left < added => format!("<|added_{left}|>"),
+                _ => tokenizer.pieces[id].clone(),
+            };
+            let pieces: Vec<String> = (0..vocab).map(spelled).collect();
+            let types: Vec<u32> = (0..vocab)
+                .map(|id| if id + added < vocab { 1 } else { 4 })
+                .collect();
+            let plain = Tokenizer::for_testing(&pieces, &[]).unwrap();
+            let plain = plain.with_pre_tokenizer(Some("qwen2"));
+            let mut line = format!("  qwen2, {added} added tokens, no merges:");
+            let mut timed = |tokenizer: &Tokenizer| {
+                for text in [&prose, &markup] {
+                    let mut best = f64::MAX;
+                    for _ in 0..5 {
+                        let t = Instant::now();
+                        std::hint::black_box(tokenizer.encode(text).unwrap());
+                        best = best.min(t.elapsed().as_secs_f64());
+                    }
+                    line += &format!(" {:.0} us", best * 1e6);
+                }
+            };
+            timed(&plain);
+            timed(&plain.with_token_types(&types));
+            println!("{line} (prose, markup without the types; with them)");
             std::fs::remove_file(&path).ok();
         }
         std::fs::remove_dir_all(&dir).ok();
@@ -849,6 +928,50 @@ mod fixture {
             [merged[0], merged[1], space, id("12")]
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `<think>` is cut out of the text because the type table says so, and a
+    /// fill-in name stays user-defined because the file names the role's token.
+    #[test]
+    fn from_gguf_reads_the_token_types() {
+        let names = [
+            "<think>",
+            "<|im_start|>",
+            "<|fim_prefix|>",
+            "<|fim_suffix|>",
+        ];
+        let mut pieces = single_pieces();
+        pieces.extend(names.map(String::from));
+        let mut types = vec![1i32; 256];
+        types.extend([4, 3, 4, 4]);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GGUF");
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&5u64.to_le_bytes());
+        kv_string(&mut bytes, "tokenizer.ggml.model", "gpt2");
+        kv_string_array(&mut bytes, "tokenizer.ggml.tokens", &pieces);
+        str_entry(&mut bytes, "tokenizer.ggml.token_type");
+        bytes.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+        bytes.extend_from_slice(&5u32.to_le_bytes()); // of INT32
+        bytes.extend_from_slice(&(types.len() as u64).to_le_bytes());
+        bytes.extend(types.iter().flat_map(|kind| kind.to_le_bytes()));
+        kv_string_array(&mut bytes, "tokenizer.ggml.merges", &[]);
+        str_entry(&mut bytes, "tokenizer.ggml.fim_pre_token_id");
+        bytes.extend_from_slice(&4u32.to_le_bytes()); // UINT32
+        bytes.extend_from_slice(&258u32.to_le_bytes());
+        let path = std::env::temp_dir().join(format!("allpaka-types-{}.gguf", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let file = allpaka_gguf::GgufFile::open(&path).unwrap();
+        let tokenizer = Tokenizer::from_gguf(&file).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(
+            tokenizer.encode("<think><|fim_prefix|>").unwrap(),
+            [256, 258]
+        );
+        for text in ["<|im_start|>", "<|fim_suffix|>"] {
+            assert_eq!(tokenizer.encode(text).unwrap().len(), text.len(), "{text}");
+        }
     }
 
     fn chr_space() -> &'static str {

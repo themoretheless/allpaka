@@ -494,7 +494,9 @@ pub(super) fn dot_q6_k_scalar(row: &[u8], acts: &Q8ActsSlice<'_>) -> f32 {
 /// i8×i8 dot product over equal-length slices, accumulated in i32.
 ///
 /// On aarch64 with `dotprod` (ARMv8.2+, all Apple Silicon M1–M4), uses
-/// `vdotq_s32` (`SDOT`) to compute 16 `i8×i8` products per instruction.
+/// `vdotq_s32` (`SDOT`) to compute 16 `i8×i8` products per instruction. On
+/// x86-64 with AVX2, widens to i16 and sums pairs with `VPMADDWD`: unlike
+/// `VPMADDUBSW` it cannot saturate, so the sum is exact for every input.
 #[inline(always)]
 pub(super) fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
     debug_assert_eq!(a.len(), b.len());
@@ -507,7 +509,44 @@ pub(super) fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
         super::dot_neon::dot_i8_neon(a, b)
     }
     #[cfg(not(target_arch = "aarch64"))]
-    a.iter().zip(b).map(|(&p, &q)| p as i32 * q as i32).sum()
+    {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: avx2 was detected at runtime just above.
+            return unsafe { dot_i8_avx2(a, b) };
+        }
+        a.iter().zip(b).map(|(&p, &q)| p as i32 * q as i32).sum()
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn dot_i8_avx2(a: &[i8], b: &[i8]) -> i32 {
+    use std::arch::x86_64::*;
+    let (a16, b16) = (a.chunks_exact(16), b.chunks_exact(16));
+    let tail = a16.remainder().iter().zip(b16.remainder());
+    let mut acc = _mm256_setzero_si256();
+    for (p, q) in a16.zip(b16) {
+        // SAFETY: each chunk is 16 readable bytes, and the loads are unaligned.
+        let (p, q) = unsafe {
+            (
+                _mm_loadu_si128(p.as_ptr().cast()),
+                _mm_loadu_si128(q.as_ptr().cast()),
+            )
+        };
+        let pairs = _mm256_madd_epi16(_mm256_cvtepi8_epi16(p), _mm256_cvtepi8_epi16(q));
+        acc = _mm256_add_epi32(acc, pairs);
+    }
+    let half = _mm_add_epi32(
+        _mm256_castsi256_si128(acc),
+        _mm256_extracti128_si256::<1>(acc),
+    );
+    let half = _mm_add_epi32(half, _mm_shuffle_epi32::<0b01_00_11_10>(half));
+    let sum = _mm_cvtsi128_si32(_mm_add_epi32(
+        half,
+        _mm_shuffle_epi32::<0b10_11_00_01>(half),
+    ));
+    sum + tail.map(|(&p, &q)| p as i32 * q as i32).sum::<i32>()
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

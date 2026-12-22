@@ -69,6 +69,11 @@ pub fn dot(a: &[f32], b: &[u16]) -> f32 {
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
+        #[cfg(target_arch = "x86_64")]
+        if x86::detected() {
+            // SAFETY: `detected` verified every feature the function enables.
+            return unsafe { x86::dot(&a[..n], &b[..n]) };
+        }
         let mut total = 0.0;
         for k in 0..n {
             total += a[k] * to_f32(b[k]);
@@ -125,8 +130,100 @@ pub fn axpy(acc: &mut [f32], p: f32, v: &[u16]) {
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
-    for k in 0..n {
-        acc[k] += p * to_f32(v[k]);
+    {
+        #[cfg(target_arch = "x86_64")]
+        if x86::detected() {
+            // SAFETY: `detected` verified every feature the function enables.
+            return unsafe { x86::axpy(&mut acc[..n], p, &v[..n]) };
+        }
+        for k in 0..n {
+            acc[k] += p * to_f32(v[k]);
+        }
+    }
+}
+
+/// The same kernels on F16C and FMA. One 256-bit register holds two of the
+/// NEON lanes and they are folded in the same order, so a cache gives the same
+/// bits on both architectures.
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use super::to_f32;
+    use std::arch::x86_64::*;
+
+    #[inline]
+    pub fn detected() -> bool {
+        std::arch::is_x86_feature_detected!("avx")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("f16c")
+    }
+
+    /// Both slices must have the same length.
+    #[target_feature(enable = "avx,fma,f16c")]
+    pub fn dot(a: &[f32], b: &[u16]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        let n = a.len();
+        let mut total = 0f64;
+        let mut i = 0;
+        // SAFETY: both slices hold `n` elements; loads read 16 or 4 of them at `i`
+        // only while `i + 16 <= end` / `i + 4 <= end`, with `end <= n`. Every load
+        // is an unaligned one.
+        unsafe {
+            while i + 4 <= n {
+                let end = (n - i).min(64) + i;
+                let mut acc = [_mm256_setzero_ps(); 2];
+                while i + 16 <= end {
+                    for (lane, dot) in acc.iter_mut().enumerate() {
+                        let idx = i + 8 * lane;
+                        let h = _mm256_cvtph_ps(_mm_loadu_si128(b.as_ptr().add(idx).cast()));
+                        *dot = _mm256_fmadd_ps(_mm256_loadu_ps(a.as_ptr().add(idx)), h, *dot);
+                    }
+                    i += 16;
+                }
+                let mut low = _mm256_castps256_ps128(acc[0]);
+                while i + 4 <= end {
+                    let h = _mm_cvtph_ps(_mm_loadl_epi64(b.as_ptr().add(i).cast()));
+                    low = _mm_fmadd_ps(_mm_loadu_ps(a.as_ptr().add(i)), h, low);
+                    i += 4;
+                }
+                let sum = _mm256_add_ps(_mm256_insertf128_ps::<0>(acc[0], low), acc[1]);
+                let sum = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps::<1>(sum));
+                let sum = _mm_hadd_ps(sum, sum);
+                total += _mm_cvtss_f32(_mm_hadd_ps(sum, sum)) as f64;
+            }
+        }
+        for k in i..n {
+            total += (a[k] * to_f32(b[k])) as f64;
+        }
+        total as f32
+    }
+
+    /// Both slices must have the same length.
+    #[target_feature(enable = "avx,fma,f16c")]
+    pub fn axpy(acc: &mut [f32], p: f32, v: &[u16]) {
+        assert_eq!(acc.len(), v.len());
+        let n = acc.len();
+        let mut i = 0;
+        // SAFETY: both slices hold `n` elements; loads and stores touch 8 or 4 of
+        // them at `i` only while `i + 8 <= n` / `i + 4 <= n`, all unaligned. `acc`
+        // is a unique borrow, so the stores cannot alias `v`.
+        unsafe {
+            let pv = _mm256_set1_ps(p);
+            while i + 8 <= n {
+                let h = _mm256_cvtph_ps(_mm_loadu_si128(v.as_ptr().add(i).cast()));
+                let out = acc.as_mut_ptr().add(i);
+                _mm256_storeu_ps(out, _mm256_fmadd_ps(pv, h, _mm256_loadu_ps(out)));
+                i += 8;
+            }
+            if i + 4 <= n {
+                let h = _mm_cvtph_ps(_mm_loadl_epi64(v.as_ptr().add(i).cast()));
+                let out = acc.as_mut_ptr().add(i);
+                _mm_storeu_ps(out, _mm_fmadd_ps(_mm_set1_ps(p), h, _mm_loadu_ps(out)));
+                i += 4;
+            }
+        }
+        for k in i..n {
+            acc[k] += p * to_f32(v[k]);
+        }
     }
 }
 
@@ -151,6 +248,58 @@ pub fn round_in_place(values: &mut [f32]) {
     };
     for v in values {
         *v = to_f32(scalar_from_f32(*v));
+    }
+}
+
+/// The vector kernels against their definition written out lane by lane, for
+/// every tail length: four lanes of four, folded once per 64 elements.
+#[cfg(test)]
+#[test]
+fn vector_kernels_match_their_lane_order_bit_for_bit() {
+    #[cfg(target_arch = "x86_64")]
+    if !x86::detected() {
+        eprintln!("SKIP: no F16C and FMA on this CPU");
+        return;
+    }
+    let value = |i: usize, salt: u32| {
+        let bits = (i as u32 + 1).wrapping_mul(2654435761).wrapping_add(salt);
+        (bits >> 8) as f32 / (1 << 23) as f32 - 1.0
+    };
+    for n in (0..=150).chain([1024, 1031]) {
+        let a: Vec<f32> = (0..n).map(|i| value(i, 7)).collect();
+        let b: Vec<u16> = (0..n).map(|i| scalar_from_f32(value(i, 99))).collect();
+
+        let whole = n / 4 * 4;
+        let mut total = 0f64;
+        for start in (0..whole).step_by(64) {
+            let end = (start + 64).min(whole);
+            let wide = start + (end - start) / 16 * 16;
+            let mut lanes = [[0f32; 4]; 4];
+            for i in start..end {
+                let register = if i < wide { (i - start) / 4 % 4 } else { 0 };
+                let sum = &mut lanes[register][i % 4];
+                *sum = a[i].mul_add(to_f32(b[i]), *sum);
+            }
+            let fold: Vec<f32> = (0..4)
+                .map(|k| (lanes[0][k] + lanes[2][k]) + (lanes[1][k] + lanes[3][k]))
+                .collect();
+            total += ((fold[0] + fold[1]) + (fold[2] + fold[3])) as f64;
+        }
+        for i in whole..n {
+            total += (a[i] * to_f32(b[i])) as f64;
+        }
+        assert_eq!(dot(&a, &b).to_bits(), (total as f32).to_bits(), "dot, {n}");
+
+        let mut acc = a.clone();
+        axpy(&mut acc, 0.37, &b);
+        for i in 0..n {
+            let want = if i < whole {
+                0.37f32.mul_add(to_f32(b[i]), a[i])
+            } else {
+                a[i] + 0.37 * to_f32(b[i])
+            };
+            assert_eq!(acc[i].to_bits(), want.to_bits(), "axpy, {i} of {n}");
+        }
     }
 }
 

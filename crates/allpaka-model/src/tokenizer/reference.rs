@@ -1,13 +1,15 @@
 //! Token ids recorded from llama.cpp, so that agreement with the reference is
 //! checked on every test run and not only when a model file is at hand.
 //!
-//! Two kinds of evidence. A slice is the part of a real vocabulary that a set
+//! Three kinds of evidence. A slice is the part of a real vocabulary that a set
 //! of probes can reach: every piece and every merge whose spelling is a
 //! substring of a probe, at its real id and in its real order. Merging over a
 //! slice takes the same decisions as over the whole vocabulary, so the ids
 //! expected here are the ones the model is fed. The rule-name table runs one
 //! small made-up vocabulary under every `tokenizer.ggml.pre` value this crate
-//! knows, because the two real vocabularies only ever name two of them.
+//! knows, because the two real vocabularies only ever name two of them. The
+//! added-token table has an entry of every type, under names the reference
+//! retypes and names it leaves alone.
 //!
 //! Every id comes from `llama-tokenize` of llama.cpp build 13368 (7b923e60a)
 //! reading a vocabulary-only GGUF. `tests/tokenizer_parity.rs` takes a list of
@@ -58,6 +60,53 @@ fn the_whitespace_fallback_does_not_reproduce_them() {
     let tokenizer = sliced(NEMOTRON_PIECES, NEMOTRON_MERGES, "no-such-rule-set");
     let (text, expected) = NEMOTRON_IDS[0];
     assert_ne!(tokenizer.encode(text).unwrap(), expected, "{text:?}");
+}
+
+/// Byte pieces, one entry of every type and spelling that matters, and a few
+/// words to merge.
+fn vocabulary_with_added_tokens() -> Tokenizer {
+    let bytes = Tokenizer::byte_level_pieces();
+    let mut pieces = bytes.clone();
+    let mut types = vec![1; pieces.len()];
+    for &(text, kind) in ADDED {
+        pieces.push(text.to_owned());
+        types.push(kind);
+    }
+    let mut merges: Vec<String> = Vec::new();
+    for word in ADDED_WORDS {
+        for spelled in [format!(" {word}"), word.to_owned()] {
+            let mut chain = bytes[spelled.as_bytes()[0] as usize].clone();
+            for &byte in &spelled.as_bytes()[1..] {
+                let right = &bytes[byte as usize];
+                let rule = format!("{chain} {right}");
+                if !merges.contains(&rule) {
+                    merges.push(rule);
+                }
+                chain.push_str(right);
+                if !pieces.contains(&chain) {
+                    pieces.push(chain.clone());
+                }
+            }
+        }
+    }
+    assert_eq!(pieces.len(), 316);
+    Tokenizer::for_testing(&pieces, &merges)
+        .unwrap()
+        .with_pre_tokenizer(Some("llama-bpe"))
+        .with_token_types(&types)
+}
+
+/// User-defined tokens come out of plain text whole, longest first, and the
+/// text around them is split as if they were not there. Control tokens stay
+/// text, as do the names the reference takes for control tokens whatever the
+/// file says.
+#[test]
+fn added_tokens_are_recognised_as_the_reference_does() {
+    let tokenizer = vocabulary_with_added_tokens();
+    assert_ids(&tokenizer, ADDED_IDS);
+    for &(text, ids) in ADDED_IDS {
+        assert_eq!(tokenizer.decode(ids), text);
+    }
 }
 
 const PROBES: [&str; 2] = [
@@ -440,4 +489,39 @@ const QWEN_IDS: &[(&str, &[u32])] = &[
     ("\tif x:\n\t\treturn 1\n\n\nend ", &[743, 856, 510, 197, 853, 220, 16, 1406, 408, 220]),
     ("def f(x):\n    return x  # ok\n", &[750, 282, 2075, 982, 262, 470, 856, 220, 671, 5394, 198]),
     ("x  \n  y", &[87, 2303, 220, 379]),
+];
+
+#[rustfmt::skip]
+const ADDED: &[(&str, u32)] = &[
+    ("<think>", 4), ("</think>", 4), ("<tool_call>", 4), ("<x>", 4), ("ab>", 4), ("bcd", 4),
+    ("abcde", 4), ("  ", 4), ("    ", 4), ("\n\n", 4), ("é!", 4),
+    ("<\u{ff5c}tool\u{2581}sep\u{ff5c}>", 4), ("eяяя", 4), ("<|im_start|>", 3),
+    ("<|im_end|>", 4), ("<|endoftext|>", 4), ("</s>", 4), ("<unk>", 2), ("<old>", 5),
+    ("<plain>", 1), ("<|fim_prefix|>", 4), ("<|repo_name|>", 4), ("<|file_sep|>", 4),
+    ("<|channel|>", 3), ("<|message|>", 1), ("<|end|>", 3), ("<|return|>", 3), ("<|call|>", 3),
+];
+
+const ADDED_WORDS: [&str; 6] = ["hello", "world", "ab", "cd", "12", "the"];
+
+#[rustfmt::skip]
+const ADDED_IDS: &[(&str, &[u32])] = &[
+    ("<think>\nhello  world</think>\n\nthe <tool_call>{\"a\": 12}</tool_call>", &[
+        256, 10, 292, 263, 301, 257, 265, 315, 32, 258, 123, 34, 97, 34, 58, 32, 310, 125, 60,
+        47, 116, 111, 111, 108, 95, 99, 97, 108, 108, 62,
+    ]),
+    (" <think> <x><x>", &[32, 256, 32, 259, 259]),
+    ("abcde ab> abcd abcdeяяя <<x>>x>", &[262, 32, 260, 302, 261, 302, 261, 268, 32, 60, 259, 62, 120, 62]),
+    ("a     b\n\n\nc", &[97, 264, 32, 98, 265, 10, 99]),
+    ("é! <\u{ff5c}tool\u{2581}sep\u{ff5c}>the", &[266, 32, 267, 315]),
+    ("<|im_start|>a<|im_end|>b<|endoftext|></s>", &[
+        60, 124, 105, 109, 95, 115, 116, 97, 114, 116, 124, 62, 97, 60, 124, 105, 109, 95, 101,
+        110, 100, 124, 62, 98, 60, 124, 101, 110, 100, 111, 102, 116, 101, 120, 116, 124, 62,
+        60, 47, 115, 62,
+    ]),
+    ("<unk><old><plain>", &[60, 117, 110, 107, 62, 60, 111, 108, 100, 62, 60, 112, 108, 97, 105, 110, 62]),
+    ("<|fim_prefix|>a<|repo_name|>", &[
+        60, 124, 102, 105, 109, 95, 112, 114, 101, 102, 105, 120, 124, 62, 97, 60, 124, 114,
+        101, 112, 111, 95, 110, 97, 109, 101, 124, 62,
+    ]),
+    ("<|channel|>a<|message|>b<|end|><|return|>", &[279, 97, 280, 98, 281, 60, 124, 114, 101, 116, 117, 114, 110, 124, 62]),
 ];

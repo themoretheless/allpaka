@@ -160,13 +160,13 @@ fn expert_rows(
     hidden: usize,
     rows: usize,
 ) -> Option<[ExpertRows; 3]> {
-    let FfnRefs::Moe {
+    let FfnRefs::Moe(MoeRefs {
         mats,
         expert_ffn,
         n_used,
         sw_fused,
         ..
-    } = ffn
+    }) = ffn
     else {
         return None;
     };
@@ -204,7 +204,11 @@ pub(super) fn encode_token_rows(
     let combine_rows_state = gpu.pipelines[&("moe_combine_rows", 1, 1)].to_owned();
     // A short matrix product keeps router weights in registers across
     // prompt rows. Verification must retain the single-row reduction.
-    let router_tile = if verify || !layers.iter().any(|l| matches!(&l.ffn, FfnRefs::Moe { .. })) {
+    let router_tile = if verify
+        || !layers
+            .iter()
+            .any(|l| matches!(&l.ffn, FfnRefs::Moe(MoeRefs { .. })))
+    {
         None
     } else {
         ProjectionTile::router(hidden, m)
@@ -260,13 +264,13 @@ pub(super) fn encode_token_rows(
     let mut t_dense = Vec::with_capacity(layers.len());
     for l in layers {
         match &l.ffn {
-            FfnRefs::Moe {
+            FfnRefs::Moe(MoeRefs {
                 shared,
                 shared_gate,
                 sw_fused,
                 expert_ffn,
                 ..
-            } => {
+            }) => {
                 t_sgate.push(match shared_gate {
                     Some((m0, _)) => Some(tstate(gpu, m0, hidden)?),
                     None => None,
@@ -306,7 +310,7 @@ pub(super) fn encode_token_rows(
             && li + 1 == layers.len()
             && matches!(
                 &layers[li].ffn,
-                FfnRefs::Moe { mats, shared: None, .. } if mats[0].kernel == "matvec_expert_q4_k_mv"
+                FfnRefs::Moe(MoeRefs { mats, shared: None, .. }) if mats[0].kernel == "matvec_expert_q4_k_mv"
             )
     };
     let t_moe_rows: Vec<_> = layers
@@ -461,13 +465,13 @@ pub(super) fn encode_token_rows(
         if let FfnRefs::Dense { ffn_dim, .. } = &l.ffn {
             max_dense_ffn = max_dense_ffn.max(*ffn_dim);
         }
-        if let FfnRefs::Moe {
+        if let FfnRefs::Moe(MoeRefs {
             expert_ffn,
             n_used,
             shared,
             n_expert,
             ..
-        } = &l.ffn
+        }) = &l.ffn
         {
             max_moe_ffn = max_moe_ffn.max(*expert_ffn);
             max_slots = max_slots.max(*n_used + shared.is_some() as usize);
@@ -481,13 +485,13 @@ pub(super) fn encode_token_rows(
     // caller falls back to the batch path). The router kernels are
     // single-threadgroup per row: n_expert <= 256.
     for l in layers {
-        if let FfnRefs::Moe {
+        if let FfnRefs::Moe(MoeRefs {
             expert_ffn,
             n_used,
             shared,
             n_expert,
             ..
-        } = &l.ffn
+        }) = &l.ffn
         {
             if *n_used + shared.is_some() as usize != max_slots
                 || *expert_ffn != max_ffn
@@ -538,7 +542,7 @@ pub(super) fn encode_token_rows(
     let amax_at = ctr_at + align(1);
     // Sixteen 128-wide RoPE rows take 8 KiB, beyond Metal's inline
     // argument limit. Stage all sin/cos pairs once for the entire batch.
-    let rope_at = amax_at + align(if verify { m * (64 * 2 + 1) } else { 0 });
+    let rope_at = amax_at + align(if verify { m * ARGMAX_SLOTS } else { 0 });
     let local_at = rope_at + align(req.rope.len() * 2);
     let post_at = local_at.checked_add(align(local.map_or(0, |p| p.rope.len() * 2)))?;
     let total = if local.is_some() {
@@ -573,12 +577,12 @@ pub(super) fn encode_token_rows(
         std::ptr::write_bytes(yp.add(flag_at), 0, 1);
         std::ptr::write_bytes(yp.add(ctr_at), 0, 1);
         for l in layers {
-            if let FfnRefs::Moe {
+            if let FfnRefs::Moe(MoeRefs {
                 n_used,
                 shared: Some(_),
                 shared_gate: None,
                 ..
-            } = &l.ffn
+            }) = &l.ffn
             {
                 for i in 0..m {
                     *yp.add(wts_at + i * max_slots + *n_used) = 1.0;
@@ -594,25 +598,8 @@ pub(super) fn encode_token_rows(
             cmd.compute_command_encoder_with_dispatch_type(metal::MTLDispatchType::Concurrent);
         let y = &gpu.y_arena;
         let bar = |enc: &metal::ComputeCommandEncoderRef| enc.memory_barrier_with_resources(&[y]);
-        let e = |off: usize| (off * 4) as u64;
+        let e = byte_off;
 
-        let bind_mv = |enc: &metal::ComputeCommandEncoderRef,
-                       state: &ComputePipelineState,
-                       mat: &MatRef,
-                       n_in: usize,
-                       n_out: usize,
-                       x_off: usize,
-                       y_off: usize| {
-            enc.set_compute_pipeline_state(state);
-            enc.set_buffer(0, Some(&gpu.chunks[mat.chunk].buf), 0);
-            enc.set_buffer(1, Some(y), e(x_off));
-            enc.set_buffer(2, Some(y), e(y_off));
-            let a = n_in as u32;
-            let b = n_out as u32;
-            enc.set_bytes(3, 4, &a as *const u32 as *const _);
-            enc.set_bytes(4, 4, &b as *const u32 as *const _);
-            enc.set_bytes(5, 8, &mat.w_off as *const u64 as *const _);
-        };
         let matvec = |enc: &metal::ComputeCommandEncoderRef,
                       projection: &RowProjection,
                       mat: &MatRef,
@@ -620,7 +607,7 @@ pub(super) fn encode_token_rows(
                       n_out: usize,
                       x_off: usize,
                       y_off: usize| {
-            bind_mv(enc, &projection.state, mat, n_in, n_out, x_off, y_off);
+            gpu.bind_matvec(enc, &projection.state, mat, n_in, n_out, x_off, y_off);
             match projection.dispatch {
                 RowDispatch::Tile(tile) => tile.dispatch(enc, n_out, m),
                 RowDispatch::Matvec => dispatch_mv(enc, mat.ty, n_in, n_out),
@@ -645,13 +632,8 @@ pub(super) fn encode_token_rows(
                 enc.set_compute_pipeline_state(&norm_rows_state);
                 enc.set_bytes(6, 4, (&1u32 as *const u32).cast());
             }
-            enc.set_buffer(0, Some(y), e(x_at + offset));
             enc.set_buffer(1, Some(y), e(delta_at + offset));
-            enc.set_buffer(2, Some(y), e(h_at + offset));
-            enc.set_buffer(3, Some(&gpu.chunks[norm.chunk].buf), norm.off);
-            let n = hidden as u32;
-            enc.set_bytes(4, 4, &n as *const u32 as *const _);
-            enc.set_bytes(5, 4, &req.eps as *const f32 as *const _);
+            gpu.bind_norm(enc, norm, x_at + offset, h_at + offset, hidden, req.eps);
             enc.dispatch_thread_groups(MTLSize::new(rows as u64, 1, 1), MTLSize::new(256, 1, 1));
         };
         let mut dispatched = 0u64;
@@ -979,19 +961,7 @@ pub(super) fn encode_token_rows(
                         attend_tg(hd)
                     }
                 };
-                enc.set_buffer(0, Some(&req.cache.buf), 0);
-                enc.set_buffer(1, Some(&req.cache.buf), 0);
-                for (index, value) in [
-                    (4u64, req.kv_dim as u32),
-                    (5, hd as u32),
-                    (7, (req.n_heads / req.n_kv_heads) as u32),
-                ] {
-                    enc.set_bytes(index, 4, &value as *const u32 as *const _);
-                }
-                enc.set_bytes(8, 4, &req.scale as *const f32 as *const _);
-                for (index, value) in [(9u64, l.k_off as u64), (10, l.v_off as u64)] {
-                    enc.set_bytes(index, 8, &value as *const u64 as *const _);
-                }
+                gpu.bind_kv(enc, req, l.k_off, l.v_off);
                 for i in (0..m).step_by(rows) {
                     let pos = (base + i) as u32;
                     enc.set_buffer(2, Some(y), e(query + i * q_dim));
@@ -1006,15 +976,7 @@ pub(super) fn encode_token_rows(
                 dispatched += 4 + (m / rows) as u64;
                 if l.gate_in_q && hd == 256 {
                     dispatched += 1;
-                    enc.set_compute_pipeline_state(&gate_mul_state);
-                    enc.set_buffer(0, Some(y), e(attn_at));
-                    enc.set_buffer(1, Some(y), e(qgate_at));
-                    let n32 = (m * q_dim) as u32;
-                    enc.set_bytes(2, 4, &n32 as *const u32 as *const _);
-                    enc.dispatch_thread_groups(
-                        MTLSize::new((n32 as u64).div_ceil(256), 1, 1),
-                        MTLSize::new(256, 1, 1),
-                    );
+                    gpu.gate_heads(enc, &gate_mul_state, attn_at, qgate_at, m * q_dim);
                     bar(enc);
                 }
                 // Debug kill switch, mirrors the CPU path: zero the
@@ -1086,19 +1048,12 @@ pub(super) fn encode_token_rows(
                     }
                     bar(enc);
                     if rows.activation == DenseActivation::Separate {
-                        enc.set_compute_pipeline_state(if l.gelu {
+                        let state = if l.gelu {
                             &gpu.pipelines[&("geglu_tanh", 1, 1)]
                         } else {
                             &swiglu_state
-                        });
-                        enc.set_buffer(0, Some(y), e(gate_at));
-                        enc.set_buffer(1, Some(y), e(up_at));
-                        let n = (m * *ffn_dim) as u32;
-                        enc.set_bytes(2, 4, &n as *const u32 as *const _);
-                        enc.dispatch_thread_groups(
-                            MTLSize::new((n as u64).div_ceil(256), 1, 1),
-                            MTLSize::new(256, 1, 1),
-                        );
+                        };
+                        gpu.activate(enc, state, gate_at, up_at, m * *ffn_dim);
                         bar(enc);
                         dispatched += 1;
                     } else if rows.activation == DenseActivation::Down {
@@ -1116,24 +1071,20 @@ pub(super) fn encode_token_rows(
                     dispatched += 2;
                     bar(enc);
                 }
-                FfnRefs::Moe {
-                    router,
-                    router_state: _,
-                    router_bias,
-                    n_expert,
-                    mats,
-                    states,
-                    strides,
-                    expert_ffn,
-                    n_used,
-                    sw_fused,
-                    mega: _,
-                    sigmoid,
-                    shared,
-                    shared_gate,
-                    gu_dual: _,
-                    down_tail: _,
-                } => {
+                FfnRefs::Moe(moe) => {
+                    let MoeRefs {
+                        router,
+                        n_expert,
+                        mats,
+                        states,
+                        strides,
+                        expert_ffn,
+                        n_used,
+                        sw_fused,
+                        shared,
+                        shared_gate,
+                        ..
+                    } = moe;
                     let offset = if last_expert_row { (m - 1) * hidden } else { 0 };
                     let m = if last_expert_row { 1 } else { m };
                     let x_at = x_at + offset;
@@ -1154,35 +1105,12 @@ pub(super) fn encode_token_rows(
                         dispatched += 1;
                     } else {
                         enc.set_compute_pipeline_state(&resnorm_router_rows_state);
-                        enc.set_buffer(0, Some(y), e(x_at));
                         enc.set_buffer(1, Some(y), e(delta_at));
-                        enc.set_buffer(2, Some(y), e(h_at));
-                        enc.set_buffer(
-                            3,
-                            Some(&gpu.chunks[refs.ffn_norm.chunk].buf),
-                            refs.ffn_norm.off,
-                        );
-                        let hd = hidden as u32;
-                        enc.set_bytes(4, 4, &hd as *const u32 as *const _);
-                        enc.set_bytes(5, 4, &req.eps as *const f32 as *const _);
-                        enc.set_buffer(6, Some(&gpu.chunks[router.chunk].buf), 0);
-                        enc.set_bytes(7, 8, &router.w_off as *const u64 as *const _);
+                        gpu.bind_norm(enc, &refs.ffn_norm, x_at, h_at, hidden, req.eps);
+                        gpu.bind_router(enc, router);
                         enc.set_bytes(16, 4, &width as *const u32 as *const _);
                     }
-                    enc.set_buffer(8, Some(y), e(ids_at));
-                    enc.set_buffer(9, Some(y), e(wts_at));
-                    let n = *n_expert as u32;
-                    let k = *n_used as u32;
-                    enc.set_bytes(10, 4, &n as *const u32 as *const _);
-                    enc.set_bytes(11, 4, &k as *const u32 as *const _);
-                    match router_bias {
-                        Some(rb) => enc.set_buffer(12, Some(&gpu.chunks[rb.chunk].buf), rb.off),
-                        None => enc.set_buffer(12, Some(&gpu.chunks[router.chunk].buf), 0),
-                    }
-                    let sg = *sigmoid as u32;
-                    let hb = router_bias.is_some() as u32;
-                    enc.set_bytes(13, 4, &sg as *const u32 as *const _);
-                    enc.set_bytes(14, 4, &hb as *const u32 as *const _);
+                    gpu.bind_selection(enc, moe, ids_at, wts_at);
                     enc.set_bytes(15, 4, &(max_slots as u32) as *const u32 as *const _);
                     enc.dispatch_thread_groups(
                         MTLSize::new(1, m as u64, 1),
@@ -1209,8 +1137,6 @@ pub(super) fn encode_token_rows(
                         );
                         matvec(enc, &tsh[1], &smats[1], hidden, *expert_ffn, h_at, sg_up_at);
                     }
-                    let a = hidden as u32;
-                    let b = *expert_ffn as u32;
                     if crate::runtime::get().rows_debug && li == 0 {
                         eprintln!("verify rows pipelines: {}", t_moe_rows[li].is_some());
                     }
@@ -1219,170 +1145,100 @@ pub(super) fn encode_token_rows(
                         // expert slots (per-output math identical to the
                         // per-row indexed dispatches).
                         for (mi, y_off) in [gate_at, up_at].into_iter().enumerate() {
-                            enc.set_compute_pipeline_state(&rs[mi].state);
-                            enc.set_buffer(0, Some(&gpu.chunks[mats[mi].chunk].buf), 0);
-                            enc.set_buffer(1, Some(y), e(h_at));
-                            enc.set_buffer(2, Some(y), e(y_off));
-                            enc.set_bytes(3, 4, &a as *const u32 as *const _);
-                            enc.set_bytes(4, 4, &b as *const u32 as *const _);
-                            enc.set_bytes(5, 8, &mats[mi].w_off as *const u64 as *const _);
-                            enc.set_buffer(6, Some(y), e(ids_at));
                             let idx = GpuIdxArgs {
-                                stride: strides[mi],
-                                slots: *n_used as u32,
-                                x_stride: 0,
                                 ids_stride: max_slots as u32,
                                 x_row_stride: hidden as u32,
                                 y_row_stride: (max_slots * max_ffn) as u32,
                                 n_rows: m as u32,
+                                ..GpuIdxArgs::one_row(strides[mi], *n_used, 0)
                             };
-                            enc.set_bytes(
-                                7,
-                                std::mem::size_of::<GpuIdxArgs>() as u64,
-                                &idx as *const GpuIdxArgs as *const _,
+                            gpu.bind_experts(
+                                enc,
+                                &rs[mi].state,
+                                &mats[mi],
+                                hidden,
+                                *expert_ffn,
+                                h_at,
+                                y_off,
+                                ids_at,
+                                idx,
                             );
                             rs[mi].dispatch(enc);
                         }
                     } else {
                         for i in 0..m {
-                            let ids_off = ids_at + i * max_slots;
-                            let gate_row = gate_at + i * max_slots * max_ffn;
-                            let up_row = up_at + i * max_slots * max_ffn;
-                            let x_off = h_at + i * hidden;
-                            enc.set_compute_pipeline_state(&states[0]);
-                            enc.set_buffer(0, Some(&gpu.chunks[mats[0].chunk].buf), 0);
-                            enc.set_buffer(1, Some(y), e(x_off));
-                            enc.set_buffer(2, Some(y), e(gate_row));
-                            enc.set_bytes(3, 4, &a as *const u32 as *const _);
-                            enc.set_bytes(4, 4, &b as *const u32 as *const _);
-                            enc.set_bytes(5, 8, &mats[0].w_off as *const u64 as *const _);
-                            enc.set_buffer(6, Some(y), e(ids_off));
-                            let idx = GpuIdxArgs {
-                                stride: strides[0],
-                                slots: *n_used as u32,
-                                x_stride: 0,
-                                ids_stride: 0,
-                                x_row_stride: 0,
-                                y_row_stride: 0,
-                                n_rows: 0,
-                            };
-                            enc.set_bytes(
-                                7,
-                                std::mem::size_of::<GpuIdxArgs>() as u64,
-                                &idx as *const GpuIdxArgs as *const _,
-                            );
-                            dispatch_mv_indexed(enc, &mats[0], hidden, *expert_ffn, *n_used);
-                            enc.set_compute_pipeline_state(&states[1]);
-                            enc.set_buffer(0, Some(&gpu.chunks[mats[1].chunk].buf), 0);
-                            enc.set_buffer(1, Some(y), e(x_off));
-                            enc.set_buffer(2, Some(y), e(up_row));
-                            enc.set_bytes(3, 4, &a as *const u32 as *const _);
-                            enc.set_bytes(4, 4, &b as *const u32 as *const _);
-                            enc.set_bytes(5, 8, &mats[1].w_off as *const u64 as *const _);
-                            enc.set_buffer(6, Some(y), e(ids_off));
-                            let idx = GpuIdxArgs {
-                                stride: strides[1],
-                                slots: *n_used as u32,
-                                x_stride: 0,
-                                ids_stride: 0,
-                                x_row_stride: 0,
-                                y_row_stride: 0,
-                                n_rows: 0,
-                            };
-                            enc.set_bytes(
-                                7,
-                                std::mem::size_of::<GpuIdxArgs>() as u64,
-                                &idx as *const GpuIdxArgs as *const _,
-                            );
-                            dispatch_mv_indexed(enc, &mats[1], hidden, *expert_ffn, *n_used);
+                            for (mi, y_off) in [gate_at, up_at].into_iter().enumerate() {
+                                gpu.bind_experts(
+                                    enc,
+                                    &states[mi],
+                                    &mats[mi],
+                                    hidden,
+                                    *expert_ffn,
+                                    h_at + i * hidden,
+                                    y_off + i * max_slots * max_ffn,
+                                    ids_at + i * max_slots,
+                                    GpuIdxArgs::one_row(strides[mi], *n_used, 0),
+                                );
+                                dispatch_mv_indexed(enc, &mats[mi], hidden, *expert_ffn, *n_used);
+                            }
                         }
                     }
                     bar(enc);
                     if !*sw_fused {
                         // One swiglu over ALL expert rows (contiguous uniform
                         // blocks), and one over the shared expert's rows.
-                        enc.set_compute_pipeline_state(&swiglu_state);
-                        enc.set_buffer(0, Some(y), e(gate_at));
-                        enc.set_buffer(1, Some(y), e(up_at));
-                        let n32 = (m * n_slots * *expert_ffn) as u32;
-                        enc.set_bytes(2, 4, &n32 as *const u32 as *const _);
-                        enc.dispatch_thread_groups(
-                            MTLSize::new((n32 as u64).div_ceil(256), 1, 1),
-                            MTLSize::new(256, 1, 1),
+                        gpu.activate(
+                            enc,
+                            &swiglu_state,
+                            gate_at,
+                            up_at,
+                            m * n_slots * *expert_ffn,
                         );
                         if shared.is_some() {
-                            enc.set_buffer(0, Some(y), e(sg_gate_at));
-                            enc.set_buffer(1, Some(y), e(sg_up_at));
-                            let nsg = (m * *expert_ffn) as u32;
-                            enc.set_bytes(2, 4, &nsg as *const u32 as *const _);
-                            enc.dispatch_thread_groups(
-                                MTLSize::new((nsg as u64).div_ceil(256), 1, 1),
-                                MTLSize::new(256, 1, 1),
-                            );
+                            gpu.activate(enc, &swiglu_state, sg_gate_at, sg_up_at, m * *expert_ffn);
                         }
                         bar(enc);
                     }
                     // Stage 3: down projections (the fused-swiglu variants
                     // read the up block through buffer 8).
-                    let a2 = *expert_ffn as u32;
-                    let b2 = hidden as u32;
                     if let Some(rs) = &t_moe_rows[li] {
                         if *sw_fused {
                             enc.set_buffer(8, Some(y), e(up_at));
                         }
-                        enc.set_compute_pipeline_state(&rs[2].state);
-                        enc.set_buffer(0, Some(&gpu.chunks[mats[2].chunk].buf), 0);
-                        enc.set_buffer(1, Some(y), e(gate_at));
-                        enc.set_buffer(2, Some(y), e(downo_at));
-                        enc.set_bytes(3, 4, &a2 as *const u32 as *const _);
-                        enc.set_bytes(4, 4, &b2 as *const u32 as *const _);
-                        enc.set_bytes(5, 8, &mats[2].w_off as *const u64 as *const _);
-                        enc.set_buffer(6, Some(y), e(ids_at));
                         let idx = GpuIdxArgs {
-                            stride: strides[2],
-                            slots: *n_used as u32,
-                            x_stride: *expert_ffn as u32,
                             ids_stride: max_slots as u32,
                             x_row_stride: (max_slots * max_ffn) as u32,
                             y_row_stride: (max_slots * hidden) as u32,
                             n_rows: m as u32,
+                            ..GpuIdxArgs::one_row(strides[2], *n_used, *expert_ffn)
                         };
-                        enc.set_bytes(
-                            7,
-                            std::mem::size_of::<GpuIdxArgs>() as u64,
-                            &idx as *const GpuIdxArgs as *const _,
+                        gpu.bind_experts(
+                            enc,
+                            &rs[2].state,
+                            &mats[2],
+                            *expert_ffn,
+                            hidden,
+                            gate_at,
+                            downo_at,
+                            ids_at,
+                            idx,
                         );
                         rs[2].dispatch(enc);
                     } else {
                         for i in 0..m {
-                            let ids_off = ids_at + i * max_slots;
-                            let gate_row = gate_at + i * max_slots * max_ffn;
-                            let up_row = up_at + i * max_slots * max_ffn;
-                            let downo_row = downo_at + i * max_slots * hidden;
                             if *sw_fused {
-                                enc.set_buffer(8, Some(y), e(up_row));
+                                enc.set_buffer(8, Some(y), e(up_at + i * max_slots * max_ffn));
                             }
-                            enc.set_compute_pipeline_state(&states[2]);
-                            enc.set_buffer(0, Some(&gpu.chunks[mats[2].chunk].buf), 0);
-                            enc.set_buffer(1, Some(y), e(gate_row));
-                            enc.set_buffer(2, Some(y), e(downo_row));
-                            enc.set_bytes(3, 4, &a2 as *const u32 as *const _);
-                            enc.set_bytes(4, 4, &b2 as *const u32 as *const _);
-                            enc.set_bytes(5, 8, &mats[2].w_off as *const u64 as *const _);
-                            enc.set_buffer(6, Some(y), e(ids_off));
-                            let idx = GpuIdxArgs {
-                                stride: strides[2],
-                                slots: *n_used as u32,
-                                x_stride: *expert_ffn as u32,
-                                ids_stride: 0,
-                                x_row_stride: 0,
-                                y_row_stride: 0,
-                                n_rows: 0,
-                            };
-                            enc.set_bytes(
-                                7,
-                                std::mem::size_of::<GpuIdxArgs>() as u64,
-                                &idx as *const GpuIdxArgs as *const _,
+                            gpu.bind_experts(
+                                enc,
+                                &states[2],
+                                &mats[2],
+                                *expert_ffn,
+                                hidden,
+                                gate_at + i * max_slots * max_ffn,
+                                downo_at + i * max_slots * hidden,
+                                ids_at + i * max_slots,
+                                GpuIdxArgs::one_row(strides[2], *n_used, *expert_ffn),
                             );
                             dispatch_mv_indexed(enc, &mats[2], *expert_ffn, hidden, *n_used);
                         }
@@ -1468,20 +1324,10 @@ pub(super) fn encode_token_rows(
             bar(enc);
         }
         for i in 0..winners {
-            let slot = amax_at + i * (64 * 2 + 1);
-            enc.set_compute_pipeline_state(&argmax_state);
-            enc.set_buffer(0, Some(y), e(out_logits_at + i * vocab));
-            let v32 = vocab as u32;
-            enc.set_bytes(1, 4, &v32 as *const u32 as *const _);
-            enc.set_buffer(2, Some(y), e(slot));
-            enc.dispatch_thread_groups(MTLSize::new(64, 1, 1), MTLSize::new(256, 1, 1));
+            let slot = amax_at + i * ARGMAX_SLOTS;
+            gpu.argmax_pairs(enc, &argmax_state, out_logits_at + i * vocab, vocab, slot);
             bar(enc);
-            enc.set_compute_pipeline_state(&argmax_final_state);
-            enc.set_buffer(0, Some(y), e(slot));
-            let np = 64u32;
-            enc.set_bytes(1, 4, &np as *const u32 as *const _);
-            enc.set_buffer(2, Some(y), e(slot + 64 * 2));
-            enc.dispatch_thread_groups(MTLSize::new(1, 1, 1), MTLSize::new(32, 1, 1));
+            gpu.argmax_winner(enc, &argmax_final_state, slot, slot + ARGMAX_PAIRS * 2);
             bar(enc);
         }
         enc.end_encoding();
@@ -1510,13 +1356,15 @@ pub(super) fn encode_token_rows(
         let mut argmax = Vec::with_capacity(m);
         let mut hidden_rows = vec![0f32; m * hidden];
         // SAFETY: `cmd` was committed and waited. Row `i`'s winner sits at
-        // `amax_at + i * 129 + 128`, inside the `align(m * (64 * 2 + 1))` argmax
+        // `ARGMAX_PAIRS * 2` past `amax_at + i * ARGMAX_SLOTS`, inside the argmax
         // region (f32-unit offset, so the u32 read is aligned), and `h_at` heads the
         // `align(m * hidden)` region copied into `hidden_rows` of `m * hidden`.
         unsafe {
             let yp = gpu.y_arena.contents() as *const f32;
             for i in 0..m {
-                argmax.push((yp.add(amax_at + i * (64 * 2 + 1) + 64 * 2) as *const u32).read());
+                argmax.push(
+                    (yp.add(amax_at + i * ARGMAX_SLOTS + ARGMAX_PAIRS * 2) as *const u32).read(),
+                );
             }
             std::ptr::copy_nonoverlapping(yp.add(h_at), hidden_rows.as_mut_ptr(), m * hidden);
         }

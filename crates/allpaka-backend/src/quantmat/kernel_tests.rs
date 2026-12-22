@@ -419,8 +419,13 @@ fn scaled_integer_dots_preserve_addition_order() {
 fn integer_dot_is_exact() {
     let a: Vec<i8> = (0..64).map(|i| (i * 37 % 255) as u8 as i8).collect();
     let b: Vec<i8> = (0..64).map(|i| (i * 11 % 255) as u8 as i8).collect();
-    let want: i32 = a.iter().zip(&b).map(|(x, y)| *x as i32 * *y as i32).sum();
-    assert_eq!(dot_i8(&a, &b), want);
+    for n in 0..=64 {
+        let pairs = a[..n].iter().zip(&b[..n]);
+        let want: i32 = pairs.map(|(x, y)| *x as i32 * *y as i32).sum();
+        assert_eq!(dot_i8(&a[..n], &b[..n]), want, "{n} elements");
+    }
+    // The product that saturates a kernel summing pairs in i16.
+    assert_eq!(dot_i8(&[-128; 32], &[-128; 32]), 32 * 128 * 128);
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

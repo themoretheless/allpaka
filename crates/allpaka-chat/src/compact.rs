@@ -603,7 +603,7 @@ mod tests {
             tool.images = vec![crate::context::Image {
                 name: "shot.png".into(),
                 mime: "image/png".into(),
-                data: "a".repeat(600),
+                data: "a".repeat(600).into(),
             }];
             let mut a = Message::text("assistant", "");
             a.tool_calls = vec![serde_json::json!({
@@ -657,7 +657,7 @@ mod tests {
                     m.images = vec![crate::context::Image {
                         name: "shot.png".into(),
                         mime: "image/png".into(),
-                        data: "b".repeat(payload),
+                        data: "b".repeat(payload).into(),
                     }];
                 }
                 s.messages.push(m);

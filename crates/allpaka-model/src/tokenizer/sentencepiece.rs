@@ -95,6 +95,7 @@ impl Tokenizer {
             // A scored vocabulary has cutting rules of its own.
             pre: super::PreTokenizer::Whitespace,
             whole_pieces: false,
+            added: super::AddedTokens::none(),
             eos: None,
             bos: None,
             add_bos: false,

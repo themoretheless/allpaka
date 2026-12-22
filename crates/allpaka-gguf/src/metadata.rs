@@ -5,7 +5,7 @@
 use crate::error::{GgufError, Result};
 use crate::tensors::{GgmlType, TensorInfo};
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek};
 use std::path::Path;
 
 const MAGIC: &[u8; 4] = b"GGUF";
@@ -226,7 +226,16 @@ impl Header {
     }
 }
 
-pub(crate) fn parse(r: &mut (impl Read + Seek)) -> Result<Header> {
+/// Whether the header's reader is going to tokenise anything.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Vocabulary {
+    Keep,
+    /// Step over the per-token arrays: a planner or a census asks for sizes
+    /// and names, and those are hundreds of thousands of strings.
+    Skip,
+}
+
+pub(crate) fn parse(r: &mut (impl Read + Seek), vocabulary: Vocabulary) -> Result<Header> {
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic)
         .map_err(|e| GgufError::io_ctx("reading GGUF magic", e))?;
@@ -252,19 +261,21 @@ pub(crate) fn parse(r: &mut (impl Read + Seek)) -> Result<Header> {
 
     for i in 0..kv_count {
         let key = read_string(r).map_err(|e| e.with_context(format!("reading key {i}")))?;
-        // Avoid materialising the extra token-type table for byte-level BPE.
+        // Avoid materialising scores that byte-level BPE has no use for.
         // Metadata order is arbitrary, so keep the array if model is still unknown.
-        let key_to_keep = if matches!(
-            key.as_str(),
-            "tokenizer.ggml.scores" | "tokenizer.ggml.token_type"
-        ) && field_index
-            .get("tokenizer.ggml.model")
-            .is_some_and(|i| matches!(&fields[*i].1, Value::Str(model) if model != "llama"))
-        {
-            ""
-        } else {
-            &key
+        let unwanted = match key.as_str() {
+            "tokenizer.ggml.tokens" | "tokenizer.ggml.merges" | "tokenizer.ggml.token_type" => {
+                vocabulary == Vocabulary::Skip
+            }
+            "tokenizer.ggml.scores" => {
+                vocabulary == Vocabulary::Skip
+                    || field_index.get("tokenizer.ggml.model").is_some_and(
+                        |i| matches!(&fields[*i].1, Value::Str(model) if model != "llama"),
+                    )
+            }
+            _ => false,
         };
+        let key_to_keep = if unwanted { "" } else { &key };
         let value = read_value(r, key_to_keep)
             .map_err(|e| e.with_context(format!("reading value for {key:?}")))?;
         if let Value::StrArray(items) = value {
@@ -343,23 +354,21 @@ pub(crate) fn parse(r: &mut (impl Read + Seek)) -> Result<Header> {
     })
 }
 
-/// Open one GGUF file and parse its header. Shared by the planner view and the
-/// mmproj census, so the format is read in exactly one place.
+/// Open one GGUF file and parse its header without the vocabulary. Shared by
+/// the planner view and the mmproj census, so the format is read in exactly one
+/// place.
 pub(crate) fn parse_file(path: &Path) -> Result<Header> {
     let file = File::open(path)
         .map_err(|e| GgufError::io_ctx(format!("opening {}", path.display()), e))?;
     let mut r = BufReader::new(file);
-    parse(&mut r).map_err(|e| e.with_context(format!("parsing {}", path.display())))
+    parse(&mut r, Vocabulary::Skip)
+        .map_err(|e| e.with_context(format!("parsing {}", path.display())))
 }
 
 /// Read the planner's view of a model. Only the header is touched.
 pub fn read(path: &Path) -> Result<GgufInfo> {
-    let file = File::open(path)
-        .map_err(|e| GgufError::io_ctx(format!("opening {}", path.display()), e))?;
-    let file_bytes = file.metadata()?.len();
-    let mut r = BufReader::new(file);
-    let header =
-        parse(&mut r).map_err(|e| e.with_context(format!("parsing {}", path.display())))?;
+    let header = parse_file(path)?;
+    let file_bytes = std::fs::metadata(path)?.len();
 
     let block_count = header
         .get_u32("block_count")
@@ -526,7 +535,8 @@ fn skip_array_body(
     len: u64,
     depth: usize,
 ) -> Result<()> {
-    // Fixed-width elements can be skipped with a single seek.
+    // Fixed-width elements can be skipped with a single seek. A relative one:
+    // `seek` empties a `BufReader`, which would refill for every string.
     let width = match elem_type {
         0 | 1 | 7 => Some(1u64),
         2 | 3 => Some(2),
@@ -540,7 +550,7 @@ fn skip_array_body(
                 .checked_mul(w)
                 .and_then(|b| i64::try_from(b).ok())
                 .ok_or_else(|| GgufError::Format("GGUF array skip size overflow".to_string()))?;
-            r.seek(SeekFrom::Current(skip_bytes))?;
+            r.seek_relative(skip_bytes)?;
         }
         None if elem_type == 8 => {
             // Strings are length-prefixed, so each must be stepped over in turn.
@@ -548,7 +558,7 @@ fn skip_array_body(
                 let n = read_u64(r)?;
                 let skip_bytes = i64::try_from(n)
                     .map_err(|_| GgufError::Format("GGUF string skip size overflow".to_string()))?;
-                r.seek(SeekFrom::Current(skip_bytes))?;
+                r.seek_relative(skip_bytes)?;
             }
         }
         None if elem_type == 9 => {
@@ -784,7 +794,7 @@ mod tests {
         assert_eq!(info.kv_bytes_per_token_per_layer(2), 2 * 256 * 2);
         std::fs::remove_file(path).ok();
 
-        let header = parse(&mut std::io::Cursor::new(&bytes)).unwrap();
+        let header = parse(&mut std::io::Cursor::new(&bytes), Vocabulary::Keep).unwrap();
         assert_eq!(
             header.field_u32_arr("nemotron_h.attention.head_count_kv"),
             Some(&[0, 0, 8, 0, 0, 0, 8, 0][..])
@@ -880,6 +890,35 @@ mod tests {
         let path = write_temp("params", &bytes);
         assert_eq!(read(&path).unwrap().param_count, 1000);
         std::fs::remove_file(path).ok();
+    }
+
+    /// Without the vocabulary every other field and the tensor table read the
+    /// same, also when the skipped arrays outgrow the read buffer.
+    #[test]
+    fn a_header_without_its_vocabulary_is_otherwise_the_same() {
+        let long: Vec<String> = (0..5000).map(|i| format!("piece number {i}")).collect();
+        let long: Vec<&str> = long.iter().map(String::as_str).collect();
+        let bytes = qwen_like()
+            .string("tokenizer.ggml.model", "llama")
+            .string_array("tokenizer.ggml.merges", &long)
+            .i32_array("tokenizer.ggml.token_type", &[1; 5000])
+            .u32("tokenizer.ggml.bos_token_id", 7)
+            .finish_with_tensors(&[("blk.0.attn_q.weight", 700)]);
+        let header = |vocabulary| {
+            let mut reader = BufReader::with_capacity(64, std::io::Cursor::new(&bytes));
+            parse(&mut reader, vocabulary).unwrap()
+        };
+        let (full, brief) = (header(Vocabulary::Keep), header(Vocabulary::Skip));
+        assert_eq!(full.merges.as_ref().map(Vec::len), Some(5000));
+        assert!(full.field_u32_arr("tokenizer.ggml.token_type").is_some());
+        assert!(brief.tokens.is_none() && brief.merges.is_none());
+        assert!(brief.field_u32_arr("tokenizer.ggml.token_type").is_none());
+        for header in [&full, &brief] {
+            assert_eq!(header.field_u32("qwen3.block_count"), Some(64));
+            assert_eq!(header.field_u32("tokenizer.ggml.bos_token_id"), Some(7));
+            assert_eq!(header.tensors[0].name, "blk.0.attn_q.weight");
+            assert_eq!(header.data_offset, full.data_offset);
+        }
     }
 
     #[test]

@@ -711,7 +711,15 @@ mod prefix_tests {
             memory::cache_backing_bytes(&model, chat.session.capacity()),
             chat.session.cache_backing_bytes() as u128,
         );
-        let mut prefixes = PrefixCache::new(64 << 20);
+        // Room for the three snapshots below, whatever the model's state takes:
+        // the cache silently declines an entry larger than its whole budget.
+        let state = chat
+            .session
+            .ssm
+            .as_ref()
+            .map_or(0, |ssm| ssm.snapshot().len());
+        let snapshot_bytes = (state + model.config.vocab as usize) * size_of::<f32>();
+        let mut prefixes = PrefixCache::new(4 * snapshot_bytes);
         let registry = Arc::new(RequestRegistry::default());
         let control = registry.register(None, std::time::Duration::from_secs(300))?;
         let mut context = InferenceContext {
@@ -756,8 +764,11 @@ mod prefix_tests {
         };
         assert_eq!(argmax(&warm_logits), argmax(&cold_logits));
         eprintln!(
-            "hybrid prefill: warm {:.3}s, cold {:.3}s",
-            warm.prefill_secs, cold.prefill_secs
+            "hybrid prefill of {} tokens: warm {:.3}s, cold {:.3}s, snapshot {:.1} MiB",
+            new_prompt.len(),
+            warm.prefill_secs,
+            cold.prefill_secs,
+            snapshot_bytes as f64 / (1 << 20) as f64
         );
         Ok(())
     }

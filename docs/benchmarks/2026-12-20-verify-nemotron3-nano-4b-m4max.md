@@ -151,8 +151,8 @@ third_party\llama.cpp\build-cuda\bin\llama-bench.exe -m models\nemotron-3-nano-4
 ## Что осталось непроверенным
 
 - Запуск на CUDA (см. выше).
-- `nemotron_h_moe` на настоящем файле (Nemotron 3 Nano 30B-A3B, 18–25 ГБ):
-  граф MoE сверен только на синтетических GGUF.
+- `nemotron_h_moe` здесь не рассматривается, он сверен отдельно:
+  [Nemotron 3 Nano 30B-A3B](2026-12-22-verify-nemotron3-nano-30b-m4max.md).
 - Nemotron Nano 9B v2 на настоящем файле: та же архитектура `nemotron_h`,
   но свой шаблон чата (`<SPECIAL_10/11/12>`), проверенный только по тексту
   шаблона.

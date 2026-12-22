@@ -1,7 +1,7 @@
 //! Access to tensor data: the table, the mmap, and bounds-checked views.
 
 use crate::error::{GgufError, Result};
-use crate::metadata::{parse, Header};
+use crate::metadata::{parse, Header, Vocabulary};
 pub use allpaka_dtype::GgmlType;
 use memmap2::Mmap;
 use std::fs::File;
@@ -93,7 +93,7 @@ impl GgufFile {
         for (pi, p) in split_paths(path)?.into_iter().enumerate() {
             let file = File::open(&p)
                 .map_err(|e| GgufError::io_ctx(format!("opening {}", p.display()), e))?;
-            let mut h = parse(&mut BufReader::new(&file))
+            let mut h = parse(&mut BufReader::new(&file), Vocabulary::Keep)
                 .map_err(|e| e.with_context(format!("parsing {}", p.display())))?;
             // SAFETY: the map is read-only; a concurrent writer to the file would
             // be undefined behaviour, which is the standard mmap trade every
