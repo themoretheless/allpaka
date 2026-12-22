@@ -3,92 +3,140 @@
 
 use crate::*;
 
+use std::path::{Path as FilePath, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
+/// Everything that orders the writes of one conversation file.
 struct SaveGate {
-    latest_seq: std::sync::atomic::AtomicU64,
-    io: std::sync::Mutex<()>,
+    file: PathBuf,
+    /// Number of the newest state handed over for saving. An older one that
+    /// has not been written yet is not worth writing any more.
+    latest_seq: AtomicU64,
+    io: Mutex<()>,
+    queue: Mutex<SaveQueue>,
 }
 
-fn save_gate(path: &std::path::Path) -> Arc<SaveGate> {
-    static GATES: std::sync::OnceLock<Mutex<HashMap<std::path::PathBuf, Arc<SaveGate>>>> =
-        std::sync::OnceLock::new();
+/// At most one snapshot waits behind the one being written: a newer one takes
+/// its place, so a burst of messages costs two writes and two copies, not one
+/// per message.
+#[derive(Default)]
+struct SaveQueue {
+    next: Option<Snapshot>,
+    writing: bool,
+}
+
+struct Snapshot {
+    seq: u64,
+    state: Session,
+    shared: SharedSession,
+}
+
+type Gates = Mutex<HashMap<PathBuf, Arc<SaveGate>>>;
+
+fn gates() -> &'static Gates {
+    static GATES: std::sync::OnceLock<Gates> = std::sync::OnceLock::new();
+    GATES.get_or_init(Default::default)
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn save_gate(path: &FilePath) -> Arc<SaveGate> {
     let key = path
         .parent()
         .and_then(|p| p.canonicalize().ok())
         .map(|p| p.join(path.file_name().unwrap_or_default()))
         .unwrap_or_else(|| path.to_path_buf());
-    let mut map = GATES
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Arc::clone(map.entry(key).or_insert_with(|| {
+    Arc::clone(lock(gates()).entry(key).or_insert_with(|| {
         Arc::new(SaveGate {
-            latest_seq: std::sync::atomic::AtomicU64::new(0),
-            io: std::sync::Mutex::new(()),
+            file: path.to_path_buf(),
+            latest_seq: AtomicU64::new(0),
+            io: Mutex::new(()),
+            queue: Mutex::default(),
         })
     }))
 }
 
+impl SaveGate {
+    /// The snapshot to write next. The writer that finds none is done.
+    fn take(&self, writer: bool) -> Option<Snapshot> {
+        let mut queue = lock(&self.queue);
+        let next = queue.next.take();
+        if writer && next.is_none() {
+            queue.writing = false;
+        }
+        next
+    }
+
+    fn write(&self, snapshot: Snapshot) {
+        let io = lock(&self.io);
+        if self.latest_seq.load(SeqCst) != snapshot.seq {
+            return;
+        }
+        let result = serde_json::to_vec(&snapshot.state)
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| {
+                crate::storage::atomic_write_bytes_with_sync(&self.file, &bytes, true)
+            });
+        // A synchronous save takes the two locks in the opposite order.
+        drop(io);
+        if let Err(e) = result {
+            let mut state = lock(&snapshot.shared);
+            if self.latest_seq.load(SeqCst) == snapshot.seq {
+                state.error = Some(format!("History could not be saved: {e}"));
+            }
+        }
+    }
+}
+
+/// Save before returning, for a change that must not take effect unless it is
+/// on disk. Outdates every snapshot [`persist`] has queued.
 pub(crate) fn save(app: &App, s: &Session) -> Result<()> {
     if s.ephemeral.is_some() {
         return Ok(());
     }
     let file = app.data.join(format!("{}.json", s.id));
     let gate = save_gate(&file);
-    gate.latest_seq
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    gate.latest_seq.fetch_add(1, SeqCst);
     let bytes = serde_json::to_vec(s)?;
-    let _io = gate
-        .io
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _io = lock(&gate.io);
     crate::storage::atomic_write_bytes_with_sync(&file, &bytes, true)?;
     Ok(())
 }
+
+/// Save the current state in the background: the caller pays for a copy, not
+/// for serialization and two `sync_all` calls under the session lock.
+///
+/// The file may trail the session by the snapshot in flight. A crash loses
+/// that much; an orderly exit does not, see [`flush_saves`].
 pub(crate) fn persist(app: &App, s: &SharedSession) {
-    let mut s = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Err(e) = save(app, &s) {
-        s.error = Some(format!("History could not be saved: {e}"));
-    }
-}
-/// Persist a periodic streaming checkpoint on Tokio's blocking pool so
-/// synchronous `sync_all` calls never stall async worker threads, while
-/// `SaveGate` drops stale checkpoints if a newer snapshot has been queued.
-pub(crate) fn persist_streaming(app: &App, s: &SharedSession) {
-    let payload = {
-        let guard = s.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.ephemeral.is_some() {
+    let gate = {
+        let state = lock(s);
+        if state.ephemeral.is_some() {
             return;
         }
-        let file = app.data.join(format!("{}.json", guard.id));
-        let gate = save_gate(&file);
-        let seq = gate
-            .latest_seq
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1;
-        (file, gate, seq, guard.clone())
+        let gate = save_gate(&app.data.join(format!("{}.json", state.id)));
+        // Numbered and queued under the session lock, so that the order of
+        // the snapshots is the order of the changes.
+        let seq = gate.latest_seq.fetch_add(1, SeqCst) + 1;
+        let mut queue = lock(&gate.queue);
+        queue.next = Some(Snapshot {
+            seq,
+            state: state.clone(),
+            shared: s.clone(),
+        });
+        if std::mem::replace(&mut queue.writing, true) {
+            return;
+        }
+        drop(queue);
+        gate
     };
-    let (file, gate, seq, snapshot) = payload;
-    let shared = s.clone();
     let write = move || {
-        let _io = gate
-            .io
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if gate.latest_seq.load(std::sync::atomic::Ordering::SeqCst) != seq {
-            return;
-        }
-        let result = serde_json::to_vec(&snapshot)
-            .map_err(anyhow::Error::from)
-            .and_then(|bytes| crate::storage::atomic_write_bytes_with_sync(&file, &bytes, true));
-        if let Err(e) = result {
-            // A synchronous save takes the locks in the opposite order.
-            drop(_io);
-            let mut state = shared
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if gate.latest_seq.load(std::sync::atomic::Ordering::SeqCst) == seq {
-                state.error = Some(format!("History could not be saved: {e}"));
-            }
+        while let Some(snapshot) = gate.take(true) {
+            gate.write(snapshot);
         }
     };
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -97,6 +145,30 @@ pub(crate) fn persist_streaming(app: &App, s: &SharedSession) {
         write();
     }
 }
+
+/// Write out what [`persist`] has queued and wait for the writes in flight.
+/// To be called before the process exits.
+pub fn flush_saves() {
+    let gates: Vec<_> = lock(gates()).values().cloned().collect();
+    for gate in gates {
+        while let Some(snapshot) = gate.take(false) {
+            gate.write(snapshot);
+        }
+        drop(lock(&gate.io));
+    }
+}
+
+/// Remove a conversation file for good: a snapshot still queued must not
+/// bring it back.
+pub(crate) fn remove_saved(app: &App, id: &str) {
+    let file = app.data.join(format!("{id}.json"));
+    let gate = save_gate(&file);
+    gate.latest_seq.fetch_add(1, SeqCst);
+    lock(&gate.queue).next = None;
+    let _io = lock(&gate.io);
+    let _ = std::fs::remove_file(&file);
+}
+
 #[derive(Debug)]
 pub(crate) enum TurnOutcome {
     Complete,
@@ -282,5 +354,153 @@ pub(crate) async fn actor(app: App, s: SharedSession, mut rx: mpsc::Receiver<Act
                 persist(&app,&s);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness_refine::tests::{auto_settings, fixture, say, Fixture};
+
+    fn shared(text: &str) -> SharedSession {
+        let mut session = Session::new(crate::evaluation::new_id(), auto_settings());
+        session.messages.push(Message::text("user", text));
+        Arc::new(Mutex::new(session))
+    }
+    fn file(f: &Fixture, s: &SharedSession) -> PathBuf {
+        f.data.join(format!("{}.json", lock(s).id))
+    }
+    fn stored(f: &Fixture, s: &SharedSession) -> Session {
+        serde_json::from_slice(&std::fs::read(file(f, s)).unwrap()).unwrap()
+    }
+    fn finish(f: Fixture) {
+        f.server.abort();
+        flush_saves();
+        std::fs::remove_dir_all(&f.root).unwrap();
+    }
+
+    /// While one write is in flight the rest of a burst takes one slot, and
+    /// what ends up on disk is the last state.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_burst_keeps_one_waiting_snapshot_and_writes_the_last() {
+        let f = fixture(|_| say("")).await;
+        let s = shared("0");
+        let gate = save_gate(&file(&f, &s));
+        let io = lock(&gate.io);
+        for i in 1..=50 {
+            lock(&s).messages.push(Message::text("user", i.to_string()));
+            persist(&f.app, &s);
+        }
+        // The caller never waited for the disk.
+        assert!(!file(&f, &s).exists());
+        assert_eq!(gate.latest_seq.load(SeqCst), 50);
+        drop(io);
+        flush_saves();
+        assert_eq!(stored(&f, &s).messages.len(), 51);
+        assert!(lock(&gate.queue).next.is_none());
+        finish(f);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_snapshot_does_not_bring_a_deleted_conversation_back() {
+        let f = fixture(|_| say("")).await;
+        let s = shared("text");
+        save(&f.app, &lock(&s)).unwrap();
+        let gate = save_gate(&file(&f, &s));
+        let io = lock(&gate.io);
+        persist(&f.app, &s);
+        persist(&f.app, &s);
+        let queued = gate.latest_seq.load(SeqCst);
+        let id = lock(&s).id.clone();
+        std::thread::scope(|scope| {
+            let removal = scope.spawn(|| remove_saved(&f.app, &id));
+            while gate.latest_seq.load(SeqCst) == queued {
+                std::thread::yield_now();
+            }
+            drop(io);
+            removal.join().unwrap();
+        });
+        flush_saves();
+        assert!(!file(&f, &s).exists());
+        finish(f);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_synchronous_save_outdates_what_is_queued() {
+        let f = fixture(|_| say("")).await;
+        let s = shared("old");
+        let gate = save_gate(&file(&f, &s));
+        let io = lock(&gate.io);
+        persist(&f.app, &s);
+        persist(&f.app, &s);
+        lock(&s).title = "new".into();
+        let queued = gate.latest_seq.load(SeqCst);
+        std::thread::scope(|scope| {
+            let saving = scope.spawn(|| save(&f.app, &lock(&s)).unwrap());
+            while gate.latest_seq.load(SeqCst) == queued {
+                std::thread::yield_now();
+            }
+            drop(io);
+            saving.join().unwrap();
+        });
+        flush_saves();
+        assert_eq!(stored(&f, &s).title, "new");
+        finish(f);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_background_write_is_reported_on_the_session() {
+        let f = fixture(|_| say("")).await;
+        let s = shared("text");
+        // A directory in the way of the file.
+        std::fs::create_dir_all(file(&f, &s).join("in-the-way")).unwrap();
+        persist(&f.app, &s);
+        flush_saves();
+        // The writer reports after it lets go of the file.
+        for _ in 0..500 {
+            if lock(&s).error.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let error = lock(&s).error.clone().unwrap();
+        assert!(error.starts_with("History could not be saved"), "{error}");
+        finish(f);
+    }
+
+    /// What appending a message costs the thread that appends it.
+    ///
+    /// ```sh
+    /// cargo test -p allpaka-chat --lib --locked --release persist_cost -- --ignored --nocapture
+    /// ```
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "CPU and disk A/B for saving a session"]
+    async fn persist_cost() {
+        let f = fixture(|_| say("")).await;
+        for messages in [200, 2_000] {
+            let s = shared("0");
+            for i in 0..messages {
+                let text = format!("{i}:{}", "z".repeat(4_000));
+                lock(&s).messages.push(Message::text("user", text));
+            }
+            let mut waited: [Vec<f64>; 2] = Default::default();
+            for _ in 0..15 {
+                let t = std::time::Instant::now();
+                save(&f.app, &lock(&s)).unwrap();
+                waited[0].push(t.elapsed().as_secs_f64() * 1e3);
+                let t = std::time::Instant::now();
+                persist(&f.app, &s);
+                waited[1].push(t.elapsed().as_secs_f64() * 1e3);
+                flush_saves();
+            }
+            for list in &mut waited {
+                list.sort_by(f64::total_cmp);
+            }
+            println!(
+                "{messages} messages: before returning {:.2} ms (min {:.2}), in the background {:.2} ms (min {:.2})",
+                waited[0][7], waited[0][0], waited[1][7], waited[1][0]
+            );
+        }
+        finish(f);
     }
 }

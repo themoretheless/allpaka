@@ -87,6 +87,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+pub use runtime::flush_saves;
 use runtime::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -410,7 +411,7 @@ fn run_service(opts: StudioOptions, desktop: Option<DesktopWindow>) -> Result<()
     std::fs::create_dir_all(&data)?;
     let data = data.canonicalize()?;
     let _data_lock = data_lock::DataLock::acquire(&data)?;
-    tokio::runtime::Builder::new_multi_thread()
+    let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(async {
@@ -657,8 +658,38 @@ fn run_service(opts: StudioOptions, desktop: Option<DesktopWindow>) -> Result<()
                 window.ready.send(Ok(addr)).map_err(|_| anyhow::anyhow!("Window closed during startup"))?;
                 server.with_graceful_shutdown(async move {let _ = window.closed.await;}).await?;
             } else {
-                server.await?;
+                tokio::select! {
+                    served = server => served?,
+                    code = stop_signal() => {
+                        flush_saves();
+                        std::process::exit(code);
+                    }
+                }
             }
             Ok(())
-        })
+        });
+    flush_saves();
+    result
+}
+
+/// The exit code of the signal that asked the server to stop. Conversations
+/// are saved in the background, so dying on the spot would drop the last one.
+async fn stop_signal() -> i32 {
+    let interrupt = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            return tokio::select! {
+                () = interrupt => 130,
+                _ = terminate.recv() => 143,
+            };
+        }
+    }
+    interrupt.await;
+    130
 }

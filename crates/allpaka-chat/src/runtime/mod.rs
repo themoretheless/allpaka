@@ -5,6 +5,7 @@ mod exec;
 pub(crate) mod subagent;
 mod turn;
 
+pub use actor::flush_saves;
 pub(crate) use actor::*;
 pub(crate) use exec::*;
 pub(crate) use subagent::*;

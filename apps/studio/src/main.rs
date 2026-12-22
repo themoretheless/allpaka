@@ -191,6 +191,11 @@ fn run() -> Result<()> {
             }
             *flow = ControlFlow::Exit;
         }
+        // Every way out passes here, Quit in the menu included, and the
+        // process ends without waiting for the server thread.
+        if matches!(event, Event::LoopDestroyed) {
+            allpaka_chat::flush_saves();
+        }
     })
 }
 

@@ -546,7 +546,7 @@ pub(crate) async fn delete_session(
         // After removal: an extraction either fails to find the conversation
         // or was registered before this cancel and sees it.
         app.memory_extraction_cancels.cancel_session(&id);
-        let _ = std::fs::remove_file(app.data.join(format!("{id}.json")));
+        crate::remove_saved(&app, &id);
         let _ = spill::delete_session_spills(&app.data, &id);
         let _ = app.ext.checkpoints.delete_session(&app.data, &id);
         Ok(Json(json!({"deleted": id})))

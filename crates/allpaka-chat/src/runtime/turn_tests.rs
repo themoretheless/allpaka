@@ -39,10 +39,12 @@ fn span(kind: &str, name: &str, status: &str) -> (String, String, String) {
 }
 fn stored(f: &Fixture, s: &SharedSession) -> Session {
     let id = s.lock().unwrap().id.clone();
+    flush_saves();
     serde_json::from_slice(&std::fs::read(f.data.join(format!("{id}.json"))).unwrap()).unwrap()
 }
 fn finish(f: Fixture) {
     f.server.abort();
+    flush_saves();
     std::fs::remove_dir_all(&f.root).unwrap();
 }
 

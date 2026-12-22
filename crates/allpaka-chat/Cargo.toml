@@ -23,7 +23,7 @@ rcgen = { version = "0.13.2", default-features = false, features = ["ring"] }
 ring = "0.17"
 socket2 = "0.6"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "process", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "process", "io-util", "signal"] }
 futures-util = "0.3"
 zip = { version = "7.3.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 quick-xml = { version = "0.41.0", default-features = false }

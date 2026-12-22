@@ -13,9 +13,7 @@
 
 use crate::provider::{self, Provider};
 use crate::types::*;
-use crate::{
-    context, observability, persist, persist_streaming, tools, App, SharedSession, TurnOutcome,
-};
+use crate::{context, observability, persist, tools, App, SharedSession, TurnOutcome};
 use anyhow::{bail, Context, Result};
 use futures_util::future::join_all;
 use serde_json::{json, Value};
@@ -1094,7 +1092,7 @@ async fn run_member_inner(
                             }
                         }
                         if last_save.elapsed().as_secs() >= 2 {
-                            persist_streaming(&save_app, &copy);
+                            persist(&save_app, &copy);
                             last_save = std::time::Instant::now();
                         }
                     },
@@ -1320,7 +1318,7 @@ async fn merge_pass(
                                 }
                             }
                             if last_save.elapsed().as_secs() >= 2 {
-                                persist_streaming(&save_app, &copy);
+                                persist(&save_app, &copy);
                                 last_save = std::time::Instant::now();
                             }
                         },

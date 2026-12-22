@@ -1,5 +1,5 @@
 //! The persistence stage of a turn: every change a step makes to the
-//! conversation is written to the session and saved straight away.
+//! conversation is written to the session and queued for saving straight away.
 
 use super::Turn;
 use crate::*;
