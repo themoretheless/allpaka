@@ -627,10 +627,12 @@ impl<'a> Model<'a> {
             // the GPU's own clock, five short buffers cost more in driver
             // scheduling than in execution, so the win here is the merge
             // itself. Declines (non-NEOX rope, no GPU) fall through to the
-            // step-by-step path below. The block rotates q and k and has no
-            // output bias, so a model without RoPE (Nemotron-H) skips it.
+            // step-by-step path below. The block rotates q and k and adds no
+            // biases, so a model without RoPE (Nemotron-H) or with projection
+            // biases (Qwen2) skips it.
             if matches!(c.rope_style, RopeStyle::Neox)
                 && c.rope_dim > 0
+                && layer.bias.is_none()
                 && layer.attn_out_bias.is_none()
                 && !cpu_attn
                 && pos < s.kv.capacity()
