@@ -38,6 +38,14 @@ measures the three profiles and keeps the one that serves `W` best:
 `serve` applies the entry for `ALLPAKA_WORKLOAD` (`latency` when unset); a
 model tuned for one workload has no entry for another until it is tuned for it.
 
+## System message
+
+When a request carries no system message, `serve` writes the one the model's own
+chat template spells out, as llama.cpp does: "You are Qwen, created by Alibaba
+Cloud. You are a helpful assistant." for Qwen2.5, SmolLM2's introduction for
+SmolLM2, no turn at all for Qwen3. Tool schemas go under the same text. A system
+message in the request replaces it, an empty one included.
+
 ## Scheduling contract
 
 `--max-queued` bounds accepted work. `--max-batch` and

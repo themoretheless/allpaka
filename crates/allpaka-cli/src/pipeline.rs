@@ -173,7 +173,11 @@ pub fn serve_chat(
                 bail!("distributed gateway currently supports greedy sampling (temperature 0)");
             }
             let tool_schemas = request["tools"].as_array();
-            let messages = serve::render_messages(raw, tool_schemas.map(Vec::as_slice));
+            let messages = serve::render_messages(
+                raw,
+                tool_schemas.map(Vec::as_slice),
+                template.default_system(),
+            );
             let prompt = template.prompt(&tokenizer, &messages)?;
             let max_tokens = request["max_tokens"].as_u64().unwrap_or(512).min(8192) as usize;
             if prompt.is_empty()

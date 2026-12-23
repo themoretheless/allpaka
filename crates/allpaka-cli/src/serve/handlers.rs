@@ -76,7 +76,7 @@ pub(super) fn prompt_prewarm(
     let raw_messages = req["messages"].as_array().map_or(&[][..], Vec::as_slice);
     let draft = req["draft"].as_str().unwrap_or("").trim();
     let reserve_tokens = req["max_tokens"].as_u64().unwrap_or(1024) as usize;
-    let mut turns = render_messages(raw_messages, None);
+    let mut turns = render_messages(raw_messages, None, None);
     if !draft.is_empty() {
         turns.push(("user".into(), draft.to_string()));
     }
@@ -174,7 +174,8 @@ pub(super) fn chat_completions(
             return respond(stream, 400, &json!({"error": problem}));
         }
     }
-    let messages = render_messages(raw_messages, tools);
+    let default_system = context.inference.template.default_system();
+    let messages = render_messages(raw_messages, tools, default_system);
     let max_tokens = req["max_tokens"].as_u64().unwrap_or(256) as usize;
     let temperature = req["temperature"].as_f64().unwrap_or(0.7);
     let top_p = req["top_p"].as_f64().unwrap_or(0.95);
@@ -263,7 +264,11 @@ pub(super) fn chat_completions(
         let mut conversation = raw_messages.to_vec();
         let mut final_outcome: Option<CompletionResult> = None;
         for round in 0..rag.cfg.max_tool_rounds {
-            let round_messages = render_messages(&conversation, tools);
+            let round_messages = render_messages(
+                &conversation,
+                tools,
+                context.inference.template.default_system(),
+            );
             let mut outcome = run_inference(
                 &mut context.inference,
                 GenerationRequest {

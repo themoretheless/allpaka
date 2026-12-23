@@ -42,9 +42,10 @@ pub(crate) enum Template {
         /// The opening marker, for a file whose tokenizer puts one in front
         /// of every prompt (`add_bos_token`); the template text names none.
         bos: Option<u32>,
-        /// Nemotron 3 opens every conversation with a system turn, an empty
-        /// one when the client sent no system message.
-        system_always: bool,
+        /// What the system turn says when the client sent no system message;
+        /// `None` leaves the turn out. Qwen2.5 and SmolLM2 introduce
+        /// themselves, Nemotron 3 writes the turn empty.
+        default_system: Option<String>,
         /// Nemotron 3 again: `<think>` and `</think>`, written as an empty
         /// block in front of every past answer, whose own reasoning is
         /// dropped.
@@ -164,7 +165,11 @@ impl Template {
                 think,
                 force_think: false,
                 bos: tok.bos.filter(|_| tok.add_bos),
-                system_always: nemotron3,
+                default_system: if nemotron3 {
+                    Some(String::new())
+                } else {
+                    fixed_system_text(source)
+                },
                 closed_think: think
                     .zip(tok.piece_id("</think>"))
                     .filter(|_| nemotron3 && source.contains("<think></think>")),
@@ -196,6 +201,14 @@ impl Template {
             });
         }
         bail!("unsupported chat template or missing chat delimiters");
+    }
+
+    /// See `default_system` of [`Template::ChatMl`].
+    pub(crate) fn default_system(&self) -> Option<&str> {
+        match self {
+            Self::ChatMl { default_system, .. } => default_system.as_deref(),
+            _ => None,
+        }
     }
 
     pub(crate) fn name(&self) -> &'static str {
@@ -342,14 +355,15 @@ impl Template {
                 think,
                 force_think,
                 bos,
-                system_always,
+                default_system,
                 closed_think,
             } => {
                 let nl = tok.encode("\n")?;
                 ids.extend(*bos);
-                if *system_always && messages.first().is_none_or(|(role, _)| role != "system") {
+                let silent = messages.first().is_none_or(|(role, _)| role != "system");
+                if let Some(text) = default_system.as_ref().filter(|_| silent) {
                     ids.push(*im_start);
-                    ids.extend(tok.encode("system\n")?);
+                    ids.extend(tok.encode(&format!("system\n{text}"))?);
                     ids.push(*im_end);
                     ids.extend_from_slice(&nl);
                 }
@@ -543,6 +557,36 @@ fn split_turns(messages: &[Turn]) -> Result<(String, &[Turn])> {
     Ok((prefix, turns))
 }
 
+/// The system turn a ChatML template spells out for a conversation without
+/// one: a string literal holding the whole turn, `'<|im_start|>system\nYou
+/// are ...<|im_end|>...'`. A turn built from the client's message closes the
+/// literal before the end marker and is not one.
+fn fixed_system_text(source: &str) -> Option<String> {
+    const OPEN: &str = "<|im_start|>system";
+    source.match_indices(OPEN).find_map(|(at, _)| {
+        let quote = source[..at].chars().next_back()?;
+        let rest = &source[at + OPEN.len()..];
+        let rest = rest.strip_prefix("\\n").or(rest.strip_prefix('\n'))?;
+        let mut text = String::new();
+        let mut chars = rest.char_indices();
+        while let Some((i, c)) = chars.next() {
+            if rest[i..].starts_with("<|im_end|>") {
+                return (matches!(quote, '\'' | '"') && !text.is_empty()).then_some(text);
+            }
+            match c {
+                '\\' => text.push(match chars.next()?.1 {
+                    'n' => '\n',
+                    't' => '\t',
+                    other => other,
+                }),
+                c if c == quote => return None,
+                c => text.push(c),
+            }
+        }
+        None
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -686,6 +730,42 @@ mod tests {
             tok.piece_id("</think>").unwrap(),
         );
         assert!(ids.windows(2).any(|pair| pair == [open, close]));
+        Ok(())
+    }
+
+    /// The three ways local models write it: Qwen2.5's branch next to the one
+    /// that quotes the client, SmolLM2's real line break, and no text at all.
+    #[test]
+    fn chatml_speaks_the_system_text_its_template_spells_out() -> Result<()> {
+        let quoted = r"{{- '<|im_start|>system\n' + messages[0]['content'] + '<|im_end|>\n' }}";
+        let user = ("user".to_string(), "Hi".to_string());
+        let asked = "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n";
+        for (source, text) in [
+            (
+                format!(r"{quoted}{{{{- '<|im_start|>system\nYou\'re Qwen.<|im_end|>\n' }}}}"),
+                Some("You're Qwen."),
+            ),
+            (
+                "{{ '<|im_start|>system\nYou are SmolLM<|im_end|>\n' }}".to_string(),
+                Some("You are SmolLM"),
+            ),
+            (quoted.to_string(), None),
+        ] {
+            let tok =
+                tok(&["<s>", "</s>", "<|im_start|>", "<|im_end|>"]).with_chat_template(&source);
+            let template = Template::detect(&tok)?;
+            assert_eq!(template.default_system(), text);
+            let turn = |text: &str| format!("<|im_start|>system\n{text}<|im_end|>\n{asked}");
+            assert_eq!(
+                tok.decode(&template.prompt(&tok, std::slice::from_ref(&user))?),
+                text.map_or(asked.to_string(), turn)
+            );
+            // The client's own words replace it, an empty message included.
+            for own in ["Be brief", ""] {
+                let turns = [("system".to_string(), own.to_string()), user.clone()];
+                assert_eq!(tok.decode(&template.prompt(&tok, &turns)?), turn(own));
+            }
+        }
         Ok(())
     }
 

@@ -55,7 +55,14 @@ pub(crate) fn image_part_count(raw: &[Value]) -> usize {
 /// calls as `<tool_call>{json}</tool_call>` blocks, tool results as user
 /// turns wrapped in `<tool_response>...</tool_response>` (consecutive
 /// results merged into one turn, as the reference chat template does).
-pub(crate) fn render_messages(raw: &[Value], tools: Option<&[Value]>) -> Vec<(String, String)> {
+///
+/// `default_system` is what the model's template says when the client sends no
+/// system message; the tools section goes under it.
+pub(crate) fn render_messages(
+    raw: &[Value],
+    tools: Option<&[Value]>,
+    default_system: Option<&str>,
+) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut pending_tool: Vec<String> = Vec::new();
     let flush_tools = |out: &mut Vec<(String, String)>, pending: &mut Vec<String>| {
@@ -119,7 +126,10 @@ pub(crate) fn render_messages(raw: &[Value], tools: Option<&[Value]>) -> Vec<(St
                 0,
                 (
                     "system".into(),
-                    format!("You are a helpful assistant.{section}"),
+                    format!(
+                        "{}{section}",
+                        default_system.unwrap_or("You are a helpful assistant.")
+                    ),
                 ),
             ),
         }
@@ -285,7 +295,7 @@ mod tests {
 
         let msgs = vec![json!({"role": "user", "content": parts})];
         assert_eq!(image_part_count(&msgs), 1);
-        let out = render_messages(&msgs, None);
+        let out = render_messages(&msgs, None, None);
         assert_eq!(out.len(), 1);
         assert_eq!(
             out[0],
@@ -313,16 +323,17 @@ mod tests {
     fn tools_section_lands_in_the_system_turn() {
         let msgs = vec![json!({"role": "user", "content": "hi"})];
         let tools = vec![json!({"type":"function","function":{"name":"search","parameters":{}}})];
-        let out = render_messages(&msgs, Some(&tools));
+        let out = render_messages(&msgs, Some(&tools), Some("You are Qwen."));
         assert_eq!(out[0].0, "system");
         assert!(out[0].1.contains("<tools>"));
+        assert!(out[0].1.starts_with("You are Qwen.\n\n# Tools"));
         assert!(out[0].1.contains("\"search\""));
         assert_eq!(out[1], ("user".into(), "hi".into()));
         let msgs2 = vec![
             json!({"role":"system","content":"be brief"}),
             msgs[0].clone(),
         ];
-        let out2 = render_messages(&msgs2, Some(&tools));
+        let out2 = render_messages(&msgs2, Some(&tools), Some("You are Qwen."));
         assert_eq!(out2.len(), 2);
         assert!(out2[0].1.starts_with("be brief"));
         assert!(out2[0].1.contains("<tools>"));
@@ -337,7 +348,7 @@ mod tests {
             json!({"role":"tool","tool_call_id":"call_0","content":"{\"temp\":-3}"}),
             json!({"role":"tool","tool_call_id":"call_1","content":"{\"wind\":5}"}),
         ];
-        let out = render_messages(&msgs, None);
+        let out = render_messages(&msgs, None, None);
         assert!(out[1].1.contains("<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\":\"Oslo\"}}\n</tool_call>"));
         assert_eq!(out[2].0, "user");
         assert_eq!(out[2].1.matches("<tool_response>").count(), 2);

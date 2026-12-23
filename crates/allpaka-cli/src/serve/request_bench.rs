@@ -213,18 +213,18 @@ fn request_stages() {
         let parsed: Value = serde_json::from_str(&raw).unwrap();
         let messages = parsed["messages"].as_array().unwrap().clone();
         let declared = parsed["tools"].as_array().unwrap().clone();
-        let rendered = render_messages(&messages, Some(&declared));
+        let rendered = render_messages(&messages, Some(&declared), None);
         let prompt: usize = rendered.iter().map(|(_, content)| content.len()).sum();
 
         let t_parse = best_of(|| {
             std::hint::black_box(serde_json::from_str::<Value>(&raw).unwrap());
         });
         let t_render = best_of(|| {
-            std::hint::black_box(render_messages(&messages, Some(&declared)));
+            std::hint::black_box(render_messages(&messages, Some(&declared), None));
         });
         // The same render with no declarations: the difference is one request's
         // worth of schema serialization.
-        let t_plain = best_of(|| std::hint::black_box(render_messages(&messages, None)));
+        let t_plain = best_of(|| std::hint::black_box(render_messages(&messages, None, None)));
         let t_env = best_of(|| {
             std::hint::black_box(std::env::var("ALLPAKA_TOOL_GRAMMAR").is_ok());
         });
