@@ -215,6 +215,7 @@ pub(super) fn run_inference(
         prompt_lookup_k,
         mut stream,
         emit_done,
+        stream_open,
     } = request;
     let prompt = context.template.prompt(context.tok, messages)?;
     anyhow::ensure!(
@@ -243,8 +244,10 @@ pub(super) fn run_inference(
     let streaming = stream.is_some();
     let think_prefix = template.think_prefix();
     if streaming {
-        write_sse_headers(stream.as_mut().unwrap())?;
-        context.control.start_stream();
+        if !stream_open {
+            write_sse_headers(stream.as_mut().unwrap())?;
+            context.control.start_stream();
+        }
         // The primed `<think>\n` is part of the reply text but not of the
         // generated token stream; send it ahead of the first real delta.
         if !think_prefix.is_empty() {
@@ -564,23 +567,10 @@ pub(super) fn run_inference(
                 }),
             )?;
         }
-        if !tool_calls.is_empty() {
-            let calls_delta: Vec<Value> = tool_calls
-                .iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    let mut c = c.clone();
-                    c["index"] = json!(i);
-                    c
-                })
-                .collect();
-            write_sse_event(
-                stream.as_mut().unwrap(),
-                &json!({
-                    "object": "chat.completion.chunk",
-                    "choices": [{"index": 0, "delta": {"tool_calls": calls_delta}}],
-                }),
-            )?;
+        // Between the rounds of the RAG loop the caller decides whose the
+        // calls are, and sends the client's with the closing events.
+        if emit_done {
+            write_tool_calls(stream.as_mut().unwrap(), &tool_calls)?;
         }
         if !tool_rejections.is_empty() {
             write_sse_event(
@@ -634,6 +624,28 @@ pub(super) fn run_inference(
     })
 }
 
+fn write_tool_calls(stream: &mut TcpStream, calls: &[Value]) -> Result<()> {
+    if calls.is_empty() {
+        return Ok(());
+    }
+    let calls: Vec<Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let mut c = c.clone();
+            c["index"] = json!(i);
+            c
+        })
+        .collect();
+    write_sse_event(
+        stream,
+        &json!({
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {"tool_calls": calls}}],
+        }),
+    )
+}
+
 pub(super) fn emit_stream_completion(
     stream: &mut TcpStream,
     completion: &CompletionResult,
@@ -649,6 +661,7 @@ pub(super) fn emit_stream_completion(
             }),
         )?;
     }
+    write_tool_calls(stream, &completion.tool_calls)?;
     write_sse_event(
         stream,
         &json!({

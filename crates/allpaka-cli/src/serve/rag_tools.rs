@@ -362,6 +362,20 @@ fn collect_notes(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+/// The tools the server runs itself.
+const RAG_TOOL_NAMES: [&str; 2] = ["rag_search", "rag_read"];
+
+/// Whether a model's call, or a declared tool, is one of them: both carry the
+/// name at `function.name`.
+pub(super) fn is_rag_call(call: &Value) -> bool {
+    let name = call["function"]["name"].as_str();
+    name.is_some_and(|name| RAG_TOOL_NAMES.contains(&name))
+}
+
+pub(super) fn declares_rag_tool(tools: &[Value]) -> bool {
+    tools.iter().any(is_rag_call)
+}
+
 pub(super) fn run_rag_tool(call: &Value, tools: &RagTools) -> Result<String> {
     let tool_name = call["function"]["name"].as_str().unwrap_or_default();
     let args = parse_rag_tool_args(call);
@@ -424,4 +438,20 @@ pub(super) fn rag_default_tool_schemas() -> Vec<Value> {
             }
         }),
     ]
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+
+    #[test]
+    fn the_server_owns_its_own_tools_and_no_others() {
+        let own = rag_default_tool_schemas();
+        assert!(own.iter().all(is_rag_call));
+        let theirs = json!({"type": "function", "function": {"name": "get_weather"}});
+        assert!(!declares_rag_tool(std::slice::from_ref(&theirs)));
+        assert!(!is_rag_call(&json!({"function": {}})));
+        // One of ours among the client's is enough to run the loop.
+        assert!(declares_rag_tool(&[theirs, own[0].clone()]));
+    }
 }

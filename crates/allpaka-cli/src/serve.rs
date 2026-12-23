@@ -52,7 +52,7 @@ pub(crate) use session::{
 pub(crate) use template::Template;
 
 use inference::*;
-use rag_tools::{rag_default_tool_schemas, run_rag_tool, RagTools};
+use rag_tools::{declares_rag_tool, is_rag_call, rag_default_tool_schemas, run_rag_tool, RagTools};
 use request_control::{Interrupted, Registry as RequestRegistry, RequestControl};
 use router::*;
 use routes::{Matched, Route};
@@ -133,6 +133,8 @@ struct GenerationRequest<'a> {
     prompt_lookup_k: usize,
     stream: Option<&'a mut TcpStream>,
     emit_done: bool,
+    /// The event stream is already open: a later round of the RAG loop.
+    stream_open: bool,
 }
 
 struct ServeRequestContext<'a> {

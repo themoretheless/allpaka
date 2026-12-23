@@ -151,6 +151,9 @@ pub(super) fn chat_completions(
             &json!({"error": "tools require a ChatML or GLM template", "code":"tools_unsupported"}),
         );
     }
+    // The server runs its own tools only. A request that declares none of
+    // them gets every call back, as without the loop.
+    let rag_loop = rag.cfg.enabled && tools.is_some_and(declares_rag_tool);
     let tool_choice = ToolChoice::parse(&req["tool_choice"]);
     if tool_choice != ToolChoice::Auto {
         let declared = |name: &str| {
@@ -162,7 +165,7 @@ pub(super) fn chat_completions(
         };
         let problem = match &tool_choice {
             _ if tools.is_none() => Some("tool_choice needs tools".to_owned()),
-            _ if rag.cfg.enabled => {
+            _ if rag_loop => {
                 Some("tool_choice is not supported with the built-in RAG tool loop".to_owned())
             }
             ToolChoice::Named(name) if !declared(name) => Some(format!(
@@ -201,7 +204,7 @@ pub(super) fn chat_completions(
         greedy && !prediction_tokens.is_empty(),
     );
 
-    if streaming && (tools.is_none() || !rag.cfg.enabled) {
+    if streaming && !rag_loop {
         // With tools the text is held back from the first `<tool_call>` on and
         // the calls go out parsed and checked, as in the non-streaming reply.
         run_inference(
@@ -219,11 +222,14 @@ pub(super) fn chat_completions(
                 prompt_lookup_k,
                 stream: Some(&mut *stream),
                 emit_done: true,
+                stream_open: false,
             },
         )?;
         return Ok(());
     }
 
+    // Text the loop wrote itself, which no round has streamed.
+    let mut unsent = false;
     let completion = if tools.is_none() {
         run_inference(
             &mut context.inference,
@@ -240,9 +246,10 @@ pub(super) fn chat_completions(
                 prompt_lookup_k,
                 stream: if streaming { Some(&mut *stream) } else { None },
                 emit_done: !streaming,
+                stream_open: false,
             },
         )?
-    } else if !rag.cfg.enabled {
+    } else if !rag_loop {
         run_inference(
             &mut context.inference,
             GenerationRequest {
@@ -258,6 +265,7 @@ pub(super) fn chat_completions(
                 prompt_lookup_k,
                 stream: if streaming { Some(&mut *stream) } else { None },
                 emit_done: !streaming,
+                stream_open: false,
             },
         )?
     } else {
@@ -284,9 +292,12 @@ pub(super) fn chat_completions(
                     prompt_lookup_k,
                     stream: if streaming { Some(&mut *stream) } else { None },
                     emit_done: !streaming,
+                    stream_open: round > 0,
                 },
             )?;
-            if outcome.tool_calls.is_empty() {
+            // A call the server cannot run is the client's, along with the
+            // rest of that turn: it answers all of them in its next request.
+            if !outcome.tool_calls.iter().all(is_rag_call) || outcome.tool_calls.is_empty() {
                 final_outcome = Some(outcome);
                 break;
             }
@@ -316,6 +327,8 @@ pub(super) fn chat_completions(
                     "tool loop exhausted after {} rounds. Last tool output could not be resolved into a final answer.",
                     rag.cfg.max_tool_rounds
                 );
+                outcome.finish = "stop".into();
+                unsent = true;
                 final_outcome = Some(outcome);
                 break;
             }
@@ -323,8 +336,8 @@ pub(super) fn chat_completions(
         final_outcome.context("tool loop completed without output")?
     };
 
-    if streaming && tools.is_some() && rag.cfg.enabled {
-        emit_stream_completion(stream, &completion, false, &completion.finish)?;
+    if streaming {
+        emit_stream_completion(stream, &completion, unsent, &completion.finish)?;
         return Ok(());
     }
 
